@@ -191,6 +191,9 @@ impl SystemUiState {
             Some(Arc::new(scope)),
         );
         next.restore_visible_action(id, actions, *cursor);
+        if let (Some((_, history)), Some((_, inner))) = (self.query_editor(), next.query_editor()) {
+            *inner = history.begin_nested_search();
+        }
         *self = next;
     }
 
@@ -218,6 +221,9 @@ impl SystemUiState {
         }
         if original.is_some() {
             next.restore_visible_action(scope.id, &scope.actions, scope.cursor);
+        }
+        if let (Some((_, history)), Some((_, outer))) = (self.query_editor(), next.query_editor()) {
+            *outer = history.resume_outer_search();
         }
         *self = next;
         true

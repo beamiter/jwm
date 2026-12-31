@@ -13,7 +13,8 @@
 //! costs a few hundred milliseconds, which is several dropped frames if it
 //! happens on the event loop.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Longest edge the wallpaper is scaled to before its colours are counted.
 ///
@@ -302,9 +303,18 @@ pub fn palette_from_rgba(rgba: &[u8]) -> Option<Palette> {
 /// event loop.
 #[must_use]
 pub fn palette_from_file(path: &Path) -> Option<Palette> {
+    read_palette(path, None)
+}
+
+fn read_palette(path: &Path, missing: Option<&OnceLock<PathBuf>>) -> Option<Palette> {
     let image = match crate::backend::compositor_common::image_source::open_regular_image(path) {
         Ok(image) => image,
         Err(error) => {
+            if let Some(missing) = missing
+                && matches!(&error, image::ImageError::IoError(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                let _ = missing.set(path.to_owned());
+            }
             log::warn!("wallpaper colors: {}: {error}", path.display());
             return None;
         }
@@ -382,6 +392,33 @@ pub fn start_extraction(
     path: std::path::PathBuf,
 ) -> super::connectivity::BackgroundJob<Option<Palette>> {
     super::connectivity::BackgroundJob::spawn(move || palette_from_file(&path))
+}
+
+/// Only a confirmed missing file gets a quiet existence check on the next
+/// automatic refresh. Each worker owns a fresh slot so a superseded request
+/// can never suppress a warning for its successor.
+#[derive(Debug, Default)]
+pub(crate) struct MissingWallpaper(Option<Arc<OnceLock<PathBuf>>>);
+
+impl MissingWallpaper {
+    fn path(&self) -> Option<&Path> {
+        self.0.as_ref()?.get().map(PathBuf::as_path)
+    }
+
+    fn request(&mut self, path: PathBuf) -> impl FnOnce() -> Option<Palette> + use<> {
+        let retry = self.path() == Some(path.as_path());
+        let missing = Arc::new(OnceLock::new());
+        self.0 = Some(Arc::clone(&missing));
+        move || {
+            // Keep even a metadata lookup off the event loop. A repaired
+            // file or a different error must reach the regular image reader.
+            if retry && matches!(path.try_exists(), Ok(false)) {
+                let _ = missing.set(path);
+                return None;
+            }
+            read_palette(&path, Some(&missing))
+        }
+    }
 }
 
 /// Put an extraction just started for `wallpaper` into the theme slot.
@@ -654,6 +691,7 @@ impl crate::jwm::Jwm {
         // cannot overwrite the refreshed image's palette. Keep applied colours.
         let was_pending = self.features.wallpaper_theme.take().is_some();
         self.features.themed_wallpaper.clear();
+        self.features.missing_wallpaper = MissingWallpaper::default();
         if was_pending {
             ThemeReconcile::Cancelled
         } else {
@@ -672,6 +710,7 @@ impl crate::jwm::Jwm {
             // what the user had, which the config file already does.
             self.features.wallpaper_theme = None;
             self.features.themed_wallpaper.clear();
+            self.features.missing_wallpaper = MissingWallpaper::default();
             self.features.wallpaper_palette = None;
             return if changed {
                 ThemeReconcile::Cleared
@@ -686,6 +725,7 @@ impl crate::jwm::Jwm {
             // an image with no usable colour, without adopting late work.
             self.features.wallpaper_theme = None;
             self.features.themed_wallpaper.clear();
+            self.features.missing_wallpaper = MissingWallpaper::default();
             return if had_request {
                 ThemeReconcile::Cancelled
             } else {
@@ -699,6 +739,7 @@ impl crate::jwm::Jwm {
             self.features.dynamic_theme_cadence.reset();
         }
         if let Some(palette) = parse_celestial_palette(&wallpaper) {
+            self.features.missing_wallpaper = MissingWallpaper::default();
             self.adopt_extraction(
                 wallpaper,
                 super::connectivity::BackgroundJob::ready(Some(palette)),
@@ -707,7 +748,11 @@ impl crate::jwm::Jwm {
         }
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
         let path = super::wallpaper::expand_home(&wallpaper, &home);
-        self.adopt_extraction(wallpaper, start_extraction(path));
+        let request = self.features.missing_wallpaper.request(path);
+        self.adopt_extraction(
+            wallpaper,
+            super::connectivity::BackgroundJob::spawn(request),
+        );
         if self.features.wallpaper_theme.is_some() {
             ThemeReconcile::Started
         } else if had_request {
@@ -763,10 +808,12 @@ impl crate::jwm::Jwm {
         };
         self.features.wallpaper_theme = None;
         let Some(palette) = result else {
-            log::info!(
-                "wallpaper colors: {} has no colour to take; keeping the configured palette",
-                self.features.themed_wallpaper
-            );
+            if self.features.missing_wallpaper.path().is_none() {
+                log::info!(
+                    "wallpaper colors: {} has no colour to take; keeping the configured palette",
+                    self.features.themed_wallpaper
+                );
+            }
             // A file can appear or be repaired at the same path. Leave it
             // eligible for the next config apply; no apply is triggered here,
             // so a missing file cannot create an extraction/retheme loop.
@@ -1496,6 +1543,56 @@ mod tests {
         assert_eq!(status["pending"], false);
         assert_eq!(status["wallpaper"], previous.0);
         assert_eq!(status["accent"], hex(previous.1.accent));
+    }
+
+    #[test]
+    fn a_missing_wallpaper_is_probed_until_it_returns_and_other_failures_stay_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallpaper.jpg");
+        let mut missing = MissingWallpaper::default();
+        for _ in 0..3 {
+            assert_eq!(missing.request(path.clone())(), None);
+            assert_eq!(missing.path(), Some(path.as_path()));
+        }
+        // A present but invalid file is a different failure, not a silent
+        // repeat of NotFound. Replacing it must work without a manual reload.
+        std::fs::write(&path, b"invalid JPEG").unwrap();
+        assert_eq!(missing.request(path.clone())(), None);
+        assert_eq!(missing.path(), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(missing.request(path.clone())(), None);
+        assert_eq!(missing.path(), Some(path.as_path()));
+        image::RgbImage::from_pixel(4, 4, image::Rgb([40, 40, 200]))
+            .save(&path)
+            .unwrap();
+        let palette = missing.request(path)().expect("repaired image");
+        assert!(hue_distance(rgb_to_hsl(palette.accent)[0], 240.0) < 2.0);
+        assert_eq!(missing.path(), None);
+    }
+
+    #[test]
+    fn stale_or_invalidated_wallpaper_misses_never_silence_the_next_request() {
+        let mut backend = LockSpyBackend::new();
+        let mut jwm =
+            crate::jwm::Jwm::new_with_runtime_backend(&mut backend, "test").expect("test jwm");
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.png");
+        let path = dir.path().join("new.png");
+        let late = jwm.features.missing_wallpaper.request(old);
+        let current = jwm.features.missing_wallpaper.request(path.clone());
+        assert_eq!(late(), None);
+        assert_eq!(jwm.features.missing_wallpaper.path(), None);
+        assert_eq!(current(), None);
+        assert_eq!(jwm.features.missing_wallpaper.path(), Some(path.as_path()));
+        jwm.invalidate_wallpaper_theme_request();
+        assert_eq!(jwm.features.missing_wallpaper.path(), None);
+
+        for (enabled, source) in [(false, "new.png"), (true, "   ")] {
+            let late = jwm.features.missing_wallpaper.request(path.clone());
+            jwm.refresh_wallpaper_theme_for(enabled, source.into());
+            assert_eq!(late(), None);
+            assert_eq!(jwm.features.missing_wallpaper.path(), None);
+        }
     }
 
     #[test]

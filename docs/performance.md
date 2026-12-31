@@ -90,21 +90,34 @@ A session without an active compositor, or one that refuses to start the
 benchmark (another benchmark already running, for example), does not abort
 the recording: the compositor scenarios are written as `skipped` with that
 reason and the baseline, idle measurement included, is still saved.
+When X11 reports an inactive compositor, `renderer_api` reads `inactive`
+even if the configuration requested EGL or GLX. The GPU and driver fields
+then describe installed hardware and software only. When a session omits
+the API, a benchmark report's GL version string can still identify the
+API family. Without either source, both nested Wayland backends use the
+versionless label `egl/gles` for their host window. The direct Wayland
+backend leaves the API unknown. Only X11 reads `behavior.compositor_api`
+as a fallback.
 
 A benchmark that overruns its 300-second deadline is stopped rather than left
 running. Its partial frame numbers are discarded (`steady_frame` is written as
 `skipped`: the benchmark did not complete), but the report `benchmark stop`
 returns still supplies the label's GPU, driver and resolution. An overdue
 candidate therefore keeps the label of a completed baseline from the same
-system, and `compare` prints its lost frame times as `[FAIL]`. A run that got
-no report at all (no compositor, a refused start) labels the GPU and driver
-from host fallbacks and the resolution from the extent the `get_monitors`
-entries span. The fallbacks are the GPU model and driver version the NVIDIA
-kernel module reports; elsewhere only the driver is known, as the name of
-the DRM driver bound to `card0`. Those host strings are not the
-`GL_RENDERER`/`GL_VERSION` strings a benchmark report carries, so `compare`
-refuses such a run against a compositor baseline, as unlabeled or as a
-different system, rather than printing `[FAIL]`.
+system, and `compare` prints its lost frame times as `[FAIL]`.
+
+If the benchmark cannot start, `perf record` uses the compositor's
+`get_metrics.system` snapshot. X11 and Wayland DRM report the same
+`GL_RENDERER`, `GL_VERSION` and resolution that a benchmark would capture.
+This keeps an integrated GPU or software renderer identifiable on a computer
+with several GPUs. A missing member of the renderer/driver pair stays unknown.
+The resolution falls back to the extent of the `get_monitors` entries.
+
+Sessions with no GL strings, including older sessions without a report,
+use the host inventory as a last resort. This can name an installed GPU
+that did not render the session. The NVIDIA kernel module supplies a model
+and driver version when available. Otherwise the fallback driver is the
+DRM driver bound to `card0`. Comparisons require matching, complete labels.
 
 On a composited session, `--waterlily-workload` first asks
 `get_waterlily_status`. When WaterLily is unavailable, no WaterLily
@@ -158,6 +171,29 @@ Whole-Hz rates outside 24–1000 are ignored, with 60 Hz as a fallback.
 a fraction of that period. It excludes idle gaps and the X11 swap call.
 This estimate guides adaptive blur and cannot measure GPU utilization.
 The native backend also publishes [per-output KMS completion timings](wayland/frame-pacing.md).
+
+### Idle nested Wayland hosts
+
+Both `wayland-winit` and `wayland-x11` keep dispatching the host and
+Wayland clients on their normal frame schedule. Each dispatch still
+handles input, answers outstanding xdg state requests, tracks toplevel
+outputs and flushes client replies. When the desktop is quiet, JWM can
+skip the window manager's maintenance pass. It checks the shared readiness
+descriptor without blocking, so IPC and completed clipboard transfers
+can trigger maintenance on the next dispatch.
+
+The earlier of the handler's next deadline and 100 ms limits this
+deferral. Active animations, input, damage, session locks and visible
+overlays can require earlier updates. A missing descriptor or notifier,
+unhealthy worker signalling or a poll error keeps per-dispatch updates.
+
+To compare the two paths, keep the nested output size, refresh rate,
+renderer and client set fixed. Sample the main thread's CPU time and
+voluntary context switches during a quiet interval, then send the same
+sequence of pointer motions. Check the host's repaint count in both
+intervals. For clipboard latency, subscribe to `clipboard/changed`
+before copying from a real client and wait for the notification without
+sending queries. Repeated IPC requests themselves wake maintenance.
 
 ### Idle search fields
 
@@ -299,6 +335,7 @@ Run the CPU benchmarks on the same host and toolchain for both revisions.
 ```sh
 cargo bench --locked --bench wm_benchmark -- 'Layout geometry'
 cargo bench --locked --bench wm_benchmark -- 'Scrolling State Steady Sync'
+cargo bench --locked --bench wm_benchmark -- 'Session restore'
 cargo bench --locked --bench wm_benchmark -- 'X11 sparse damage'
 ```
 
@@ -342,6 +379,20 @@ a focus change. `overview_strip` builds the normalized rectangles that
 the workspace overview uses. `retain_no_empty` measures column compaction
 on its own. These timings exclude window configuration, drawing and display
 latency.
+
+To check the separate path for restoring minimized or fullscreen tiles, run
+`scripts/test.sh --lib -- scrolling_slots::tests`. These tests compare batch
+restoration with individual insertions, including a strip that shrinks while
+tiles are hidden. They also check widths and focus after whole and partial
+columns return. The steady sync benchmark above keeps every tile visible.
+
+The session cases match 8, 32, 128, 512 or 2,048 windows of one class
+in reverse order. `unique` uses a distinct instance per window.
+`ambiguous` clears every saved instance and checks that no window gets
+another window's placement. `order` measures the separate ordering pass.
+Snapshot parsing and window creation take place outside the timed loop.
+Use the same benchmark source for both builds and alternate run order
+when comparing changes.
 
 With X11 enabled, the damage cases submit 1, 8, 16, 17 or 32 disjoint 10×10
 rectangles to a 1920×1080 tracker. They measure tracking, the repair bounding
@@ -586,13 +637,18 @@ main-thread voluntary context switches explicitly: it is a proxy, not measured
 kernel wakeups. The command does not claim that the user left the desktop idle;
 keep the workload quiet and retain its exact configuration with the result.
 
-The1000-session typed-search diagnostic uses production matching and visible-row
-formatting, with ordinary and worst legal ASCII/Unicode metadata:
+The 1,000-session typed-search diagnostic uses production matching and
+visible-row formatting. Its cases include ordinary metadata and ASCII and
+Unicode strings at the registry limits.
 
 ```sh
-cargo run --locked --example launcher-search-perf -- --samples 200
+cargo run --locked --release --example launcher-search-perf -- --samples 200
 ```
 
 It reports p50/p95/p99/max, index-build time, output bounds and debug/release
-profile. The candidate50ms p95 target is informational until reference workload
-budgets are frozen; no network/provider fetch or physical rendering is timed.
+profile. The top-level percentiles for each case measure the final typed
+character. `single_session_refresh` measures a separate status and revision
+change in one row with the query still active. Both include ranking and
+formatting the visible rows. Timings exclude provider requests and rendering.
+The 50 ms typing p95 target is informational until reference workloads are
+frozen.

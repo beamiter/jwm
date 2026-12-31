@@ -3,6 +3,7 @@
 Requires built jwm, Xvfb (RandR 1.5), xrandr, dbus-run-session, libX11 and libXtst.
 """
 import ctypes
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,13 @@ import tempfile
 import time
 import unittest
 
+from fixtures.xvfb import start_xvfb
+
 ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location('private_desktop', ROOT / 'eva/tests/desktop-ipc.py')
+FIXTURE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(FIXTURE)
+
 
 class ClassHint(ctypes.Structure):
     _fields_ = [('res_name', ctypes.c_char_p), ('res_class', ctypes.c_char_p)]
@@ -46,18 +53,25 @@ class MonitorSwap(unittest.TestCase):
         self.path = Path(self.directory.name)
         self.log = open(self.path / 'wm.log', 'w+')
         self.addCleanup(self.log.close)
-        self.server = subprocess.Popen([
-            'Xvfb', '-displayfd', '1', '-noreset', '-screen', '0', '1920x600x24'],
-            stdout=subprocess.PIPE, stderr=self.log)
-        self.addCleanup(self.stop, self.server)
-        display = ':' + self.server.stdout.readline().decode().strip()
-        self.server.stdout.close()
-        self.env = {**os.environ, 'DISPLAY': display, 'WAYLAND_DISPLAY': '',
-                    'JWM_BACKEND': self.backend, 'JWM_COMPOSITOR': str(int(self.compositor)), 'RUST_LOG': 'warn'}
+        # The swap, focus and drag tests share this process tree. Keep the
+        # caller's build/GL selection, but give all three a private desktop.
+        self.env = FIXTURE.isolated_environment()
+        home = self.path / 'home'
+        home.mkdir(mode=0o700)
+        self.env['HOME'] = str(home)
         for name in ['CONFIG_HOME', 'DATA_HOME', 'STATE_HOME', 'CACHE_HOME', 'RUNTIME_DIR']:
             directory = self.path / name.lower()
             directory.mkdir(mode=0o700)
             self.env['XDG_' + name] = str(directory)
+
+        def spawn_server(*argv, pass_fds):
+            self.server = subprocess.Popen(argv, pass_fds=pass_fds, env=self.env,
+                                           stdout=self.log, stderr=self.log)
+            self.addCleanup(self.stop, self.server)
+
+        display = start_xvfb(spawn_server, width=1920, height=600)
+        self.env.update(DISPLAY=display, JWM_BACKEND=self.backend,
+                        JWM_COMPOSITOR=str(int(self.compositor)), RUST_LOG='warn')
         self.endpoint = self.path / 'runtime_dir/jwm-ipc.sock'
         for args in [
             ['--setmonitor', 'JWM-left', '960/254x600/158+0+0', 'screen'],

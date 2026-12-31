@@ -1,8 +1,10 @@
 //! Native read-only document presentation over already verified source text.
 
 use crate::knowledge_ui::content_passage;
+use crate::preview_ui::RenderedMarkdown;
 use gtk4::{self as gtk, gdk, prelude::*};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
 };
@@ -15,16 +17,65 @@ pub(in crate::knowledge_ui) enum Format {
     Html,
 }
 
-struct Document {
-    source: String,
-    display: String,
-    markup: Option<String>,
+impl Format {
+    pub(in crate::knowledge_ui) fn for_extension(extension: &str) -> Self {
+        if extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown") {
+            Self::Markdown
+        } else if extension.eq_ignore_ascii_case("htm") || extension.eq_ignore_ascii_case("html") {
+            Self::Html
+        } else if extension.eq_ignore_ascii_case("txt") {
+            Self::Plain
+        } else {
+            Self::Code
+        }
+    }
+}
+
+pub(in crate::knowledge_ui) struct Document {
+    pub(in crate::knowledge_ui) source: Box<str>,
+    formatted: Option<Box<str>>,
+    rendered: Option<RenderedMarkdown>,
     monospace: bool,
     passage: Option<content_passage::Excerpt>,
 }
 
+impl Document {
+    // Only owned data crosses the preview worker boundary. Keep plain text
+    // and the unmodified source of a rendered report in a single allocation.
+    pub(in crate::knowledge_ui) fn prepare(
+        source: String,
+        formatted: Option<String>,
+        format: Format,
+    ) -> Self {
+        let formatted = formatted.filter(|text| *text != source);
+        let content = formatted.as_deref().unwrap_or(&source);
+        let markdown = match format {
+            Format::Markdown => Some(Cow::Borrowed(content)),
+            Format::Html => Some(Cow::Owned(html_text(content))),
+            _ => None,
+        };
+        let rendered = markdown.and_then(|markdown| {
+            RenderedMarkdown::prepare(&markdown, 2 * jwm_file_core::TEXT_PREVIEW_LIMIT)
+        });
+        // A search can read a much larger prefix than the regular preview.
+        // Do not pin its spare capacity for the lifetime of the pane.
+        Self {
+            source: source.into_boxed_str(),
+            formatted: formatted.map(String::into_boxed_str),
+            rendered,
+            monospace: matches!(format, Format::Code),
+            passage: None,
+        }
+    }
+
+    fn display(&self) -> &str {
+        self.formatted.as_deref().unwrap_or(&self.source)
+    }
+}
+
 pub(in crate::knowledge_ui) struct Pane {
     page: gtk::Box,
+    tools: gtk::Box,
     text: gtk::TextView,
     source: gtk::ToggleButton,
     query: gtk::Entry,
@@ -39,6 +90,7 @@ impl Pane {
         page.set_widget_name("jwm-knowledge-source-preview-document");
         page.set_vexpand(true);
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        tools.set_sensitive(false);
         let source = gtk::ToggleButton::with_label("查看源码");
         source.set_widget_name("jwm-knowledge-source-preview-source");
         source.set_visible(false);
@@ -54,13 +106,16 @@ impl Pane {
             .hexpand(true)
             .build();
         query.set_widget_name("jwm-knowledge-source-preview-find");
+        crate::browser_chrome::accessible_text(&query, "查找预览内容", Some("Ctrl+F"));
         tools.append(&query);
         let next = gtk::Button::from_icon_name("go-down-symbolic");
         next.set_widget_name("jwm-knowledge-source-preview-find-next");
         next.set_tooltip_text(Some("下一处匹配"));
         crate::browser_chrome::accessible_text(&next, "下一处预览匹配", None);
         tools.append(&next);
-        let matches = gtk::Label::new(None);
+        let matches = gtk::Label::builder()
+            .accessible_role(gtk::AccessibleRole::Status)
+            .build();
         matches.set_widget_name("jwm-knowledge-source-preview-find-status");
         page.append(&tools);
         page.append(&matches);
@@ -75,9 +130,12 @@ impl Pane {
         source.connect_toggled(move |toggle| {
             if let Some(text) = weak.upgrade() {
                 let data = data.borrow();
-                let passage = data.as_ref().and_then(|document| document.passage.as_ref());
+                let Some(document) = data.as_ref() else {
+                    return;
+                };
+                let passage = document.passage.as_ref();
                 let raw = toggle.is_active();
-                render(&text, data.as_ref(), raw);
+                render(&text, document, raw);
                 toggle.set_label(if raw {
                     "阅读预览"
                 } else if passage.is_some() {
@@ -106,7 +164,6 @@ impl Pane {
         let weak_status = matches.downgrade();
         let active_match = current.clone();
         query.connect_changed(move |query| {
-            active_match.set(None);
             if let (Some(text), Some(status)) = (weak_text.upgrade(), weak_status.upgrade()) {
                 find(&text, &query.text(), &status, &active_match, false);
             }
@@ -133,6 +190,7 @@ impl Pane {
             if key == gdk::Key::f
                 && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
                 && let Some(query) = weak_query.upgrade()
+                && query.is_sensitive()
             {
                 query.grab_focus();
                 return gtk::glib::Propagation::Stop;
@@ -142,6 +200,7 @@ impl Pane {
         page.add_controller(keys);
         Self {
             page,
+            tools,
             text: text.clone(),
             source,
             query,
@@ -156,34 +215,31 @@ impl Pane {
     }
 
     pub(in crate::knowledge_ui) fn show(&self, content: &str, original: &str, format: Format) {
-        let markdown = match format {
-            Format::Markdown => Some(content.to_owned()),
-            Format::Html => Some(html_text(content)),
-            _ => None,
-        };
-        let markup = markdown.and_then(|markdown| {
-            jwm_markdown::pango_markup(&markdown, 2 * jwm_file_core::TEXT_PREVIEW_LIMIT)
-                .filter(|markup| gtk::pango::parse_markup(markup, '\0').is_ok())
-        });
-        self.document.replace(Some(Document {
-            source: original.to_owned(),
-            display: content.to_owned(),
-            markup,
-            monospace: matches!(format, Format::Code),
-            passage: None,
-        }));
-        self.source.set_active(false);
-        self.source.set_label("查看源码");
-        self.source.set_visible(
-            self.document
-                .borrow()
-                .as_ref()
-                .is_some_and(|doc| doc.markup.is_some() || doc.display != doc.source),
-        );
-        self.query.set_text("");
-        self.current.set(None);
-        self.matches.set_text("");
-        render(&self.text, self.document.borrow().as_ref(), false);
+        self.show_document(Document::prepare(
+            original.to_owned(),
+            (content != original).then(|| content.to_owned()),
+            format,
+        ));
+    }
+
+    pub(in crate::knowledge_ui) fn show_document(&self, document: Document) {
+        self.reset();
+        self.source
+            .set_visible(document.rendered.is_some() || document.formatted.is_some());
+        render(&self.text, &document, false);
+        self.document.replace(Some(document));
+        self.tools.set_sensitive(true);
+    }
+
+    /// Status messages must never become the source of a copy or comparison.
+    pub(in crate::knowledge_ui) fn show_message(&self, message: &str) {
+        self.reset();
+        self.tools.set_sensitive(false);
+        self.source.set_visible(false);
+        self.text.set_monospace(false);
+        self.text.set_wrap_mode(gtk::WrapMode::WordChar);
+        self.text.buffer().set_text(message);
+        rewind(&self.text);
     }
 
     pub(in crate::knowledge_ui) fn reveal_passage(&self, passage: content_passage::Preview) {
@@ -198,17 +254,19 @@ impl Pane {
         self.source.set_active(true);
     }
 
-    pub(super) fn clear(&self) {
+    fn reset(&self) {
+        // Reset the toggle with no document attached. Otherwise its signal
+        // renders the new document once with the previous search query.
         self.document.take();
-        self.source.set_visible(false);
+        self.source.set_active(false);
+        self.source.set_label("查看源码");
         self.query.set_text("");
         self.matches.set_text("");
         self.current.set(None);
     }
 }
 
-fn render(text: &gtk::TextView, document: Option<&Document>, raw: bool) {
-    let Some(document) = document else { return };
+fn render(text: &gtk::TextView, document: &Document, raw: bool) {
     let buffer = text.buffer();
     buffer.set_text("");
     if raw && let Some(passage) = &document.passage {
@@ -217,25 +275,37 @@ fn render(text: &gtk::TextView, document: Option<&Document>, raw: bool) {
         buffer.set_text(&passage.context);
         return;
     }
-    let markup = document.markup.as_ref().filter(|_| !raw);
-    text.set_monospace(markup.is_none() && document.monospace || raw);
-    text.set_wrap_mode(if markup.is_none() && (document.monospace || raw) {
-        gtk::WrapMode::None
+    if let Some(rendered) = document.rendered.as_ref().filter(|_| !raw) {
+        text.set_monospace(false);
+        text.set_wrap_mode(rendered.wrap);
+        buffer.insert_markup(&mut buffer.start_iter(), &rendered.markup);
     } else {
-        gtk::WrapMode::WordChar
-    });
-    if let Some(markup) = markup {
-        buffer.insert_markup(&mut buffer.start_iter(), markup);
-    } else {
+        text.set_monospace(document.monospace || raw);
+        text.set_wrap_mode(if document.monospace || raw {
+            gtk::WrapMode::None
+        } else {
+            crate::preview_ui::automatic_wrap(document.display())
+        });
         buffer.set_text(if raw {
             &document.source
         } else {
-            &document.display
+            document.display()
         });
     }
-    let mut start = buffer.start_iter();
-    buffer.place_cursor(&start);
-    text.scroll_to_iter(&mut start, 0.0, false, 0.0, 0.0);
+    rewind(text);
+}
+
+// Replacing a report also replaces the scroll position. Finish that
+// change before a stack switch can unmap the scroller mid-animation.
+fn rewind(text: &gtk::TextView) {
+    let buffer = text.buffer();
+    buffer.place_cursor(&buffer.start_iter());
+    for axis in [text.hadjustment(), text.vadjustment()]
+        .into_iter()
+        .flatten()
+    {
+        axis.set_value(axis.lower());
+    }
 }
 
 fn select_passage(
@@ -258,69 +328,82 @@ fn find(
     current: &Cell<Option<(i32, i32)>>,
     advance: bool,
 ) {
+    let buffer = text.buffer();
+    let old = current.take();
     if needle.is_empty() {
         status.set_text("");
+        crate::preview_ui::clear_match_selection(&buffer, old);
         return;
     }
-    let buffer = text.buffer();
     let after = if advance {
-        current.get().map_or(0, |(_, end)| end)
+        old.map_or(0, |(_, end)| end)
     } else {
         0
     };
     let flags = gtk::TextSearchFlags::CASE_INSENSITIVE | gtk::TextSearchFlags::TEXT_ONLY;
-    let result = buffer
+    let mut result = buffer
         .iter_at_offset(after)
-        .forward_search(needle, flags, None)
-        .or_else(|| buffer.start_iter().forward_search(needle, flags, None));
-    if let Some((mut start, end)) = result {
-        current.set(Some((start.offset(), end.offset())));
+        .forward_search(needle, flags, None);
+    if result.is_none() && after > 0 {
+        result = buffer.start_iter().forward_search(needle, flags, None);
+    }
+    if let Some((start, end)) = result {
+        let offsets = (start.offset(), end.offset());
+        current.set(Some(offsets));
         buffer.select_range(&start, &end);
-        text.scroll_to_iter(&mut start, 0.12, false, 0.0, 0.0);
-        status.set_text("已定位匹配内容");
+        if current.get() == Some(offsets) {
+            text.scroll_to_iter(&mut buffer.iter_at_offset(offsets.0), 0.12, false, 0.0, 0.0);
+            status.set_text("已定位匹配内容");
+        }
     } else {
-        current.set(None);
         status.set_text("没有匹配内容");
+        crate::preview_ui::clear_match_selection(&buffer, old);
     }
 }
 
 /// Convert report structure to inert Markdown. Active elements and external
 /// resources are discarded before the native Markdown renderer sees the text.
 fn html_text(source: &str) -> String {
-    let mut output = String::new();
+    let mut output = String::with_capacity(source.len());
     let lower = source.to_ascii_lowercase();
     let mut position = 0;
-    let mut ignored = None::<String>;
+    let mut ignored = None::<&str>;
     while position < source.len() {
         let tail = &source[position..];
         if tail.starts_with("<!--") {
             position += tail.find("-->").map_or(tail.len(), |end| end + 3);
             continue;
         }
-        if let Some(tag) = &ignored {
+        if let Some(tag) = ignored {
             let closing = format!("</{tag}");
-            if let Some(end) = lower[position..].find(&closing) {
-                position += end;
-                ignored = None;
-            } else {
+            // A prefix such as </scripted> does not close a script.
+            let rest = &lower[position..];
+            let Some((end, _)) = rest.match_indices(&closing).find(|(offset, _)| {
+                rest.as_bytes()
+                    .get(offset + closing.len())
+                    .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
+            }) else {
                 break;
-            }
+            };
+            position += end;
+            ignored = None;
             continue;
         }
         if tail.starts_with('<')
             && let Some(end) = tag_end(tail)
         {
-            let raw = tail[1..end].trim();
+            // ASCII folding preserves byte offsets. Reuse this copy for tag
+            // names as well as for skipping the body of an ignored element.
+            let raw = lower[position + 1..position + end].trim();
             let close = raw.starts_with('/');
             let raw = raw.trim_start_matches('/').trim_start();
-            let name: String = raw
-                .chars()
-                .take_while(|ch| ch.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase();
+            let name_len = raw.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            let name = &raw[..name_len];
+            let empty_svg = name == "svg" && raw.ends_with('/');
             if !close
+                && !empty_svg
                 && matches!(
-                    name.as_str(),
+                    name,
                     "head"
                         | "script"
                         | "style"
@@ -333,7 +416,7 @@ fn html_text(source: &str) -> String {
             {
                 ignored = Some(name);
             } else {
-                match name.as_str() {
+                match name {
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         output.push_str("\n\n");
                         if !close {
@@ -364,71 +447,75 @@ fn html_text(source: &str) -> String {
             position += end + 1;
             continue;
         }
-        let end = match tail.find('<') {
-            Some(0) => tail.chars().next().unwrap().len_utf8(),
-            Some(index) => index,
-            None => tail.len(),
-        };
-        output.push_str(&decode_entities(&tail[..end]));
+        let end = tail.find('<').unwrap_or(tail.len());
+        if end == 0 {
+            output.push('<');
+            position += 1;
+            continue;
+        }
+        append_text(&mut output, &tail[..end]);
         position += end;
     }
     output.trim().to_owned()
 }
 
 fn tag_end(source: &str) -> Option<usize> {
+    let first = *source.as_bytes().get(1)?;
+    if !first.is_ascii_alphabetic() && !matches!(first, b'/' | b'!' | b'?') {
+        return None;
+    }
     let mut quote = None;
     for (index, ch) in source.char_indices().skip(1) {
         match (quote, ch) {
             (Some(expected), value) if expected == value => quote = None,
             (None, '\'' | '"') => quote = Some(ch),
             (None, '>') => return Some(index),
+            // Keep incomplete markup literal and start over at the next
+            // opener instead of repeatedly scanning the remaining document.
+            (None, '<') => return None,
             _ => (),
         }
     }
     None
 }
 
-fn decode_entities(source: &str) -> String {
-    let mut output = String::new();
-    let mut remaining = source;
-    while let Some(index) = remaining.find('&') {
-        output.push_str(&remaining[..index]);
-        remaining = &remaining[index..];
-        let decoded = remaining
-            .find(';')
-            .filter(|&end| end <= 12)
-            .and_then(|end| {
-                let entity = &remaining[1..end];
-                let value = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" | "#39" => Some('\''),
-                    "nbsp" => Some(' '),
-                    _ => entity
-                        .strip_prefix("#x")
-                        .or_else(|| entity.strip_prefix("#X"))
-                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                        .or_else(|| {
-                            entity
-                                .strip_prefix('#')
-                                .and_then(|digits| digits.parse().ok())
-                        })
-                        .and_then(char::from_u32),
-                }?;
-                Some((end + 1, value))
-            });
-        if let Some((count, value)) = decoded {
+fn append_text(output: &mut String, source: &str) {
+    // Entity names cannot contain another ampersand. Split first so that
+    // incomplete entities never scan the same suffix twice.
+    let mut spans = source.split('&');
+    output.push_str(spans.next().unwrap_or_default());
+    for span in spans {
+        if let Some((name, rest)) = span.split_once(';')
+            && name.len() <= 11
+            && let Some(value) = decode_entity(name)
+        {
             output.push(value);
-            remaining = &remaining[count..];
+            output.push_str(rest);
         } else {
             output.push('&');
-            remaining = &remaining[1..];
+            output.push_str(span);
         }
     }
-    output.push_str(remaining);
-    output
+}
+
+fn decode_entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" | "#39" => Some('\''),
+        "nbsp" => Some(' '),
+        _ => name
+            .strip_prefix("#x")
+            .or_else(|| name.strip_prefix("#X"))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .or_else(|| {
+                name.strip_prefix('#')
+                    .and_then(|digits| digits.parse().ok())
+            })
+            .and_then(char::from_u32),
+    }
 }
 
 impl Pane {
@@ -436,7 +523,7 @@ impl Pane {
         self.document
             .borrow()
             .as_ref()
-            .map(|doc| doc.source.clone())
+            .map(|doc| doc.source.to_string())
     }
     pub(in crate::knowledge_ui) fn comparison_scroll(&self) -> Option<gtk::Adjustment> {
         Some(
@@ -476,10 +563,31 @@ mod tests {
         assert!(text.contains("中文 <span foreground='red'>字</span>"));
         assert!(!text.contains("unfinished"));
         assert_eq!(
-            decode_entities("&#x4e2d;&#25991; &unknown; &amp;"),
+            html_text("&#x4e2d;&#25991; &unknown; &amp;"),
             "中文 &unknown; &"
         );
+        assert_eq!(
+            html_text("A<script>skip()</scripted>still hidden</ScRiPt  >B"),
+            "AB"
+        );
+        assert_eq!(html_text("A<svg viewBox='0 0 10 10' />B"), "AB");
         assert_eq!(html_text("A < B"), "A < B");
+        assert_eq!(html_text("标题<ScRiPt>隐藏</sCrIpT><BR>正文"), "标题\n正文");
+        assert_eq!(html_text("&amp;&;é&&#x1F980; &tail"), "&&;é&🦀 &tail");
+        assert_eq!(html_text("&#0000000065;&#00000000065;"), "A&#00000000065;");
+    }
+
+    #[test]
+    fn incomplete_tags_and_entities_preserve_literal_text() {
+        let limit = jwm_file_core::TEXT_PREVIEW_LIMIT;
+        for input in ["<a".repeat(limit / 2), "&".repeat(limit)] {
+            assert_eq!(html_text(&input), input);
+        }
+        assert_eq!(html_text("A < B && C > D"), "A < B && C > D");
+        let text = html_text("<unfinished <p title='a < b > c'>分数 &amp; 标记</p>");
+        assert!(text.starts_with("<unfinished "));
+        assert!(text.contains("分数 & 标记"));
+        assert!(!text.contains("title"));
     }
 
     #[test]
@@ -488,6 +596,18 @@ mod tests {
         gtk::init().unwrap();
         let text = gtk::TextView::new();
         let pane = Pane::new(&text);
+        assert_eq!(
+            pane.matches
+                .property::<gtk::AccessibleRole>("accessible-role"),
+            gtk::AccessibleRole::Status
+        );
+        if std::env::var("GTK_A11Y").as_deref() == Ok("test") {
+            crate::browser_chrome::assert_accessible_text(
+                &pane.query,
+                "查找预览内容",
+                Some("Ctrl+F"),
+            );
+        }
         let source = "# 实验结果\n\n**稳定** 与准确。\n";
         pane.show(source, source, Format::Markdown);
         let contents = || {
@@ -520,8 +640,82 @@ mod tests {
         pane.source.set_active(true);
         assert_eq!(contents(), "{\"success\":true}");
         assert_eq!(
-            pane.document.borrow().as_ref().unwrap().source,
+            pane.document.borrow().as_ref().unwrap().source.as_ref(),
             "{\"success\":true}"
         );
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::None);
+        let long = "a".repeat(32_768);
+        pane.show(&long, &long, Format::Plain);
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::Char);
+        assert_eq!(contents(), long);
+
+        let tagged = format!("<p>{}</p>", "x<span title='hidden'></span>".repeat(4_200));
+        pane.show(&tagged, &tagged, Format::Html);
+        assert_eq!(contents().trim(), "x".repeat(4_200));
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::Char);
+
+        let prose = "观察 杭州\nİ 杭州";
+        pane.show(prose, prose, Format::Plain);
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::WordChar);
+        let buffer = text.buffer();
+        let selection = || {
+            buffer
+                .selection_bounds()
+                .map(|(start, end)| buffer.text(&start, &end, false).to_string())
+        };
+        pane.query.set_text("杭州");
+        assert_eq!(selection().as_deref(), Some("杭州"));
+        assert_eq!(buffer.selection_bounds().unwrap().0.offset(), 3);
+        pane.query.emit_activate();
+        assert_eq!(buffer.selection_bounds().unwrap().0.offset(), 8);
+        pane.query.emit_activate();
+        assert_eq!(buffer.selection_bounds().unwrap().0.offset(), 3);
+        pane.query.set_text("没有这段话");
+        assert_eq!(pane.matches.text().as_str(), "没有匹配内容");
+        assert!(selection().is_none(), "a miss must retire the old hit");
+        pane.query.set_text("杭州");
+        pane.query.set_text("");
+        assert!(selection().is_none());
+        pane.query.set_text("杭州");
+        buffer.select_range(&buffer.start_iter(), &buffer.iter_at_offset(2));
+        pane.query.set_text("");
+        assert_eq!(selection().as_deref(), Some("观察"));
+
+        // Replacing or dismissing a long report happens without a frame
+        // between clearing the document and hiding its scrolled window.
+        let window = gtk::Window::builder()
+            .default_width(540)
+            .default_height(360)
+            .child(&pane.page)
+            .build();
+        let wide = format!("{}\n", "column ".repeat(50)).repeat(70) + "查找终点";
+        pane.show(&wide, &wide, Format::Code);
+        window.present();
+        let x = text.hadjustment().unwrap();
+        let y = text.vadjustment().unwrap();
+        crate::knowledge_ui::source_browser::tests::wait(|| {
+            [&x, &y]
+                .iter()
+                .all(|axis| axis.page_size() > 0.0 && axis.upper() - axis.page_size() > 100.0)
+        });
+        for message in [false, true] {
+            for axis in [&x, &y] {
+                axis.set_value(75.0);
+                assert!(axis.value() > axis.lower());
+            }
+            if message {
+                pane.query.set_text("查找终点");
+                assert_eq!(selection().as_deref(), Some("查找终点"));
+                pane.show_message("正在读取预览…");
+                assert!(selection().is_none());
+                assert!(pane.query.text().is_empty());
+            } else {
+                pane.show(&wide, &wide, Format::Code);
+            }
+            for axis in [&x, &y] {
+                assert_eq!(axis.value(), axis.lower());
+            }
+        }
+        window.close();
     }
 }

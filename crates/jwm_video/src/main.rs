@@ -4,10 +4,91 @@ mod palette;
 mod seek_dispatch;
 mod timeline;
 use gtk::prelude::*;
-use jwm_video::Engine;
+use jwm_video::{Engine, QueuedVideo};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
+
+// The native paintable invalidates its own contents. A permanently
+// registered tick would keep the display clock running even when idle.
+fn refresh_picture(picture: &gtk::Picture, engine: &Engine) {
+    let has_frames = engine.decoded_frames() > 0;
+    if !has_frames && picture.paintable().is_some() {
+        picture.set_paintable(gtk::gdk::Paintable::NONE);
+    }
+    if engine.resuming() {
+        return;
+    }
+    if has_frames
+        && let Some(paintable) = engine.paintable()
+        && picture.paintable().as_ref() != Some(&paintable)
+    {
+        picture.set_paintable(Some(&paintable));
+    }
+    if !engine.subtitles_loading()
+        && let Some(texture) = engine.texture()
+    {
+        picture.set_paintable(Some(&texture));
+    }
+}
+
+#[derive(Default)]
+struct PictureClock {
+    tick: Option<gtk::TickCallbackId>,
+    frames: u64,
+    changed_at: Option<std::time::Instant>,
+}
+
+impl PictureClock {
+    // A cold clock can paint the previous preroll just before the target
+    // frame arrives. Keep it running briefly between paused scrub requests.
+    fn recent_frame(&mut self, frames: u64, now: std::time::Instant) -> bool {
+        if self.frames != frames {
+            self.frames = frames;
+            self.changed_at = (frames > 0).then_some(now);
+        }
+        self.changed_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(300))
+    }
+
+    fn update(&mut self, picture: &gtk::Picture, engine: &Engine, waiting_for_paint: bool) {
+        let recent = self.recent_frame(engine.decoded_frames(), std::time::Instant::now());
+        let continuous = waiting_for_paint
+            || engine.playback_requested()
+            || engine.resuming()
+            || engine.subtitles_loading()
+            || engine.step_in_progress()
+            || (recent && engine.is_paused())
+            // The mapped RGBA fallback has no paintable invalidation signal.
+            || engine.paintable().is_none();
+        if !continuous {
+            self.stop();
+        }
+        if self.tick.is_none() {
+            // The transport timer also observes paused seeks or a source change.
+            refresh_picture(picture, engine);
+            if continuous {
+                let engine = engine.clone();
+                self.tick = Some(picture.add_tick_callback(move |picture, _| {
+                    refresh_picture(picture, &engine);
+                    gtk::glib::ControlFlow::Continue
+                }));
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(id) = self.tick.take() {
+            id.remove();
+        }
+    }
+}
+
+impl Drop for PictureClock {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 // GTK publishes accessibility updates immediately, even when the new
 // picture is only queued for drawing. Finish the update after it paints.
@@ -60,7 +141,7 @@ fn wait_for_subtitle_frame(picture: &gtk::Picture, pending: Rc<Cell<bool>>) {
 // Keep the caption widget attached across refreshes and source transitions;
 // otherwise a 33-ms refresh can retire an accessibility proxy mid-traversal.
 fn video_queue_expander(queue_list: &gtk::ListBox) -> (gtk::Expander, gtk::Label) {
-    let caption = gtk::Label::new(Some("Upcoming videos"));
+    let caption = gtk::Label::new(None);
     let expander = gtk::Expander::builder()
         .label_widget(&caption)
         .child(
@@ -71,10 +152,11 @@ fn video_queue_expander(queue_list: &gtk::ListBox) -> (gtk::Expander, gtk::Label
                 .build(),
         )
         .build();
+    refresh_video_queue_caption(&expander, &caption, false);
     (expander, caption)
 }
 
-fn refresh_video_queue_caption(caption: &gtk::Label, remote: bool) {
+fn refresh_video_queue_caption(expander: &gtk::Expander, caption: &gtk::Label, remote: bool) {
     let text = if remote {
         "Local queue (inactive for network video)"
     } else {
@@ -82,7 +164,111 @@ fn refresh_video_queue_caption(caption: &gtk::Label, remote: bool) {
     };
     if caption.label() != text {
         caption.set_label(text);
+        // A custom label widget alone can leave the control named
+        // "GtkExpander" in the AT-SPI tree on GTK 4.6.
+        jwm_content_ui::accessibility::set_text(expander, text, None);
     }
+}
+
+// GTK 4.6 emits label and tooltip notifications even for identical values.
+fn refresh_transport_labels(
+    play: &gtk::Button,
+    speed: &gtk::SpinButton,
+    seek: &gtk::Scale,
+    playing: bool,
+    timeline_error: Option<&str>,
+) {
+    let action = if playing { "Pause" } else { "Play" };
+    if play.label().as_deref() != Some(action) {
+        play.set_label(action);
+    }
+    let hint = timeline_error.or(Some("Playback speed"));
+    if speed.tooltip_text().as_deref() != hint {
+        speed.set_tooltip_text(hint);
+    }
+    if seek.tooltip_text().as_deref() != timeline_error {
+        seek.set_tooltip_text(timeline_error);
+    }
+}
+
+fn refresh_playback_spin(
+    spin: &gtk::SpinButton,
+    value: f64,
+    focus: Option<&gtk::Widget>,
+    source_changed: bool,
+) {
+    // GTK rewrites the editable text even when the numeric value is
+    // unchanged. Preserve a draft until the user commits it, the engine
+    // changes the value, or we start displaying another video.
+    if source_changed
+        || spin.value() != value
+        || !focus.is_some_and(|widget| widget == spin || widget.is_ancestor(spin))
+    {
+        spin.set_value(value);
+    }
+}
+
+fn refresh_track_selection(
+    audio: &gtk::ComboBoxText,
+    selected_audio: i32,
+    subtitles: &gtk::ComboBoxText,
+    selected_subtitle: Option<i32>,
+) {
+    // GTK 4.6 emits notify::active-id even for the current ID. The rows
+    // follow stream order, with a leading Off entry only for subtitles.
+    if let Ok(index) = u32::try_from(selected_audio)
+        && audio.active() != Some(index)
+    {
+        audio.set_active_id(Some(&index.to_string()));
+    }
+    let subtitle = selected_subtitle.and_then(|index| u32::try_from(index).ok());
+    if subtitles.active() != Some(subtitle.map_or(0, |index| index + 1)) {
+        let id = subtitle.map_or_else(|| "off".into(), |index| index.to_string());
+        subtitles.set_active_id(Some(&id));
+    }
+}
+
+fn refresh_video_queue(
+    engine: &Engine,
+    queue_list: &gtk::ListBox,
+    status: &gtk::Label,
+    shown_queue: &mut Vec<QueuedVideo>,
+) {
+    let Some(queued) = engine.queued_videos_if_changed(shown_queue) else {
+        return;
+    };
+    // Enqueue appends, playback and removal drop rows, and restore creates
+    // fresh occurrences. Keep surviving widgets and their keyboard focus.
+    let mut kept = 0;
+    for previous in shown_queue.iter() {
+        if queued.get(kept) == Some(previous) {
+            kept += 1;
+        } else if let Some(row) = queue_list.row_at_index(kept as i32) {
+            queue_list.remove(&row);
+        }
+    }
+    for video in &queued[kept..] {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let path = video.path().display().to_string();
+        let label = gtk::Label::new(Some(&path));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        label.set_hexpand(true);
+        label.set_tooltip_text(Some(&path));
+        let remove = gtk::Button::with_label("Remove");
+        jwm_content_ui::accessibility::set_text(&remove, "Remove", Some(&path));
+        let engine = engine.clone();
+        let status = status.clone();
+        let expected = video.clone();
+        remove.connect_clicked(move |_| {
+            if let Err(error) = engine.remove_queued_video(&expected) {
+                status.set_text(&error);
+            }
+        });
+        row.append(&label);
+        row.append(&remove);
+        queue_list.append(&row);
+    }
+    *shown_queue = queued;
 }
 
 enum OpenTarget {
@@ -90,6 +276,7 @@ enum OpenTarget {
     Url(String),
     Verified(knowledge_launch::Launch),
 }
+
 fn main() -> gtk::glib::ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
     if args
@@ -160,7 +347,9 @@ fn main() -> gtk::glib::ExitCode {
         let application = weak_application.clone();
         gtk::glib::timeout_add_local_once(Duration::from_millis(50), move || {
             if let Some(application) = application.upgrade() {
-                for window in application.windows() {
+                // GTK returns the most recently focused window first.
+                // Commit it last, including a quit before the first timer.
+                for window in application.windows().into_iter().rev() {
                     window.close();
                 }
                 application.quit();
@@ -237,6 +426,18 @@ fn main() -> gtk::glib::ExitCode {
     status
 }
 
+fn playback_information_window(parent: &impl IsA<gtk::Window>, details: &gtk::Box) -> gtk::Window {
+    let scroll = gtk::ScrolledWindow::builder().child(details).build();
+    let info = gtk::Window::builder()
+        .title("Playback information")
+        .default_width(620)
+        .default_height(450)
+        .child(&scroll)
+        .build();
+    jwm_content_ui::forms::bind_transient_window(&info, parent);
+    info
+}
+
 fn open_window(
     application: &gtk::Application,
     targets: Vec<OpenTarget>,
@@ -261,16 +462,18 @@ fn open_window(
             return;
         }
     };
+    engine.enable_first_frame_recovery();
     let resume_error = jwm_video::resume::ResumeStore::default_directory()
         .and_then(|directory| engine.enable_resume(&directory))
         .err();
-    controls.activate(&engine, &window);
+    let pending_seek = Rc::new(seek_dispatch::SeekDispatch::default());
     {
-        let controls = controls.clone();
-        let engine = engine.clone();
+        let pending_seek = pending_seek.clone();
+        let activate = controls.window_activator(&engine, &window, move || pending_seek.cancel());
+        activate();
         window.connect_is_active_notify(move |window| {
             if window.is_active() {
-                controls.activate(&engine, window);
+                activate();
             }
         });
     }
@@ -306,6 +509,7 @@ fn open_window(
     let screenshot = gtk::Button::with_label("Save screenshot…");
     let screenshot_busy = Rc::new(Cell::new(false));
     let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
+    jwm_content_ui::accessibility::set_text(&seek, "Playback position", None);
     seek.set_hexpand(true);
     seek.set_draw_value(false);
     let status = gtk::Label::new(Some("Open a local video"));
@@ -334,8 +538,10 @@ fn open_window(
     tracks.set_margin_end(12);
     let audio = gtk::ComboBoxText::new();
     audio.set_hexpand(true);
+    jwm_content_ui::accessibility::set_text(&audio, "Audio track", None);
     let subtitles = gtk::ComboBoxText::new();
     subtitles.set_hexpand(true);
+    jwm_content_ui::accessibility::set_text(&subtitles, "Subtitle track", None);
     subtitles.append(Some("off"), "Off");
     let load_subtitles = gtk::Button::with_label("Load subtitles…");
     let subtitle_delay = gtk::SpinButton::with_range(-60., 60., 0.1);
@@ -398,36 +604,14 @@ fn open_window(
             None
         }
     };
-    {
-        let engine = engine.clone();
-        picture.add_tick_callback(move |picture, _| {
-            if engine.decoded_frames() == 0 {
-                picture.set_paintable(gtk::gdk::Paintable::NONE);
-            }
-            if engine.decoded_frames() > 0
-                && !engine.resuming()
-                && let Some(paintable) = engine.paintable()
-                && picture.paintable().as_ref() != Some(&paintable)
-            {
-                picture.set_paintable(Some(&paintable));
-            }
-            if !engine.resuming()
-                && !engine.subtitles_loading()
-                && let Some(texture) = engine.texture()
-            {
-                picture.set_paintable(Some(&texture));
-            }
-            gtk::glib::ControlFlow::Continue
-        });
-    }
     let update_seek = Rc::new(Cell::new(false));
-    let pending_seek = Rc::new(seek_dispatch::SeekDispatch::default());
     {
         let update_seek = Rc::clone(&update_seek);
         let pending_seek = Rc::clone(&pending_seek);
         let seek_source = seek_source.clone();
         let engine = engine.clone();
         let service = service.clone();
+        let controls = controls.clone();
         let weak_window = window.downgrade();
         let status = status.downgrade();
         let dispatch = Rc::new(move |(source, position)| {
@@ -441,7 +625,9 @@ fn open_window(
                     }
                 }
                 Ok(()) => {
-                    if let Some(service) = &service {
+                    if let Some(service) = &service
+                        && controls.is_active(&engine)
+                    {
                         service.expect_seek((position * 1_000_000.) as i64);
                     }
                 }
@@ -460,12 +646,7 @@ fn open_window(
         let engine = engine.clone();
         let status = status.clone();
         play.connect_clicked(move |_| {
-            let result = if engine.is_playing() {
-                engine.pause()
-            } else {
-                engine.play()
-            };
-            if let Err(error) = result {
+            if let Err(error) = engine.toggle_playback() {
                 status.set_text(&error);
             }
         });
@@ -746,12 +927,13 @@ fn open_window(
         let engine = engine.clone();
         let status = status.clone();
         let weak_window = window.downgrade();
-        let pending = Rc::new(RefCell::new(None::<gtk::FileChooserNative>));
+        let pending = Rc::new(gtk::glib::WeakRef::<gtk::FileChooserNative>::new());
         load_subtitles.connect_clicked(move |_| {
-            let Some(window) = weak_window.upgrade() else {
+            let (Some(window), Some(source)) = (weak_window.upgrade(), engine.source_generation())
+            else {
                 return;
             };
-            if let Some(chooser) = pending.borrow().as_ref() {
+            if let Some(chooser) = pending.upgrade() {
                 chooser.show();
                 return;
             }
@@ -764,29 +946,33 @@ fn open_window(
             );
             let engine = engine.clone();
             let status = status.clone();
-            *pending.borrow_mut() = Some(chooser.clone());
-            let pending = Rc::downgrade(&pending);
-            chooser.connect_response(move |chooser, response| {
-                if response == gtk::ResponseType::Accept
-                    && let Some(path) = chooser.file().and_then(|file| file.path())
-                    && let Err(error) = engine.load_subtitle(&path)
-                {
-                    status.set_text(&error);
-                }
-                chooser.destroy();
-                if let Some(pending) = pending.upgrade() {
-                    pending.borrow_mut().take();
+            pending.set(Some(&chooser));
+            let pending = pending.clone();
+            jwm_content_ui::forms::present_file_chooser(&chooser, move |file| {
+                pending.set(None);
+                let Some(file) = file else { return };
+                // Next can replace even a repeated path while the native
+                // chooser is open. Only attach subtitles to the original item.
+                if engine.source_generation() != Some(source) {
+                    status.set_text("Video changed. Choose subtitles for the current video.");
+                } else if let Some(path) = file.path() {
+                    if let Err(error) = engine.load_subtitle(&path) {
+                        status.set_text(&error);
+                    }
+                } else {
+                    status.set_text("Choose a local subtitle file");
                 }
             });
-            chooser.show();
         });
     }
     {
         let engine = engine.clone();
         let status = status.clone();
         let updating = update_seek.clone();
+        let shown_source = seek_source.clone();
         subtitle_delay.connect_value_changed(move |spin| {
             if !updating.get()
+                && shown_source.get() == engine.source_generation()
                 && let Err(error) = engine.set_subtitle_delay(spin.value())
             {
                 status.set_text(&error);
@@ -825,9 +1011,10 @@ fn open_window(
         let controls = controls.clone();
         let timeline = timeline.clone();
         let pending_seek = pending_seek.clone();
+        let service = service.clone();
         window.connect_close_request(move |_| {
             pending_seek.close();
-            if let Err(error) = engine.checkpoint() {
+            if let Err(error) = controls.checkpoint_window(&engine, true) {
                 eprintln!("Playback position could not be saved: {error}");
             }
             if let Err(error) = engine.shutdown() {
@@ -836,7 +1023,12 @@ fn open_window(
             if let Some(timeline) = &timeline {
                 timeline.shutdown();
             }
-            controls.deactivate(&engine);
+            if controls.is_active(&engine) {
+                controls.deactivate(&engine);
+                if let Some(service) = &service {
+                    service.publish();
+                }
+            }
             gtk::glib::Propagation::Proceed
         });
     }
@@ -866,7 +1058,8 @@ fn open_window(
                 if active.is_empty() { "No active decoder" } else { &active },
                 report.negotiated_video_caps.as_deref().unwrap_or("No negotiated frames"),
                 engine.presentation_description(),
-                if report.software_only { "Software only" } else { "GStreamer automatic selection" });
+                if engine.using_software_recovery() { "Software retry for this video" }
+                else if report.software_only { "Software only" } else { "GStreamer automatic selection" });
             let label = gtk::Label::new(Some(&text));
             label.set_selectable(true); label.set_wrap(true);
             label.set_margin_top(16); label.set_margin_bottom(16); label.set_margin_start(16); label.set_margin_end(16);
@@ -885,17 +1078,17 @@ fn open_window(
             details.append(&selected("Audio track", Some(engine.selected_audio()), engine.audio_tracks()));
             details.append(&selected("Subtitle track", engine.selected_subtitle(), engine.subtitle_tracks()));
             details.append(&label);
-            let scroll = gtk::ScrolledWindow::builder().child(&details).build();
-            gtk::Window::builder().title("Playback information").transient_for(&window)
-                .default_width(620).default_height(450).child(&scroll).build().present();
+            playback_information_window(&window, &details).present();
         });
     }
     {
         let engine = engine.clone();
         let status = status.clone();
         let updating = update_seek.clone();
+        let shown_source = seek_source.clone();
         speed.connect_value_changed(move |speed| {
             if !updating.get()
+                && shown_source.get() == engine.source_generation()
                 && let Err(error) = engine.set_playback_speed(speed.value())
             {
                 status.set_text(&error);
@@ -1119,33 +1312,39 @@ fn open_window(
         }
     }
     let weak_window = window.downgrade();
+    let mut picture_clock = PictureClock::default();
+    picture_clock.update(&picture, &engine, resetting_delay.get());
     let mut checkpoint_at = std::time::Instant::now();
     let mut audio_labels = Vec::new();
     let mut subtitle_labels = Vec::new();
     let mut current_audio = Vec::new();
     let mut current_subtitles = Vec::new();
     let mut shown_queue = Vec::new();
+    let mut shown_markers = (None, None);
     gtk::glib::timeout_add_local(Duration::from_millis(33), move || {
         if weak_window.upgrade().is_none() {
             return gtk::glib::ControlFlow::Break;
         }
-        let queue_update = engine.queued_paths_if_changed(&shown_queue);
-        let queue_nonempty = queue_update
-            .as_ref()
-            .map_or(!shown_queue.is_empty(), |paths| !paths.is_empty());
+        picture_clock.update(&picture, &engine, resetting_delay.get());
+        refresh_video_queue(&engine, &queue_list, &status, &mut shown_queue);
+        let queue_nonempty = !shown_queue.is_empty();
         let remote = engine.is_remote();
+        let duration = engine.duration();
+        let timeline_error = engine.timeline_capability().err();
+        let timeline = timeline_error.is_none();
         next.set_sensitive(!remote && queue_nonempty);
         enqueue.set_sensitive(!remote);
         restore_queue.set_sensitive(!remote);
         queue_expander.set_sensitive(!remote);
         cancel_network.set_sensitive(remote);
-        refresh_video_queue_caption(&queue_caption, remote);
+        refresh_video_queue_caption(&queue_expander, &queue_caption, remote);
         if remote {
-            let duration = engine
-                .stream_duration()
-                .map(|seconds| format!("{seconds:.1} s"))
-                .unwrap_or_else(|| "Length unavailable".into());
-            let seeking = if engine.timeline_capability().is_ok() {
+            let duration = if duration > 0. {
+                format!("{duration:.1} s")
+            } else {
+                "Length unavailable".into()
+            };
+            let seeking = if timeline {
                 "Seeking available"
             } else {
                 "Not seekable"
@@ -1154,60 +1353,44 @@ fn open_window(
                 "{} · {duration} · {seeking}",
                 engine.network_status()
             ));
-            network_state.set_tooltip_text(engine.network_uri().as_deref());
         } else {
             network_state.set_text("");
-            network_state.set_tooltip_text(None);
         }
 
-        if let Some(queued) = queue_update {
-            while let Some(child) = queue_list.first_child() {
-                queue_list.remove(&child);
-            }
-            for (index, path) in queued.iter().enumerate() {
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let label = gtk::Label::new(Some(&path.display().to_string()));
-                label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-                label.set_hexpand(true);
-                let remove = gtk::Button::with_label("Remove");
-                let engine = engine.clone();
-                let status = status.clone();
-                let expected = path.clone();
-                remove.connect_clicked(move |_| {
-                    if let Err(error) = engine.remove_queued_if(index, &expected) {
-                        status.set_text(&error);
-                    }
-                });
-                row.append(&label);
-                row.append(&remove);
-                queue_list.append(&row);
-            }
-            shown_queue = queued;
-        }
         engine.record_recent_open();
         if checkpoint_at.elapsed() >= Duration::from_secs(5) {
-            if let Err(error) = engine.checkpoint() {
+            if let Err(error) = controls.checkpoint_window(&engine, false) {
                 status.set_text(&error);
             }
             checkpoint_at = std::time::Instant::now();
         }
-        play.set_label(if engine.is_playing() { "Pause" } else { "Play" });
+        refresh_transport_labels(
+            &play,
+            &speed,
+            &seek,
+            engine.playback_requested(),
+            timeline_error.as_deref(),
+        );
         let opening_anchor = engine.knowledge_media_pending();
         play.set_sensitive(!opening_anchor);
-        let duration = engine.duration();
         update_seek.set(true);
         let source = engine.source_generation();
-        seek_source.set(source);
+        let source_changed = seek_source.replace(source) != source;
+        if source_changed {
+            network_state.set_tooltip_text(engine.network_uri().as_deref());
+        }
         seek.set_range(0., duration.max(1.));
         // A throttled drag still owns this range. Do not snap the thumb
         // back to playback until that latest target is dispatched.
         if !pending_seek.pending_for(source) {
-            seek.set_value(engine.position());
+            if let Some(position) = engine.observed_position() {
+                seek.set_value(position);
+            } else if source_changed || duration <= 0. {
+                seek.set_value(0.);
+            }
         }
         load_subtitles.set_sensitive(
-            !engine.is_remote()
-                && !engine.subtitles_loading()
-                && (engine.is_paused() || engine.is_playing()),
+            !remote && !engine.subtitles_loading() && (engine.is_paused() || engine.is_playing()),
         );
         engine.audio_tracks_into(&mut current_audio);
         if current_audio != audio_labels {
@@ -1217,8 +1400,8 @@ fn open_window(
             }
             std::mem::swap(&mut audio_labels, &mut current_audio);
         }
-        audio.set_sensitive(!audio_labels.is_empty() && (!remote || engine.is_seekable()));
-        audio.set_active_id(Some(&engine.selected_audio().to_string()));
+        let tracks_available = !remote || engine.is_seekable();
+        audio.set_sensitive(!audio_labels.is_empty() && tracks_available);
         engine.subtitle_tracks_into(&mut current_subtitles);
         if current_subtitles != subtitle_labels {
             subtitles.remove_all();
@@ -1228,31 +1411,37 @@ fn open_window(
             }
             std::mem::swap(&mut subtitle_labels, &mut current_subtitles);
         }
-        subtitles.set_sensitive(!remote || engine.is_seekable());
-        subtitles.set_active_id(Some(
-            &engine
-                .selected_subtitle()
-                .map_or_else(|| "off".into(), |index| index.to_string()),
-        ));
-        speed.set_value(engine.playback_speed());
-        let editing_delay = weak_window
+        subtitles.set_sensitive(tracks_available);
+        refresh_track_selection(
+            &audio,
+            engine.selected_audio(),
+            &subtitles,
+            engine.selected_subtitle(),
+        );
+        let focus = weak_window
             .upgrade()
-            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window))
-            .is_some_and(|focus| focus == subtitle_delay || focus.is_ancestor(&subtitle_delay));
-        if !resetting_delay.get()
-            && (!editing_delay || subtitle_delay.value() != engine.subtitle_delay())
-        {
-            subtitle_delay.set_value(engine.subtitle_delay());
+            .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+        refresh_playback_spin(
+            &speed,
+            engine.playback_speed(),
+            focus.as_ref(),
+            source_changed,
+        );
+        if source_changed || !resetting_delay.get() {
+            refresh_playback_spin(
+                &subtitle_delay,
+                engine.subtitle_delay(),
+                focus.as_ref(),
+                source_changed,
+            );
         }
-        let delay_enabled = engine.timeline_capability().is_ok()
+        let delay_enabled = timeline
             && !engine.subtitles_loading()
             && !engine.resuming()
             && engine.last_sink_frame().is_some()
             && (engine.is_paused() || engine.is_playing());
         subtitle_delay.set_sensitive(delay_enabled);
         reset_delay.set_sensitive(delay_enabled && engine.subtitle_delay() != 0.);
-        let timeline_error = engine.timeline_capability().err();
-        let timeline = timeline_error.is_none();
         step.set_sensitive(
             timeline
                 && engine.is_paused()
@@ -1266,17 +1455,18 @@ fn open_window(
                 && picture.paintable().is_some()
                 && !engine.resuming(),
         );
-        speed.set_tooltip_text(timeline_error.as_deref().or(Some("Playback speed")));
-        seek.set_tooltip_text(timeline_error.as_deref());
         speed.set_sensitive(timeline && !opening_anchor);
         seek.set_sensitive(timeline && duration > 0. && !opening_anchor);
         let (a, b) = engine.repeat_markers();
-        let marker = |value: Option<f64>| {
-            value
-                .map(|value| format!("{value:.3} s"))
-                .unwrap_or_else(|| "—".into())
-        };
-        repeat_state.set_text(&format!("A {} · B {}", marker(a), marker(b)));
+        if shown_markers != (a, b) {
+            let marker = |value: Option<f64>| {
+                value
+                    .map(|value| format!("{value:.3} s"))
+                    .unwrap_or_else(|| "—".into())
+            };
+            repeat_state.set_text(&format!("A {} · B {}", marker(a), marker(b)));
+            shown_markers = (a, b);
+        }
         mark_a.set_sensitive(
             timeline && !opening_anchor && (engine.is_playing() || engine.is_paused()),
         );
@@ -1297,7 +1487,9 @@ fn open_window(
                 Err(error) => status.set_text(&error),
             }
         }
-        if let Some(service) = &service {
+        if let Some(service) = &service
+            && controls.is_active(&engine)
+        {
             service.publish();
         }
         gtk::glib::ControlFlow::Continue
@@ -1312,6 +1504,248 @@ static DEFAULT_CONTEXT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn native_playback_information_closes_only_with_its_player() {
+        gtk::init().expect("GTK display");
+        let open = || {
+            let player = gtk::Window::new();
+            player.present();
+            let details = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let info = playback_information_window(&player, &details);
+            info.present();
+            assert!(info.is_visible() && !info.is_modal());
+            assert_eq!(info.transient_for().as_ref(), Some(&player));
+            (player, info)
+        };
+        let (first, first_info) = open();
+        let (second, second_info) = open();
+        second_info.set_visible(false);
+        second_info.present();
+        assert_eq!(second_info.transient_for().as_ref(), Some(&second));
+        first.close();
+        drop(first);
+        assert!(!first_info.is_visible());
+        assert!(first_info.transient_for().is_none());
+        assert!(second.is_visible() && second_info.is_visible());
+        assert_eq!(second_info.transient_for().as_ref(), Some(&second));
+        second_info.close();
+        assert!(second_info.transient_for().is_none());
+        assert!(second.is_visible());
+        second.close();
+    }
+
+    #[test]
+    fn only_new_frames_extend_the_paused_picture_clock() {
+        let mut clock = PictureClock::default();
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!clock.recent_frame(0, start));
+        assert!(clock.recent_frame(1, start));
+        assert!(clock.recent_frame(1, at(299)));
+        assert!(!clock.recent_frame(1, at(300)));
+        assert!(clock.recent_frame(2, at(320)));
+        assert!(clock.recent_frame(5, at(420)));
+        assert!(clock.recent_frame(5, at(719)));
+        assert!(!clock.recent_frame(0, at(719)));
+        assert!(!clock.recent_frame(0, at(720)));
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn native_picture_clock_rearms_for_paint_and_removes_old_ticks() {
+        gtk::init().expect("GTK display");
+        let native = Engine::new_native(true).unwrap();
+        assert!(native.paintable().is_some());
+        let picture = gtk::Picture::new();
+        let placeholder = gtk::gdk::Paintable::new_empty(8, 8);
+        let window = gtk::Window::builder().child(&picture).build();
+        window.present();
+        let clock = picture.frame_clock().unwrap();
+        let draw = || {
+            let start = clock.frame_counter();
+            picture.queue_draw();
+            let limit = std::time::Instant::now() + Duration::from_secs(3);
+            while clock.frame_counter() <= start {
+                assert!(std::time::Instant::now() < limit, "GTK frame timeout");
+                gtk::glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut updates = PictureClock::default();
+        for _ in 0..3 {
+            for _ in 0..10 {
+                updates.update(&picture, &native, true);
+            }
+            assert!(updates.tick.is_some());
+            picture.set_paintable(Some(&placeholder));
+            draw();
+            assert!(picture.paintable().is_none());
+            updates.update(&picture, &native, false);
+            assert!(updates.tick.is_none());
+            // An unrelated paint must not run an abandoned frame callback.
+            picture.set_paintable(Some(&placeholder));
+            draw();
+            assert_eq!(picture.paintable().as_ref(), Some(&placeholder));
+            updates.update(&picture, &native, false);
+            assert!(picture.paintable().is_none());
+        }
+        let mapped = Engine::new(true).unwrap();
+        updates.update(&picture, &mapped, false);
+        assert!(updates.tick.is_some(), "mapped textures need frame ticks");
+        drop(updates);
+        picture.set_paintable(Some(&placeholder));
+        draw();
+        assert_eq!(picture.paintable().as_ref(), Some(&placeholder));
+        window.close();
+        println!("VIDEO_PICTURE_CLOCK 3 paint cycles, no stale ticks, mapped fallback active");
+    }
+
+    #[test]
+    #[ignore = "requires a private GTK display"]
+    fn native_transport_feedback_only_notifies_changes() {
+        gtk::init().expect("GTK display");
+        let play = gtk::Button::with_label("Play");
+        let speed = gtk::SpinButton::with_range(0.25, 4., 0.25);
+        let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
+        let notifications = Rc::new(Cell::new(0));
+        for (widget, property) in [
+            (play.upcast_ref::<gtk::Widget>(), "label"),
+            (speed.upcast_ref(), "tooltip-text"),
+            (seek.upcast_ref(), "tooltip-text"),
+        ] {
+            let count = notifications.clone();
+            widget.connect_notify_local(Some(property), move |_, _| count.set(count.get() + 1));
+        }
+        for (playing, error) in [
+            (false, None),
+            (true, None),
+            (true, Some("This network stream is not seekable")),
+            (false, None),
+        ] {
+            refresh_transport_labels(&play, &speed, &seek, playing, error);
+            assert_eq!(
+                play.label().as_deref(),
+                Some(if playing { "Pause" } else { "Play" })
+            );
+            assert_eq!(
+                speed.tooltip_text().as_deref(),
+                error.or(Some("Playback speed"))
+            );
+            assert_eq!(seek.tooltip_text().as_deref(), error);
+            assert!(notifications.replace(0) > 0);
+            for _ in 0..90 {
+                refresh_transport_labels(&play, &speed, &seek, playing, error);
+            }
+            assert_eq!(notifications.get(), 0);
+        }
+        println!(
+            "VIDEO_TRANSPORT_LABELS 4 transitions, 360 stable refreshes, 0 duplicate notifications"
+        );
+        let audio = gtk::ComboBoxText::new();
+        let subtitles = gtk::ComboBoxText::new();
+        subtitles.append(Some("off"), "Off");
+        for selector in [&audio, &subtitles] {
+            selector.append(Some("0"), "First");
+            selector.append(Some("1"), "Second");
+            let count = notifications.clone();
+            selector
+                .connect_notify_local(Some("active-id"), move |_, _| count.set(count.get() + 1));
+        }
+        for (sound, text) in [(0, None), (0, Some(0)), (1, Some(1)), (1, None)] {
+            refresh_track_selection(&audio, sound, &subtitles, text);
+            assert_eq!(audio.active_id().unwrap(), sound.to_string());
+            assert_eq!(
+                subtitles.active_id().unwrap(),
+                text.map_or_else(|| "off".into(), |id| id.to_string())
+            );
+            assert!(notifications.replace(0) > 0);
+            for _ in 0..90 {
+                refresh_track_selection(&audio, sound, &subtitles, text);
+            }
+            assert_eq!(notifications.get(), 0);
+        }
+        println!(
+            "VIDEO_TRACK_SELECTION 4 transitions, 360 stable refreshes, 0 duplicate notifications"
+        );
+
+        let window = gtk::Window::builder().child(&speed).build();
+        speed.set_digits(2);
+        speed.set_numeric(true);
+        speed.set_value(1.);
+        window.present();
+        assert!(speed.grab_focus());
+        let focus = GtkWindowExt::focus(&window).expect("spin entry focus");
+        speed.set_text("2");
+        for _ in 0..90 {
+            refresh_playback_spin(&speed, 1., Some(&focus), false);
+        }
+        assert_eq!(speed.text(), "2");
+        assert_eq!(speed.value(), 1.);
+        refresh_playback_spin(&speed, 1.5, Some(&focus), false);
+        assert_eq!(speed.value(), 1.5);
+        let external = speed.text();
+        assert_ne!(external, "2");
+        speed.set_text("3");
+        refresh_playback_spin(&speed, 1.5, Some(&focus), true);
+        assert_eq!(speed.text(), external);
+        window.destroy();
+    }
+
+    fn check_queue_rows(list: &gtk::ListBox, window: &gtk::Window) {
+        let path = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let engine = Engine::new(true).unwrap();
+        let status = gtk::Label::new(None);
+        let mut shown = Vec::new();
+        let remove = |index| {
+            list.row_at_index(index)
+                .unwrap()
+                .child()
+                .unwrap()
+                .last_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap()
+        };
+        engine.enqueue(&vec![path.clone(); 128]).unwrap();
+        refresh_video_queue(&engine, list, &status, &mut shown);
+        let buttons = (0..128).map(remove).collect::<Vec<_>>();
+        assert!(buttons[1].grab_focus());
+        assert_eq!(
+            GtkWindowExt::focus(window).as_ref(),
+            Some(buttons[1].upcast_ref::<gtk::Widget>())
+        );
+
+        // Playback can consume the first occurrence before the next GTK tick.
+        // Even though the next path matches, the stale click must do nothing.
+        engine.remove_queued_if(0, &path).unwrap();
+        buttons[0].emit_clicked();
+        assert_eq!(engine.queued_paths().len(), 127);
+        assert!(status.text().contains("Queue changed"));
+        // Replenish before refresh so the path sequence is identical.
+        engine.enqueue(std::slice::from_ref(&path)).unwrap();
+        refresh_video_queue(&engine, list, &status, &mut shown);
+        for index in 0..127 {
+            assert_eq!(remove(index), buttons[index as usize + 1]);
+        }
+        assert!(!buttons.contains(&remove(127)));
+        assert_eq!(
+            GtkWindowExt::focus(window).as_ref(),
+            Some(buttons[1].upcast_ref::<gtk::Widget>())
+        );
+        // A retained button must still delete its own occurrence after a move.
+        buttons[64].emit_clicked();
+        refresh_video_queue(&engine, list, &status, &mut shown);
+        assert_eq!(shown.len(), 127);
+        assert_eq!(remove(62), buttons[63]);
+        assert_eq!(remove(63), buttons[65]);
+        assert!(list.row_at_index(127).is_none());
+        buttons[64].emit_clicked();
+        assert_eq!(engine.queued_paths().len(), 127);
+        engine.shutdown().unwrap();
+        println!("VIDEO_QUEUE_ROWS duplicates=128 retained=127 stale_clicks_rejected=2");
+    }
 
     #[test]
     #[ignore = "requires a private GTK display"]
@@ -1337,7 +1771,7 @@ mod tests {
         for (index, remote) in [false, true, false, true, false].into_iter().enumerate() {
             for _ in 0..128 {
                 expander.set_sensitive(!remote);
-                refresh_video_queue_caption(&caption, remote);
+                refresh_video_queue_caption(&expander, &caption, remote);
                 assert_eq!(
                     expander.label_widget().as_ref(),
                     Some(caption.upcast_ref::<gtk::Widget>())
@@ -1358,6 +1792,8 @@ mod tests {
             }
         }
         println!("VIDEO_QUEUE_CAPTION 640 refreshes, 4 text changes, 0 widget replacements");
+        expander.set_expanded(true);
+        check_queue_rows(&queue, &window);
         window.close();
     }
 }

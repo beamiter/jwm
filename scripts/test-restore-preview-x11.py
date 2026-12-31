@@ -1,54 +1,52 @@
 #!/usr/bin/env python3
 """Isolated Xvfb regression for the default restore shortcut (no live desktop).
 
-Build jwm and jwm-tool with backend-x11rb first. Requires Xvfb, xdpyinfo,
-xdotool and xmessage. Exits nonzero on any missing dependency or assertion.
+Build jwm and jwm-tool with the selected backend first. Requires Xvfb,
+dbus-run-session, xdpyinfo, xdotool and xmessage.
 """
+import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 
-from fixtures.xvfb import start_xvfb
-
 ROOT = Path(__file__).resolve().parents[1]
-BIN = Path(os.environ.get("JWM_TEST_BIN_DIR", ROOT / "target/debug"))
+SPEC = importlib.util.spec_from_file_location("private_desktop", ROOT / "eva/tests/desktop-ipc.py")
+FIXTURE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(FIXTURE)
 
 
 def main():
-    for command in ["Xvfb", "xdpyinfo", "xdotool", "xmessage"]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("x11rb", "xcb"), default="x11rb")
+    parser.add_argument("--bin-dir", type=Path,
+                        default=Path(os.environ.get("JWM_TEST_BIN_DIR", ROOT / "target/debug")))
+    args = parser.parse_args()
+    binary = args.bin_dir / "jwm"
+    tool = args.bin_dir / "jwm-tool"
+    for command in ["Xvfb", "dbus-run-session", "xdpyinfo", "xdotool", "xmessage"]:
         if not shutil.which(command):
             raise RuntimeError(f"missing required executable: {command}")
     with tempfile.TemporaryDirectory(prefix="jwm-restore-x11-") as directory:
         work = Path(directory)
-        env = dict(os.environ, XDG_CONFIG_HOME=str(work / "config"),
-                   XDG_RUNTIME_DIR=str(work / "runtime"),
-                   XDG_CACHE_HOME=str(work / "cache"), LIBGL_ALWAYS_SOFTWARE="1")
+        env = FIXTURE.isolated_environment()
+        for var in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME",
+                    "XDG_STATE_HOME", "XDG_DATA_HOME"):
+            (work / var).mkdir(mode=0o700)
+            env[var] = str(work / var)
         # Xvfb's software EGL can lack pixmap imports. Use the same GLX
         # path as the other picker tests unless explicitly testing an API.
-        env.setdefault("JWM_COMPOSITOR_API", "glx")
-        (work / "runtime").mkdir(mode=0o700)
-        # Fail clearly in sandboxes that prohibit even AF_UNIX creation,
-        # before Xvfb scans tens of thousands of unavailable display numbers.
-        probe = socket.socket(socket.AF_UNIX)
-        try:
-            probe.bind(str(work / "socket-probe"))
-        finally:
-            probe.close()
-        children = []
-        log = (work / "session.log").open("w+")
+        env.update(LIBGL_ALWAYS_SOFTWARE="1", DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"),
+                   JWM_COMPOSITOR_API=os.environ.get("JWM_COMPOSITOR_API", "glx"))
+        children = FIXTURE.Children()
+        log = work / "session.log"
 
         def run(*args):
             return subprocess.check_output(args, env=env, text=True, stderr=subprocess.STDOUT, timeout=10)
-
-        def spawn(*args, **kwargs):
-            child = subprocess.Popen(args, env=env, stdout=log, stderr=log, **kwargs)
-            children.append(child)
-            return child
 
         def wait_for(predicate):
             deadline = time.monotonic() + 10
@@ -63,7 +61,7 @@ def main():
             raise AssertionError("timed out waiting for X11/JWM state")
 
         def msg(name, args=None):
-            command = [str(BIN / "jwm-tool"), "msg", name, "--raw"]
+            command = [tool, "msg", name, "--raw"]
             if args is not None:
                 command += ["--args", json.dumps(args)]
             result = json.loads(run(*command))
@@ -78,17 +76,18 @@ def main():
             time.sleep(0.15)
 
         try:
-            env["DISPLAY"] = start_xvfb(spawn)
+            env["DISPLAY"] = children.display("Xvfb", env, work)
             run("xdpyinfo")
-            run(str(BIN / "jwm"), "--backend", "x11rb", "--gen-config")
-            config = work / "config/jwm/config_x11.toml"
-            text = config.read_text().replace('show_bar = true', 'show_bar = false')
-            # Exercise native preview rendering with software GL; no bar child.
-            text = text.replace('wallpaper_effect = "daily"', 'wallpaper_effect = "none"')
+            run(binary, "--backend", args.backend, "--gen-config")
+            config = work / "XDG_CONFIG_HOME/jwm/config_x11.toml"
+            text = FIXTURE.disable_desktop_shell(config.read_text())
+            text = FIXTURE.edit_setting(text, "status_bar", "show_bar", "false")
+            text = FIXTURE.edit_setting(text, "behavior", "wallpaper_effect", '"off"', False)
             config.write_text(text)
-            spawn(str(BIN / "jwm"), "--backend", "x11rb")
+            children.spawn(["dbus-run-session", "--", binary, "--backend", args.backend], env, log)
             wait_for(lambda: msg("get_monitors"))
-            spawn("xmessage", "-name", "RestoreRegression", "-geometry", "400x260+120+100", "restore regression")
+            children.spawn(["xmessage", "-name", "RestoreRegression", "-geometry", "400x260+120+100",
+                            "restore regression"], env, work / "client.log")
             target = wait_for(lambda: next((w for w in windows() if "RestoreRegression" in str(w)), None))
             target_id = target["id"]
             current = lambda: next(w for w in windows() if w["id"] == target_id)
@@ -115,20 +114,11 @@ def main():
                 assert restored[field] == before[field], (field, before, restored)
             print("PASS: Alt+N; Alt+Ctrl+N/Escape cancellation; cross-tag floating restore, geometry and focus")
         except BaseException:
-            log.flush()
-            log.seek(0)
-            print(log.read()[-12000:])
+            if log.exists():
+                print(log.read_text(errors="replace")[-12000:])
             raise
         finally:
-            for child in reversed(children):
-                if child.poll() is None:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait(timeout=5)
-            log.close()
+            children.close()
 
 
 if __name__ == "__main__":

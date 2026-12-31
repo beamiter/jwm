@@ -227,15 +227,9 @@ async fn read(
         }
     }
     .map_err(|error| format!("无法读取远程文件：{error}"))?;
-    let decode_cancel = Cancellation::default();
-    let handler = cancel.connect_cancelled({
-        let decode_cancel = decode_cancel.clone();
-        move |_| decode_cancel.cancel()
-    });
+    let cancellation = crate::local_cancellation::LocalCancellation::new(cancel);
+    let decode_cancel = cancellation.token();
     let decoded = gio::spawn_blocking(move || decode(bytes, format, &decode_cancel)).await;
-    if let Some(handler) = handler {
-        cancel.disconnect_cancelled(handler);
-    }
     decoded.map_err(|_| "无法解码远程预览。".to_owned())?
 }
 
@@ -287,6 +281,7 @@ fn render(body: &gtk::Box, content: Content) -> String {
                 .bottom_margin(8)
                 .build();
             text.set_widget_name("jwm-files-remote-preview-text");
+            let wrap_mode = crate::preview_ui::automatic_wrap(&preview.text);
             text.buffer().set_text(&preview.text);
             let scroll = gtk::ScrolledWindow::builder()
                 .vexpand(true)
@@ -304,7 +299,7 @@ fn render(body: &gtk::Box, content: Content) -> String {
                     return;
                 };
                 let (mode, horizontal) = if button.is_active() {
-                    (gtk::WrapMode::WordChar, gtk::PolicyType::Never)
+                    (wrap_mode, gtk::PolicyType::Never)
                 } else {
                     (gtk::WrapMode::None, gtk::PolicyType::Automatic)
                 };
@@ -354,6 +349,47 @@ fn render(body: &gtk::Box, content: Content) -> String {
 mod tests {
     use super::*;
 
+    fn text_controls(body: &gtk::Box) -> (gtk::ToggleButton, gtk::TextView) {
+        let wrap = body
+            .first_child()
+            .and_downcast::<gtk::ToggleButton>()
+            .unwrap();
+        let text = wrap
+            .next_sibling()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::TextView>()
+            .unwrap();
+        (wrap, text)
+    }
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn native_remote_generated_line_respects_manual_wrap() {
+        gtk::init().unwrap();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let content = "x".repeat(TEXT_PREVIEW_LIMIT);
+        render(
+            &body,
+            Content::Text(TextPreview {
+                text: content.clone(),
+                truncated: false,
+            }),
+        );
+        let (wrap, text) = text_controls(&body);
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::None);
+        wrap.set_active(true);
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::Char);
+        wrap.set_active(false);
+        assert_eq!(text.wrap_mode(), gtk::WrapMode::None);
+        let buffer = text.buffer();
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+            content
+        );
+    }
+
     #[test]
     #[ignore = "requires a private X11 display and xdotool"]
     fn native_remote_text_preview_can_wrap_without_changing_content() {
@@ -370,17 +406,7 @@ mod tests {
             ),
             "大文件，仅显示开头（最多 128 KiB）。"
         );
-        let wrap = body
-            .first_child()
-            .and_downcast::<gtk::ToggleButton>()
-            .unwrap();
-        let text = wrap
-            .next_sibling()
-            .and_downcast::<gtk::ScrolledWindow>()
-            .unwrap()
-            .child()
-            .and_downcast::<gtk::TextView>()
-            .unwrap();
+        let (wrap, text) = text_controls(&body);
         let window = gtk::Window::builder()
             .title("JWM remote preview wrap fixture")
             .default_width(420)

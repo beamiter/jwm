@@ -107,6 +107,7 @@
 
 mod cache;
 mod handlers;
+mod subsurface_layout;
 mod transaction;
 mod tree;
 
@@ -173,6 +174,9 @@ pub struct SurfaceData {
     pub data_map: UserDataMap,
     /// The double-buffered typemap storage of this surface
     pub cached_state: MultiCache,
+    /// The last applied parent commit changed a child position or the
+    /// stacking order. This can require repainting without buffer damage.
+    pub subsurface_layout_changed: bool,
 }
 
 /// New buffer assignation for a surface
@@ -587,6 +591,10 @@ pub trait CompositorHandler {
         let _ = surface;
         let _ = parent;
     }
+
+    /// A sub-surface was detached, either by releasing its role or by
+    /// destroying its wl_surface. The unmap takes effect without a commit.
+    fn subsurface_removed(&mut self, _surface: &WlSurface) {}
 
     /// Surface commit handler
     ///

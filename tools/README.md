@@ -185,6 +185,10 @@ jwm-tool debug
 周期、截图能力、策略场景、干净退出。每一步都有显式超时;失败时保
 留唯一一份日志目录并在报告中给出可执行的下一步。
 
+每轮的 JWM 子进程只把日志写入该轮目录中的 `jwm.log`。Xephyr 下的
+X11 测试会关闭宿主触控板回退，测试客户端也会清除继承的
+`WAYLAND_SOCKET`，使用本轮显示服务。这些设置只对测试进程生效。
+
 ```bash
 jwm-tool nested-smoke                 # 按宿主会话自动选择全部后端
 jwm-tool nested-smoke --backend winit # 只测 wayland-winit

@@ -120,6 +120,19 @@ impl App {
         }
     }
 
+    pub(crate) fn install_preview_wake(&self, wake: &crate::worker_wake::Wake) {
+        if let Document::Notes(notes) = &self.document
+            && notes.preview.enabled
+        {
+            notes.preview.install_wake(wake);
+        }
+        if let Some(view) = self.active_media()
+            && view.loading()
+        {
+            view.install_wake(wake);
+        }
+    }
+
     pub(super) fn active_media(&self) -> Option<&MediaPreview> {
         match (&self.dialog, &self.document) {
             (Some(Dialog::Media(view)), _) | (None, Document::Media(view)) => Some(view),
@@ -394,6 +407,49 @@ impl App {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn media_completion_wakes_the_current_preview_and_hidden_caret_stays_idle() {
+        use crate::worker_wake::Wake;
+        use std::{sync::mpsc, time::Duration};
+
+        let root = std::env::temp_dir().join(jwm_knowledge::markdown::new_id().unwrap());
+        fs::create_dir(&root).unwrap();
+        let path = root.join("source.md");
+        fs::write(&path, "note").unwrap();
+        let picture = root.join("picture.png");
+        let mut app = App::new(true, vec![path]).unwrap();
+        app.focused = true;
+        for valid in [true, false] {
+            if valid {
+                image::RgbaImage::new(256, 128).save(&picture).unwrap();
+            } else {
+                fs::write(&picture, "not an image").unwrap();
+            }
+            app.dropped(picture.clone());
+            let (send, events) = mpsc::channel();
+            let callback: Wake = std::sync::Arc::new(move || {
+                let _ = send.send(());
+            });
+            app.install_preview_wake(&callback);
+            // A fast decoder may publish before registration. The first
+            // poll handles that case, otherwise the worker must wake us.
+            if !app.active_media_mut().unwrap().poll() {
+                events.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(app.tick());
+            }
+            let view = app.active_media().unwrap();
+            assert!(!view.loading());
+            assert_eq!(view.status().contains("图片预览"), valid);
+            app.next_blink = std::time::Instant::now();
+            assert!(!app.tick());
+            app.action(Action::Cancel);
+            assert!(app.active_media().is_none());
+            app.next_blink = std::time::Instant::now();
+            assert!(app.tick());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn image_drop_is_modal_and_preserves_the_unsaved_editor_and_navigation() {

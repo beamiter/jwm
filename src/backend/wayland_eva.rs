@@ -19,6 +19,9 @@ impl EvaElement {
     pub(crate) fn update(&mut self, snapshot: &serde_json::Value) -> bool {
         self.state.update(snapshot, Instant::now())
     }
+    pub(crate) fn visible(&self) -> bool {
+        self.state.visible()
+    }
     pub(crate) fn needs_frame(&self) -> bool {
         self.state.needs_frame(Instant::now())
     }

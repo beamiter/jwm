@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check workspace, tab, switcher and launcher actions in private X11 sessions.
 
-Build jwm first. Requires Xvfb with GLX, dbus-run-session, xmessage and xdotool.
+Build jwm first. Requires Xvfb with GLX, dbus-run-session, xmessage, xprop and xdotool.
 Each test owns its display, runtime directory, session bus and all test windows.
 """
 import argparse
@@ -934,6 +934,136 @@ def run_case(binary, backend, work, children):
     xdo("key", "Escape")
     wait(lambda: not panel(), "close after rearranging pins")
 
+    # Use a fresh tag for real minimize/reveal transactions. A returned
+    # singleton must reclaim its old column, and a row must rejoin its peers.
+    FIXTURE.command(ipc, "view", {"tag": 256})
+    wait(lambda: query("get_monitors")[0]["active_tags"] == 256, "empty scrolling workspace")
+    FIXTURE.command(ipc, "setlayout", {"layout": "scrolling"})
+
+    def strip():
+        return query("get_scroll")["monitors"][0]
+
+    def columns():
+        return [([w["id"] for w in col["windows"]], col["width_factor"])
+                for col in strip()["columns"]]
+
+    for index in range(3):
+        name = f"ScrollFixture{index}"
+        children.spawn(["xmessage", "-name", name, "-title", name, name], env, work / name)
+        wait(lambda: any(w["name"] == name for w in query("get_windows")), name)
+    wait(lambda: len(columns()) == 3, "three scrolling columns")
+    first, middle, last = [ids[0] for ids, _ in columns()]
+
+    def active_window():
+        # The EWMH property can be absent until the WM flushes its X11 queue.
+        return subprocess.run(["xdotool", "getactivewindow"], env=env, timeout=5,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.strip()
+
+    def minimize_and_reveal(target):
+        FIXTURE.command(ipc, "focus_window", {"id": target})
+        wait(lambda: strip()["focused_window"] == target, "focus scrolling tile")
+        # Reasserting the same visual focus must still repair native focus
+        # metadata, even when the compositor can reuse the last frame.
+        native = subprocess.check_output(["xdotool", "getwindowfocus"],
+                                         env=env, timeout=5).strip()
+        require(native and active_window() == native, "native scrolling focus")
+        subprocess.run(["xprop", "-root", "-remove", "_NET_ACTIVE_WINDOW"],
+                       env=env, check=True, timeout=5)
+        require(not active_window(), "could not clear active window")
+        FIXTURE.command(ipc, "focus_window", {"id": target})
+        wait(lambda: active_window() == native, "active window after repeated focus")
+        FIXTURE.command(ipc, "setmfact", {"value": 0.25})
+        before = columns()
+        require(any(target in ids and width == 1.25 for ids, width in before),
+                f"failed to set scrolling width {before}")
+        FIXTURE.command(ipc, "minimize", {})
+        wait(lambda: all(target not in ids for ids, _ in columns()), "minimized row removed")
+        FIXTURE.command(ipc, "focus_window", {"id": target})
+        wait(lambda: strip()["focused_window"] == target, "focus restored scrolling tile")
+        after = columns()
+        require(after == before, f"scrolling position or width changed {before} -> {after}")
+
+    minimize_and_reveal(first)
+    FIXTURE.command(ipc, "focus_window", {"id": last})
+    FIXTURE.command(ipc, "scrolling_consume", {"value": -1})
+    wait(lambda: [len(ids) for ids, _ in columns()] == [1, 2], "grouped scrolling rows")
+    minimize_and_reveal(last)
+
+    # Check an entire column and a single row while other tiles stay live.
+    # A maximized tile can enter PiP before returning to the strip.
+    for target, actions in [
+        (middle, ["togglepip"]),
+        (first, ["togglemaximize", "togglepip"]),
+    ]:
+        FIXTURE.command(ipc, "focus_window", {"id": target})
+        wait(lambda: strip()["focused_window"] == target, "focus before changing mode")
+        before = columns()
+        for entering, sequence in [(True, actions), (False, reversed(actions))]:
+            for action in sequence:
+                FIXTURE.command(ipc, action, {})
+                flag = "is_pip" if action == "togglepip" else "is_maximized"
+                wait(lambda: any(w["id"] == target and w[flag] == entering
+                                 for w in query("get_windows")), f"{action} state {entering}")
+                if entering:
+                    wait(lambda: all(target not in ids for ids, _ in columns()),
+                         f"{action} removed the tile")
+        wait(lambda: any(target in ids for ids, _ in columns()), "tile returned")
+        after = columns()
+        require(after == before, f"{actions} changed scrolling layout {before} -> {after}")
+
+    # Moving a visible tile leaves the hidden row in the original column.
+    # First swap its neighbor, then merge the replacement into another
+    # column so the minimized tile is the only one left in its column.
+    for action, peer, arg, restored in [
+        ("swap_direction", last, {"direction": "left"}, [[last], [middle, first]]),
+        ("scrolling_consume", first, {"value": -1}, [[last, first], [middle]]),
+    ]:
+        FIXTURE.command(ipc, "focus_window", {"id": middle})
+        wait(lambda: strip()["focused_window"] == middle, "focus top row before move")
+        FIXTURE.command(ipc, "minimize", {})
+        wait(lambda: all(middle not in ids for ids, _ in columns()), "top row hidden")
+        FIXTURE.command(ipc, "focus_window", {"id": peer})
+        wait(lambda: strip()["focused_window"] == peer, "focus remaining row")
+        FIXTURE.command(ipc, "setmfact", {"value": 0.125})
+        widths = [width for _, width in columns()]
+        FIXTURE.command(ipc, action, arg)
+        FIXTURE.command(ipc, "focus_window", {"id": middle})
+        wait(lambda: strip()["focused_window"] == middle, "restore top row after move")
+        expected = list(zip(restored, widths, strict=True))
+        actual = columns()
+        require(actual == expected, f"{action} moved a hidden row: {actual} != {expected}")
+
+    # A live UnmapNotify must hand the window back to the client. Closing
+    # the same process also unmaps it, but there is then no window to reset.
+    name = "WithdrawFixture"
+    client = children.spawn(["xmessage", "-name", name, "-title", name, name], env, work / name)
+
+    def managed():
+        return any(w["name"] == name for w in query("get_windows"))
+
+    wait(managed, "withdrawal fixture mapped")
+    xid, = subprocess.check_output(["xdotool", "search", "--name", f"^{name}$"],
+                                   env=env, text=True, timeout=8).splitlines()
+
+    def has_state(state):
+        text = subprocess.check_output(["xprop", "-id", xid, "WM_STATE"],
+                                       env=dict(env, LC_ALL="C"), text=True, timeout=8)
+        return f"window state: {state}" in text
+
+    wait(lambda: has_state("Normal"), "initial Normal state")
+    xdo("windowunmap", "--sync", xid)
+    wait(lambda: not managed() and has_state("Withdrawn"), "live client withdrawal")
+    xdo("windowmap", "--sync", xid)
+    wait(lambda: managed() and has_state("Normal"), "same client remapped")
+    log = work / "jwm.log"
+    before = log.stat().st_size
+    client.terminate()
+    client.wait(timeout=5)
+    wait(lambda: not managed(), "destroyed client retired")
+    with log.open("rb") as output:
+        output.seek(before)
+        require(b"[cleanup_window_state] Failed" not in output.read(), "cleanup after destruction")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -947,7 +1077,7 @@ def main():
                 print(f"PASS {backend} focus, tabs, workspace cards and search, switcher, Expose comparison, "
                       "app isolation and grouping, launcher, controls, layout comparison, notification sender, timed quiet, year view, "
                       "date ranges, weeks, months and quarters, world clock, meeting shifts, color contrast, clipboard ordering and separators, shortcut categories, "
-                      "appearance, date arithmetic, clipboard colors and links, ordered app pins and wallpapers")
+                      "appearance, date arithmetic, clipboard colors and links, ordered app pins, wallpapers, scrolling restore and withdrawal")
             except Exception:
                 log = Path(tmp) / "jwm.log"
                 if log.exists():

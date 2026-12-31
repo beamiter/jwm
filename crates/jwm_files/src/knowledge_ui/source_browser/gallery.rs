@@ -90,21 +90,31 @@ impl Pane {
     pub(super) fn connect(&self, view: &Rc<View>) {
         let weak = Rc::downgrade(view);
         self.grid.connect_selected_children_changed(move |grid| {
-            let Some(view) = weak
-                .upgrade()
-                .filter(|view| !view.source_browser.gallery.updating.get())
-            else {
-                return;
-            };
-            let Some(child) = grid.selected_children().first().cloned() else {
+            let Some(view) = weak.upgrade().filter(|view| {
+                !view.source_browser.updating.get()
+                    && !view.source_browser.gallery.updating.get()
+                    && !view.source_browser.filter_pending()
+            }) else {
                 return;
             };
             let list = &view.source_browser.list;
-            list.select_row(list.row_at_index(child.index()).as_ref());
+            if let Some(child) = grid.selected_children().first() {
+                if let Some(row) = list.row_at_index(child.index()) {
+                    list.select_row(Some(&row));
+                }
+            } else {
+                list.unselect_all();
+            }
         });
         let weak = Rc::downgrade(view);
-        self.grid.connect_child_activated(move |_, child| {
+        self.grid.connect_child_activated(move |grid, child| {
             let Some(view) = weak.upgrade() else { return };
+            if view.source_browser.gallery.updating.get()
+                || view.source_browser.filter_pending()
+                || child.parent().as_ref() != Some(grid.upcast_ref())
+            {
+                return;
+            }
             let list = &view.source_browser.list;
             if let Some(row) = list.row_at_index(child.index()) {
                 list.select_row(Some(&row));
@@ -113,9 +123,9 @@ impl Pane {
         });
     }
 
-    pub(super) fn select(&self, index: i32) {
+    pub(super) fn select(&self, index: Option<i32>) {
         self.updating.set(true);
-        if let Some(child) = self.grid.child_at_index(index) {
+        if let Some(child) = index.and_then(|index| self.grid.child_at_index(index)) {
             self.grid.select_child(&child);
         } else {
             self.grid.unselect_all();
@@ -144,7 +154,7 @@ impl Pane {
         self: &Rc<Self>,
         space: SpaceId,
         files: Vec<SourceFile>,
-        selected: i32,
+        selected: Option<i32>,
         batch: &Rc<super::batch::Pane>,
     ) {
         self.clear();
@@ -157,7 +167,7 @@ impl Pane {
             body.set_margin_bottom(4);
             body.set_margin_start(4);
             body.set_margin_end(4);
-            body.append(&batch.check(&file));
+            batch.bind_check(&body, &file);
             let visual = gtk::Stack::builder()
                 .height_request(if self.large.get() { 220 } else { 105 })
                 .hexpand(true)

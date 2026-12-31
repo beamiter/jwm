@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from seek_pair_receipt import PLAN, summarize
+from timeline_visibility import timeline_showing
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts/knowledge-notes"))
@@ -91,8 +92,8 @@ def run(binary, fixture, output, capture_backend, burst=False):
                     try:
                         if (node.get_process_id() == process.pid and node.getRoleName() == "slider"
                                 and 3.9 <= node.queryValue().maximumValue <= 4.1
-                                and node.getState().contains(pyatspi.STATE_SHOWING)
-                                and node.getState().contains(pyatspi.STATE_SENSITIVE)):
+                                and node.getState().contains(pyatspi.STATE_SENSITIVE)
+                                and timeline_showing(node, node, process.pid, window, pyatspi)):
                             found.append(node)
                         nodes.extend(node[i] for i in range(min(node.childCount, 100)))
                     except (GLib.Error, RuntimeError):

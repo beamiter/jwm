@@ -33,21 +33,53 @@ def checked_render_node(path):
     return node
 
 
-def isolated_environment():
+def rootful_xwayland_argv(display_fd, help_text):
+    # Xwayland 22 uses the host output size and rejects -geometry. Newer
+    # versions can request the same size explicitly for a rootful window.
+    argv = ['Xwayland', '-displayfd', str(display_fd)]
+    if any(line.split()[:1] == ['-geometry'] for line in help_text.splitlines()):
+        argv.extend(['-geometry', '1280x800'])
+    return [*argv, '-noreset', '-nolisten', 'tcp']
+
+
+def check_private_xwayland(details):
+    if 'DRI3' not in details.split():
+        raise RuntimeError('no DRI3 on private Xwayland, see xwayland.log')
+    if not any(line.split()[:2] == ['dimensions:', '1280x800'] for line in details.splitlines()):
+        raise RuntimeError('private Xwayland did not provide a 1280x800 display')
+
+
+def isolated_environment(source=None):
     """Keep the caller's toolchain and GL selection, drop login-session state.
 
     An inherited XDG_CURRENT_DESKTOP=jwm also starts jwm-files and its portal
     and GVFS helpers, even with desktop_shell disabled. The resulting private
     mounts can outlive the session bus and race runtime-directory cleanup.
     Fixtures supply their own XDG paths, displays and bus addresses.
+
+    The desktop clock is a separate application even when the shell is
+    disabled. A periodic repaint there invalidates the idle Present probe
+    and adds an unexpected window to fixtures that check client membership.
+
+    Xvfb and Xephyr can still share the caller's logind seat. Avoid opening
+    its physical touchpad via libinput. Collect logs in the fixture's own
+    child output instead of leaving rotated files in the login user's log dir.
     """
-    return {
-        key: value for key, value in os.environ.items()
+    # Fixtures with a stricter allowlist can keep it without having to
+    # duplicate the input, logging and clock overrides below.
+    if source is None:
+        source = os.environ
+    env = {
+        key: value for key, value in source.items()
         if not key.startswith(('JWM_', 'OPENAI_', 'DBUS_', 'PIPEWIRE_', 'PULSE_',
                                'WAYLAND_', 'XDG_', 'WINIT_', 'WATCHDOG'))
         and key not in ('DISPLAY', 'XAUTHORITY', 'DESKTOP_SESSION', 'SESSION_MANAGER',
                         'NOTIFY_SOCKET', 'GDMSESSION')
     }
+    env['JWM_DESKTOP_CLOCK'] = '0'
+    env['JWM_X11_GESTURE_FALLBACK'] = '0'
+    env['JWM_LOG_DIR'] = ''
+    return env
 
 
 def ipc(path, message, expect=True):
@@ -110,19 +142,42 @@ class Children:
         self.children.append(child)
         return child
 
+    @staticmethod
+    def _stop(child):
+        if child.poll() is not None:
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                pass  # Exited between poll and killpg. Still reap it below.
+            try:
+                child.wait(timeout=2)
+                return
+            except subprocess.TimeoutExpired:
+                if sig == signal.SIGKILL:
+                    raise
+
     def close(self):
+        # Even SIGKILL may take time while a process is blocked in kernel I/O.
+        # Continue through the remaining session leaders and display guards.
+        failures = []
         for child in reversed(self.children):
-            if child.poll() is None:
-                os.killpg(child.pid, signal.SIGTERM)
-                try:
-                    child.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait(timeout=2)
-        for output in self.logs:
-            output.close()
-        for guard in self.guards:
-            guard.close()
+            try:
+                self._stop(child)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                failures.append(f'pid {child.pid} ({error})')
+        for stream in self.logs + self.guards:
+            try:
+                stream.close()
+            except OSError as error:
+                failures.append(str(error))
+        if failures:
+            message = 'Private desktop cleanup failed for ' + ', '.join(failures)
+            if sys.exc_info()[0] is None:
+                raise RuntimeError(message)
+            # Keep the original test failure and its traceback.
+            print(message, file=sys.stderr)
 
     def display(self, executable, env, directory):
         for number in range(120, 220):
@@ -189,10 +244,12 @@ class Children:
             if compositor.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError('private headless host failed, see sway.log')
             time.sleep(.02)
+        help_text = subprocess.check_output(['Xwayland', '-help'], env=host_env, text=True,
+                                            stderr=subprocess.STDOUT, timeout=10)
         read, write = os.pipe()
         try:
-            server = self.spawn(['Xwayland', '-displayfd', str(write), '-geometry', '1280x800',
-                                 '-noreset', '-nolisten', 'tcp'], dict(host_env, WAYLAND_DISPLAY=str(path)),
+            server = self.spawn(rootful_xwayland_argv(write, help_text),
+                                dict(host_env, WAYLAND_DISPLAY=str(path)),
                                 directory / 'xwayland.log', (write,))
             os.close(write)
             write = None
@@ -203,9 +260,9 @@ class Children:
                 os.close(write)
         if server.poll() is not None or compositor.poll() is not None:
             raise RuntimeError('private Xwayland exited during startup')
-        details = subprocess.check_output(['xdpyinfo', '-display', display], env=env, text=True, timeout=10)
-        if 'DRI3' not in details.split():
-            raise RuntimeError('no DRI3 on private Xwayland, see xwayland.log')
+        details = subprocess.check_output(['xdpyinfo', '-display', display],
+                                          env=dict(env, LC_ALL='C'), text=True, timeout=10)
+        check_private_xwayland(details)
         return display
 
 

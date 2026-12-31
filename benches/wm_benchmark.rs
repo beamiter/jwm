@@ -743,6 +743,63 @@ fn benchmark_scrolling_state_steady_sync(c: &mut Criterion) {
     group.finish();
 }
 
+fn benchmark_session_restore(c: &mut Criterion) {
+    use jwm::jwm::session::{
+        SessionWindowIdentity, migrate_session_json, plan_order_restore, plan_restore,
+    };
+    use std::hint::black_box;
+
+    // Many terminals share a class. Measure both distinguishable and
+    // ambiguous instances, with the current order reversed since capture.
+    let mut group = c.benchmark_group("Session restore");
+    for count in [8, 32, 128, 512, 2048] {
+        let clients = (0..count).map(|i| {
+            serde_json::json!({"class":"Terminal", "instance":format!("shell-{i}"), "tags":1})
+        }).collect::<Vec<_>>();
+        let json = serde_json::json!({"version": 1, "clients":clients}).to_string();
+        let mut snapshot = migrate_session_json(&json).unwrap();
+        let mut keys: SlotMap<RuntimeClientKey, ()> = SlotMap::with_key();
+        let current: Vec<_> = snapshot
+            .clients
+            .iter()
+            .rev()
+            .map(|entry| {
+                (
+                    keys.insert(()),
+                    SessionWindowIdentity {
+                        class: "terminal".into(),
+                        instance: entry.instance.clone(),
+                    },
+                )
+            })
+            .collect();
+        let saved: Vec<_> = current.iter().rev().map(|(_, id)| id.clone()).collect();
+        group.bench_function(BenchmarkId::new("order", count), |b| {
+            b.iter(|| plan_order_restore(black_box(&saved), black_box(&current)));
+        });
+        for case in ["unique", "ambiguous"] {
+            if case == "ambiguous" {
+                for entry in &mut snapshot.clients {
+                    entry.instance.clear();
+                }
+            }
+            let live = || {
+                current.iter().map(|(key, identity)| {
+                    (*key, identity.class.as_str(), identity.instance.as_str())
+                })
+            };
+            assert_eq!(
+                plan_restore(&snapshot, live()).len(),
+                if case == "unique" { current.len() } else { 0 }
+            );
+            group.bench_function(BenchmarkId::new(case, count), |b| {
+                b.iter(|| plan_restore(black_box(&snapshot), black_box(live())));
+            });
+        }
+    }
+    group.finish();
+}
+
 fn benchmark_layouts(c: &mut Criterion) {
     use jwm::core::layout::{
         LayoutClient, LayoutParams, ScrollingParams, calculate_centered_master, calculate_grid,
@@ -1056,6 +1113,7 @@ criterion_group!(
     benchmark_update_clients,
     benchmark_swap_clients,
     benchmark_scrolling_state_steady_sync,
+    benchmark_session_restore,
     benchmark_layouts,
     benchmark_damage,
     benchmark_wallpaper_selection,

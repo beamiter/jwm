@@ -53,6 +53,15 @@ pub(crate) fn mods_from_smithay(mods: &ModifiersState) -> Mods {
         out |= Mods::NUMLOCK;
     }
 
+    // Smithay exposes the real Mod3/Mod5 flags under their XKB names.
+    // Let the keymap decide which level they select for a given key.
+    if mods.iso_level3_shift {
+        out |= Mods::MOD5;
+    }
+    if mods.iso_level5_shift {
+        out |= Mods::MOD3;
+    }
+
     out
 }
 
@@ -107,10 +116,18 @@ pub(crate) fn retire_key(state: &mut JwmWaylandState, keycode: Keycode, time: In
     mods_from_smithay(&after).bits()
 }
 
+// Use the same key-state group bits as XKB on X11. Only a key press
+// carries these bits. Pointer and binding state remain plain modifiers.
+fn keyboard_state(modifiers: &ModifiersState) -> u16 {
+    let group = modifiers.serialized.layout_effective;
+    let layout = if group <= 3 { (group as u16) << 13 } else { 0 };
+    mods_from_smithay(modifiers).bits() | layout
+}
+
 /// Route a physical key after the session lock and any private seat handoff.
 /// A client with exclusive keyboard input or a shortcut inhibitor owns normal
 /// desktop input. A grab already taken by policy still has to be escapable.
-/// Return the post-event modifiers and whether policy should see this edge.
+/// Return post-event keyboard state and whether policy should see this edge.
 pub(crate) fn desktop_key(
     state: &mut JwmWaylandState,
     key: Keycode,
@@ -156,7 +173,7 @@ pub(crate) fn desktop_key(
     // Smithay absorbs a duplicate held by a second input source before the
     // filter. Do not turn that into a second shortcut or repeat timer.
     (
-        mods_from_smithay(&after).bits(),
+        keyboard_state(&after),
         !client_owns && intercepted.is_some(),
     )
 }
@@ -225,8 +242,62 @@ impl KeyOps for BindingAwareKeyOps {
         self.inner.keysym_from_keycode(keycode)
     }
 
+    fn second_level_keysym(&self, keycode: u8) -> Option<KeySym> {
+        self.inner.second_level_keysym(keycode)
+    }
+
+    fn mapped_text_keysym(&mut self, keycode: u8, state: u16) -> Option<KeySym> {
+        self.inner.mapped_text_keysym(keycode, state)
+    }
+
     fn clear_cache(&mut self) {
         self.inner.clear_cache();
+    }
+}
+
+/// A state for search text only. Keep the unmodified binding state independent
+/// and resolve XKB modifier indices just once for the configured keymap.
+struct TextState {
+    state: xkb::State,
+    shift: u32,
+    selectors: [(Mods, u32); 3],
+}
+
+impl TextState {
+    fn new(keymap: &xkb::Keymap) -> Self {
+        let mask = |name: &str| 1u32.checked_shl(keymap.mod_get_index(name)).unwrap_or(0);
+        Self {
+            state: xkb::State::new(keymap),
+            shift: mask(xkb::MOD_NAME_SHIFT),
+            selectors: [
+                (Mods::NUMLOCK, mask(xkb::MOD_NAME_NUM)),
+                (Mods::MOD3, mask(xkb::MOD_NAME_MOD3)),
+                (Mods::MOD5, mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT)),
+            ],
+        }
+    }
+
+    fn symbol(&mut self, code: u8, mods: Mods, group: u32) -> Option<KeySym> {
+        let mut selectors = 0;
+        for (flag, mask) in self.selectors {
+            if mods.contains(flag) {
+                selectors |= mask;
+            }
+        }
+        let shift = if mods.contains(Mods::SHIFT) {
+            self.shift
+        } else {
+            0
+        };
+        self.state.update_mask(selectors | shift, 0, 0, 0, 0, group);
+        let key = xkb::Keycode::new(u32::from(code));
+        let layout = self.state.key_get_layout(key);
+        if layout == xkb::LAYOUT_INVALID
+            || (layout == 0 && self.state.key_get_consumed_mods(key) & selectors == 0)
+        {
+            return None;
+        }
+        Some(self.state.key_get_one_sym(key).raw())
     }
 }
 
@@ -237,9 +308,9 @@ impl KeyOps for BindingAwareKeyOps {
 pub struct UdevKeyOps {
     #[allow(dead_code)]
     context: xkb::Context,
-    #[allow(dead_code)]
     keymap: xkb::Keymap,
     base_state: xkb::State,
+    text_state: Option<TextState>,
     cache: HashMap<u8, KeySym>,
 }
 
@@ -290,6 +361,7 @@ impl UdevKeyOps {
             context,
             keymap,
             base_state,
+            text_state: None,
             cache: HashMap::new(),
         })
     }
@@ -326,6 +398,25 @@ impl KeyOps for UdevKeyOps {
         let sym = self.keysym_from_xkb_keycode_uncached(keycode);
         self.cache.insert(keycode, sym);
         Ok(sym)
+    }
+
+    fn second_level_keysym(&self, keycode: u8) -> Option<KeySym> {
+        let code = xkb::Keycode::new(u32::from(keycode));
+        let [sym] = self.keymap.key_get_syms_by_level(code, 0, 1) else {
+            return None;
+        };
+        Some(sym.raw())
+    }
+
+    fn mapped_text_keysym(&mut self, keycode: u8, state: u16) -> Option<KeySym> {
+        let group = u32::from((state >> 13) & 3);
+        let mods = self.clean_mods(state);
+        if group == 0 && !mods.intersects(Mods::NUMLOCK | Mods::MOD3 | Mods::MOD5) {
+            return None;
+        }
+        self.text_state
+            .get_or_insert_with(|| TextState::new(&self.keymap))
+            .symbol(keycode, mods, group)
     }
 
     fn clear_cache(&mut self) {
@@ -370,6 +461,94 @@ mod binding_observer_tests {
             Ok(keycode as KeySym)
         }
         fn clear_cache(&mut self) {}
+    }
+
+    #[test]
+    fn active_layout_levels_change_text_without_rebinding_shortcuts() {
+        use crate::backend::common_define::keys;
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "evdev",
+            "pc105",
+            "us,de,fr,ru",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        let key = u8::try_from(keymap.key_by_name("AB01").unwrap().raw()).unwrap();
+        let number = u8::try_from(keymap.key_by_name("AE07").unwrap().raw()).unwrap();
+        let letter_q = u8::try_from(keymap.key_by_name("AD01").unwrap().raw()).unwrap();
+        let altgr = 1 << keymap.mod_get_index(xkb::MOD_NAME_ISO_LEVEL3_SHIFT);
+        let mut seat_state = xkb::State::new(&keymap);
+        let inner = UdevKeyOps {
+            context,
+            base_state: xkb::State::new(&keymap),
+            text_state: None,
+            keymap,
+            cache: HashMap::new(),
+        };
+        let mut ops = BindingAwareKeyOps::new(Box::new(inner), |_| {}, |_| {});
+        let mut mods = ModifiersState::default();
+        for (group, letter, shifted_number) in [(1, 'y', '/'), (2, 'w', '7'), (3, 'я', '?')] {
+            seat_state.update_mask(0, 0, 0, 0, 0, group);
+            mods.update_with(&seat_state);
+            let raw = keyboard_state(&mods);
+            assert_eq!(ops.clean_mods(raw), Mods::empty());
+            let plain = ops.mapped_text_keysym(key, raw).unwrap();
+            let shifted = ops
+                .mapped_text_keysym(number, raw | Mods::SHIFT.bits())
+                .unwrap();
+            assert_eq!(
+                xkb::keysym_to_utf32(xkb::Keysym::new(plain)),
+                u32::from(letter)
+            );
+            assert_eq!(
+                xkb::keysym_to_utf32(xkb::Keysym::new(shifted)),
+                u32::from(shifted_number)
+            );
+            assert_eq!(ops.keysym_from_keycode(key).unwrap(), keys::KEY_z);
+            assert_eq!(ops.second_level_keysym(number), Some(keys::KEY_ampersand));
+        }
+        seat_state.update_mask(altgr, 0, 0, 0, 0, 1);
+        mods.update_with(&seat_state);
+        let raw = keyboard_state(&mods);
+        assert_eq!(ops.clean_mods(raw), Mods::MOD5);
+        assert_eq!(ops.mapped_text_keysym(letter_q, raw), Some(keys::KEY_at));
+        assert_eq!(ops.keysym_from_keycode(letter_q).unwrap(), keys::KEY_q);
+        assert_eq!(ops.mapped_text_keysym(key, Mods::SHIFT.bits()), None);
+    }
+
+    #[test]
+    fn keypad_and_shift_levels_use_the_base_binding_layout() {
+        use crate::backend::common_define::keys;
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "evdev",
+            "pc105",
+            "gb,us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .unwrap();
+        let code = u8::try_from(keymap.key_by_name("KP1").unwrap().raw()).unwrap();
+        let digit = u8::try_from(keymap.key_by_name("AE03").unwrap().raw()).unwrap();
+        let inner = UdevKeyOps {
+            context,
+            base_state: xkb::State::new(&keymap),
+            text_state: None,
+            keymap,
+            cache: HashMap::new(),
+        };
+        let mut ops = BindingAwareKeyOps::new(Box::new(inner), |_| {}, |_| {});
+        assert_eq!(ops.keysym_from_keycode(code).unwrap(), keys::KEY_KP_End);
+        assert_eq!(ops.second_level_keysym(code), Some(keys::KEY_KP_1));
+        assert_eq!(ops.second_level_keysym(digit), Some(keys::KEY_sterling));
+        assert_eq!(ops.keysym_from_keycode(digit).unwrap(), keys::KEY_3);
+        assert_eq!(ops.keysym_from_keycode(code).unwrap(), keys::KEY_KP_End);
     }
 
     #[test]

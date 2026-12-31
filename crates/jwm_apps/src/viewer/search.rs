@@ -1,5 +1,5 @@
 //! One latest-query worker per open photo search, with a versioned session cache.
-use super::{metadata::ReadSlot, open_image_file, verify_image_source, worker};
+use super::{ImageNotifier, metadata::ReadSlot, open_image_file, verify_image_source, worker};
 use crate::editor::Editor;
 use jwm_content_core::FileVersion;
 #[cfg(test)]
@@ -439,6 +439,7 @@ impl PhotoSearch {
         paths: Arc<[PathBuf]>,
         cache: Arc<Cache>,
         session: u64,
+        ready: ImageNotifier,
     ) -> Result<Self, String> {
         let slot = ReadSlot::acquire()?;
         let mailbox = Arc::new(Mailbox::default());
@@ -473,9 +474,18 @@ impl PhotoSearch {
                     }
                     drop(controller);
                     scope.scan(&request, |result| {
-                        let mut reply = inbox.reply.lock().unwrap();
-                        if !request.cancelled.load(Ordering::Relaxed) {
-                            *reply = Some(result.clone());
+                        let next = result.clone();
+                        let previous = {
+                            let mut reply = inbox.reply.lock().unwrap();
+                            if request.cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            reply.replace(next)
+                        };
+                        // Release old rows outside the UI's lock. An unread
+                        // result already has a wake in flight.
+                        if previous.is_none() {
+                            ready.notify();
                         }
                     });
                 }

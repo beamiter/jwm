@@ -35,47 +35,35 @@ fn choose(source: Source, text: Option<String>, parent: &gtk::Window) {
         .build();
     dialog.set_current_name("knowledge-report.html");
     let parent = parent.downgrade();
-    dialog.connect_response(move |dialog, response| {
-        let target = dialog.file();
-        dialog.destroy();
-        if response != gtk::ResponseType::Accept {
-            return;
-        }
-        let Some(target) = target else { return };
-        let source = source.clone();
-        let text = text.clone();
-        let parent = parent.clone();
-        glib::spawn_future_local(async move {
-            let result = match document(source, text).await {
-                Ok(html) => target
-                    .replace_contents_future(
-                        html.into_bytes(),
-                        None,
-                        false,
-                        gio::FileCreateFlags::REPLACE_DESTINATION,
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|(_, error)| error.to_string()),
-                Err(error) => Err(error),
+    crate::knowledge_ui::present_export(&dialog, move |target| async move {
+        let result = match document(source, text).await {
+            Ok(html) => target
+                .replace_contents_future(
+                    html.into_bytes(),
+                    None,
+                    false,
+                    gio::FileCreateFlags::REPLACE_DESTINATION,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|(_, error)| error.to_string()),
+            Err(error) => Err(error),
+        };
+        if let Some(parent) = parent.upgrade().filter(|window| window.is_mapped()) {
+            let message = match result {
+                Ok(()) => "已导出独立 HTML，可离线打开。".into(),
+                Err(error) => format!("HTML 导出失败。{error}"),
             };
-            if let Some(parent) = parent.upgrade() {
-                let message = match result {
-                    Ok(()) => "已导出独立 HTML，可离线打开。".into(),
-                    Err(error) => format!("HTML 导出失败。{error}"),
-                };
-                let dialog = gtk::MessageDialog::builder()
-                    .transient_for(&parent)
-                    .modal(true)
-                    .text(&message)
-                    .buttons(gtk::ButtonsType::Close)
-                    .build();
-                dialog.connect_response(|dialog, _| dialog.destroy());
-                dialog.present();
-            }
-        });
+            let dialog = gtk::MessageDialog::builder()
+                .transient_for(&parent)
+                .modal(true)
+                .text(&message)
+                .buttons(gtk::ButtonsType::Close)
+                .build();
+            dialog.connect_response(|dialog, _| dialog.destroy());
+            dialog.present();
+        }
     });
-    dialog.show();
 }
 
 pub(super) async fn document(source: Source, draft: Option<String>) -> Result<String, String> {
@@ -732,6 +720,71 @@ mod browser_tests {
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    #[ignore = "requires its own process, private HOME/XDG profile and GTK's built-in chooser"]
+    fn native_transient_export_finishes_after_last_window_closes() {
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()));
+        assert!(home.starts_with(std::env::temp_dir()));
+        let root = data.join("html-source");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("report.html"), "<p>Original document</p>").unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Detached HTML").unwrap();
+        let identity = local_source::root_identity(&root).unwrap();
+        store
+            .allow_root(space, &root, &identity.key_bytes())
+            .unwrap();
+        let files = scan_roots(&store.roots(space).unwrap(), &[], &Cancellation::default())
+            .unwrap()
+            .files;
+        let source = Source::from_file(space, &files[0]).unwrap();
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.TransientExport")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = gtk::ApplicationWindow::new(&app);
+        let preview = gtk::Window::builder()
+            .transient_for(&window)
+            .destroy_with_parent(true)
+            .modal(true)
+            .build();
+        window.present();
+        preview.present();
+        let destination = home.join("draft.html");
+        present_text(
+            source,
+            format!("<p>Saved draft {}</p>", "x".repeat(256 * 1024)),
+            &preview,
+        );
+        let chooser = crate::knowledge_ui::tests::save_dialog(
+            &preview,
+            "knowledge-report.html",
+            &destination,
+        );
+        chooser.connect_unmap({
+            let window = window.downgrade();
+            move |_| {
+                let window = window.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
+                });
+            }
+        });
+        crate::knowledge_ui::tests::run_confirmed_export(&app, chooser);
+        assert!(!window.is_visible());
+        let html = fs::read_to_string(destination).unwrap();
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("Saved draft"));
+        assert!(!html.contains("Original document"));
+        assert!(html.ends_with("</html>"));
+    }
 
     #[test]
     #[ignore = "requires isolated XDG profile, Node, Playwright and Chromium"]

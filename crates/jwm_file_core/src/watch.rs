@@ -48,8 +48,18 @@ impl DirectoryWatch {
         Self::from_fd(&parent.fd)
     }
 
+    /// Listings also need changes to open files. A Linux mtime-only
+    /// update on a read-only descriptor can deliver just IN_MODIFY.
+    pub(crate) fn for_listing(parent: &DirectoryHandle) -> io::Result<Self> {
+        Self::with_events(&parent.fd, WatchFlags::MODIFY)
+    }
+
     /// Also accepts the read-only directory descriptors held by Trash cursors.
     pub(crate) fn from_fd(parent: &impl AsFd) -> io::Result<Self> {
+        Self::with_events(parent, WatchFlags::empty())
+    }
+
+    fn with_events(parent: &impl AsFd, extra: WatchFlags) -> io::Result<Self> {
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
         // The procfs descriptor points to the pinned object even if someone
         // replaces the displayed path before the watch is installed.
@@ -57,7 +67,8 @@ impl DirectoryWatch {
         inotify::add_watch(
             &fd,
             pinned.as_str(),
-            WatchFlags::ATTRIB
+            extra
+                | WatchFlags::ATTRIB
                 | WatchFlags::CLOSE_WRITE
                 | WatchFlags::CREATE
                 | WatchFlags::DELETE
@@ -129,14 +140,26 @@ impl DirectoryWatch {
     }
 
     fn read_change_matching(&self, name: Option<&OsStr>) -> io::Result<DirectoryChange> {
+        self.read_batch(name).map(|(change, _)| change)
+    }
+
+    /// Only batches made entirely of IN_MODIFY can be delayed. A close,
+    /// namespace change, overflow or invalidation must reach the consumer.
+    pub(crate) fn read_listing_change(&self) -> io::Result<(DirectoryChange, bool)> {
+        self.read_batch(None)
+    }
+
+    fn read_batch(&self, name: Option<&OsStr>) -> io::Result<(DirectoryChange, bool)> {
         let mut buf = [MaybeUninit::uninit(); 4096];
         let mut reader = Reader::new(&self.0, &mut buf);
         let mut change = DirectoryChange::Unchanged;
+        let mut only_modify = true;
         let mut seen = 0usize;
         while seen < 256 || !reader.is_buffer_empty() {
             match reader.next() {
                 Ok(event) => {
                     seen += 1;
+                    only_modify &= event.events() == ReadFlags::MODIFY;
                     change.observe(
                         event.events(),
                         event
@@ -146,11 +169,11 @@ impl DirectoryWatch {
                     );
                 }
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(rustix::io::Errno::WOULDBLOCK) => return Ok(change),
+                Err(rustix::io::Errno::WOULDBLOCK) => break,
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(change)
+        Ok((change, seen != 0 && only_modify))
     }
 }
 

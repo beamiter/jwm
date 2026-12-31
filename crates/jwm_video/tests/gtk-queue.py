@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from chooser_entry import paste_exact_fixture
+from chooser_entry import focused_location, paste_exact_fixture
 
 def evidence(probe):
     """A disappearing optional probe must never hide the queue assertion."""
@@ -32,13 +32,10 @@ def status_labels(nodes):
     return labels
 
 
-def focused_chooser_location(nodes):
+def focused_chooser_location(nodes, dialog):
     for node in nodes:
         try:
-            state = node.getState()
-            if not (state.contains(pyatspi.STATE_FOCUSED) and
-                    state.contains(pyatspi.STATE_EDITABLE) and
-                    state.contains(pyatspi.STATE_SHOWING)):
+            if not focused_location(node, pyatspi, dialog):
                 continue
             parent = node.parent
             for _ in range(16):
@@ -146,6 +143,17 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
         expected_before=list(map(str,clips[1:]))
         expected_after=[*expected_before,str(clips[0])]
         assert queued_paths()==expected_before
+        def toggle_upcoming():
+            control = wait(lambda: next((n for n in nodes() if n.name == "Upcoming videos"
+                                         and n.getRoleName() in ("push button", "toggle button")), None))
+            assert control.queryAction().doAction(0)
+        def removal_buttons():
+            return [n for n in nodes() if n.name == "Remove" and n.getRoleName() == "push button"]
+        def removal_descriptions():
+            return sorted(n.description or "" for n in removal_buttons())
+        toggle_upcoming()
+        wait(lambda: removal_descriptions() == sorted(expected_before))
+        toggle_upcoming()
         click("Enqueue videos…")
         dialog=wait(chooser_windows)
         submitted=False
@@ -153,7 +161,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
             target=str(clips[0].resolve(strict=True))
             subprocess.run(["xdotool","windowfocus","--sync",dialog[0]],check=True)
             subprocess.run(["xdotool","key","ctrl+l"],check=True)
-            paste_exact_fixture(wait, lambda:focused_chooser_location(nodes()), target, dialog[0], pyatspi.WINDOW_COORDS)
+            paste_exact_fixture(wait, lambda:focused_chooser_location(nodes(), dialog[0]), target, dialog[0], pyatspi.WINDOW_COORDS)
             # The GtkFileChooserDialog maps Return to its Accept response.
             # Do not also activate the button while GTK is resolving the path.
             subprocess.run(["xdotool","key","Return"],check=True)
@@ -173,8 +181,21 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
                 f"before={expected_before!r}; expected={expected_after!r}; "
                 f"actual={actual!r}; labels={labels!r}"
             ) from error
+        # Keep a real AT-SPI reference through an advance. The same control
+        # must remove the same occurrence after earlier rows have moved.
+        toggle_upcoming()
+        wait(lambda: removal_descriptions() == sorted(expected_after))
+        red_remove = next(n for n in removal_buttons() if n.description == str(clips[0]))
         click("Play next queued video");wait(lambda:uri()==clips[1].as_uri() and value("PlaybackStatus")=="Playing")
+        call(interface, "Pause")
+        wait(lambda: value("PlaybackStatus") == "Paused")
+        wait(lambda: removal_descriptions() == sorted(expected_after[1:]))
+        assert red_remove.queryAction().doAction(0)
+        wait(lambda: queued_paths() == [str(clips[2])]
+             and removal_descriptions() == [str(clips[2])])
+        toggle_upcoming()
         replacement=root/"replacement.mp4";replacement.write_bytes(clips[0].read_bytes());os.replace(replacement,clips[2])
+        call(interface, "Play")
         wait(lambda:value("PlaybackStatus")=="Paused" and any("changed" in n.name for n in nodes()))
         assert uri()==clips[1].as_uri() and value("CanGoNext")
         try:call(interface,"Next");raise AssertionError("Changed queued video was played")
@@ -185,7 +206,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-queue-gtk-") as temporary:
         entry=wait(lambda:next((n for n in nodes() if n.getRoleName()=="push button" and n.name.startswith(str(clips[0])+" ·")),None));assert entry.queryAction().doAction(0)
         wait(lambda:uri()==clips[0].as_uri());wait(lambda:value("PlaybackStatus")=="Paused")
         quit()
-        print("PASS Video GTK multi-open EOS order, queue restore/next, changed-file refusal, native history activation and saved pause, clean multi-window Quit")
+        print("PASS Video GTK multi-open EOS order, queue restore/next, retained AT-SPI removal, changed-file refusal, native history activation and saved pause, clean multi-window Quit")
     finally:
         if process.poll() is None:process.terminate();process.wait(timeout=5)
         log.close()

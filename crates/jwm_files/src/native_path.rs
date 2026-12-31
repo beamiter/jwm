@@ -81,16 +81,98 @@ pub(super) fn resolve_location(
     } else if input == "~" {
         Ok(home.to_path_buf())
     } else if let Some(tail) = input.strip_prefix("~/") {
-        Ok(home.join(tail))
+        // A second separator in ~//name must not make join discard home.
+        Ok(home.join(tail.trim_start_matches('/')))
     } else {
         Ok(current.join(input))
     }
+}
+
+/// Decode a local-only entry before resolving relative paths against the
+/// appropriate root. A trailing space can be part of the native name.
+pub(super) fn parse_local_address(input: &str) -> Result<PathBuf, &'static str> {
+    if input.len() > ADDRESS_URI_LIMIT || input.chars().any(char::is_control) {
+        return Err("路径过长或包含控制字符。");
+    }
+    let uri = input.starts_with("file://");
+    if !uri
+        && input.split_once("://").is_some_and(|(scheme, _)| {
+            scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        })
+    {
+        return Err("仅支持本地目录路径。");
+    }
+    if uri {
+        // GLib accepts malformed percent text on some versions. Require every
+        // escape to be complete before asking its native URI decoder.
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return Err("本地文件 URI 的百分号转义不完整。");
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        return local_file_uri(input, ADDRESS_URI_LIMIT).map_err(|_| "仅支持有效的本地文件 URI。");
+    }
+    Ok(PathBuf::from(input))
+}
+
+pub(super) fn resolve_local_address(
+    input: &str,
+    base: &Path,
+    home: &Path,
+) -> Result<PathBuf, &'static str> {
+    let path = parse_local_address(input)?;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        resolve_location(input, base, home)?
+    };
+    if !path.is_absolute() {
+        return Err("需要绝对的当前目录。");
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    #[test]
+    fn repeated_home_separators_keep_the_native_home_and_leave_absolute_paths_alone() {
+        let current = Path::new("/current");
+        let home = Path::new(OsStr::from_bytes(b"/home/raw-\x80"));
+        for alias in ["~", "~/", "~//", "~///"] {
+            assert_eq!(resolve_location(alias, current, home).unwrap(), home);
+            let child = format!("{alias}/资料/a b ");
+            assert_eq!(
+                resolve_local_address(&child, current, home).unwrap(),
+                home.join("资料/a b ")
+            );
+        }
+        let absolute = "//project";
+        assert_eq!(
+            resolve_local_address(absolute, current, home)
+                .unwrap()
+                .as_os_str(),
+            OsStr::new(absolute)
+        );
+    }
 
     #[test]
     fn location_resolves_explicit_file_uri_without_decoding_literal_names() {

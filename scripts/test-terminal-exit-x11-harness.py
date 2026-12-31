@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Offline contracts for the owned terminal-exit fixture; launches no X server."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import os
 from pathlib import Path
+import signal
+import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from PIL import Image
 
 SPEC = importlib.util.spec_from_file_location("exit_fixture", Path(__file__).with_name("test-terminal-exit-x11.py"))
@@ -15,16 +18,73 @@ SPEC.loader.exec_module(FIXTURE)
 
 
 class ExitHarnessTests(unittest.TestCase):
+    def test_cleanup_visits_every_group_and_handle_after_a_second_timeout(self):
+        children = FIXTURE.FIXTURE.Children()
+        server, blocked = Mock(pid=101), Mock(pid=102)
+        server.poll.return_value = blocked.poll.return_value = None
+        blocked.wait.side_effect = subprocess.TimeoutExpired("private child", 2)
+        children.children.extend((server, blocked))
+        output, guard = Mock(), Mock()
+        output.close.side_effect = OSError("log flush failed")
+        children.logs.append(output)
+        children.guards.append(guard)
+        with patch.object(os, "killpg") as kill:
+            with self.assertRaisesRegex(RuntimeError, "pid 102.*log flush failed"):
+                children.close()
+        self.assertEqual(kill.call_args_list, [call(102, signal.SIGTERM),
+                                                call(102, signal.SIGKILL),
+                                                call(101, signal.SIGTERM)])
+        server.wait.assert_called_once_with(timeout=2)
+        guard.close.assert_called_once_with()
+
+    def test_cleanup_reaps_a_concurrent_exit_and_preserves_the_primary_error(self):
+        children = FIXTURE.FIXTURE.Children()
+        child = Mock(pid=103)
+        child.poll.return_value = None
+        children.children.append(child)
+        guard = Mock()
+        guard.close.side_effect = OSError("guard close failed")
+        children.guards.append(guard)
+        with patch.object(os, "killpg", side_effect=ProcessLookupError), \
+                contextlib.redirect_stderr(io.StringIO()) as warnings, \
+                self.assertRaisesRegex(AssertionError, "original failure"):
+            try:
+                raise AssertionError("original failure")
+            finally:
+                children.close()
+        child.wait.assert_called_once_with(timeout=2)
+        self.assertIn("guard close failed", warnings.getvalue())
+
+    def test_binary_digest_covers_every_chunk_and_tail(self):
+        for content in (b"", b"jwm" * (1 << 17) + b"!"):
+            with self.subTest(size=len(content)):
+                self.assertEqual(FIXTURE.binary_digest(io.BytesIO(content)),
+                                 hashlib.sha256(content).hexdigest())
+
+    def test_isolated_display_accepts_a_restricted_environment(self):
+        with patch.dict(os.environ, {"PATH": "/parent", "DISPLAY": ":1"}, clear=True):
+            overrides = {"JWM_DESKTOP_CLOCK": "0", "JWM_X11_GESTURE_FALLBACK": "0",
+                         "JWM_LOG_DIR": ""}
+            self.assertEqual(FIXTURE.FIXTURE.isolated_environment({}), overrides)
+            self.assertEqual(
+                FIXTURE.FIXTURE.isolated_environment({"PATH": "/child", "DISPLAY": ":2"}),
+                dict(overrides, PATH="/child"),
+            )
+
     def test_isolated_display_does_not_inherit_the_login_desktop(self):
         inherited = {
             "XDG_CURRENT_DESKTOP": "jwm:GNOME", "DISPLAY": ":1", "WAYLAND_SOCKET": "5",
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/wrong", "NOTIFY_SOCKET": "/parent",
             "XDG_RUNTIME_DIR": "/run/parent", "JWM_COMPOSITOR_API": "external",
+            "JWM_DESKTOP_CLOCK": "1", "JWM_X11_GESTURE_FALLBACK": "1",
+            "JWM_LOG_DIR": "/parent/logs",
             "WINIT_UNIX_BACKEND": "wayland", "XDG_PICTURES_DIR": "/parent",
             "LP_NUM_THREADS": "3", "LIBGL_ALWAYS_SOFTWARE": "1", "PATH": "/bin",
         }
         with patch.dict(os.environ, inherited, clear=True):
             self.assertEqual(FIXTURE.FIXTURE.isolated_environment(), {
+                "JWM_DESKTOP_CLOCK": "0", "JWM_X11_GESTURE_FALLBACK": "0",
+                "JWM_LOG_DIR": "",
                 "LP_NUM_THREADS": "3", "LIBGL_ALWAYS_SOFTWARE": "1", "PATH": "/bin",
             })
 
@@ -63,6 +123,22 @@ class ExitHarnessTests(unittest.TestCase):
             for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, "isolated environment"):
                     desktop.Children().xwayland({name: "inherited"}, Path("."), node)
+
+    def test_rootful_xwayland_uses_supported_flags_and_checks_the_actual_output(self):
+        desktop = FIXTURE.FIXTURE
+        prefix = ["Xwayland", "-displayfd", "7"]
+        tail = ["-noreset", "-nolisten", "tcp"]
+        old = "-rootless  run rootless\n-other  use -geometry for rootful windows"
+        modern = old + "\n-geometry WxH  set Xwayland window size when rootful"
+        self.assertEqual(desktop.rootful_xwayland_argv(7, old), prefix + tail)
+        self.assertEqual(desktop.rootful_xwayland_argv(7, modern),
+                         prefix + ["-geometry", "1280x800"] + tail)
+        details = "    DRI3\n  dimensions:    1280x800 pixels (339x212 millimeters)\n"
+        desktop.check_private_xwayland(details)
+        with self.assertRaisesRegex(RuntimeError, "1280x800"):
+            desktop.check_private_xwayland(details.replace("1280x800", "1024x768"))
+        with self.assertRaisesRegex(RuntimeError, "DRI3"):
+            desktop.check_private_xwayland(details.replace("DRI3", "GLX"))
 
     def test_dri3_preflight_only_needs_the_selected_host(self):
         desktop = FIXTURE.FIXTURE

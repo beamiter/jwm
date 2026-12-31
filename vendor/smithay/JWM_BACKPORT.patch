@@ -3191,7 +3191,7 @@ index 8a47aaa..99de1ae 100644
 +    }
 +}
 diff --git a/src/desktop/wayland/utils.rs b/src/desktop/wayland/utils.rs
-index 40104be..20e1a44 100644
+index 40104be..8fd032d 100644
 --- a/src/desktop/wayland/utils.rs
 +++ b/src/desktop/wayland/utils.rs
 @@ -18,7 +18,7 @@ use crate::{
@@ -3203,7 +3203,20 @@ index 40104be..20e1a44 100644
  
  pub use super::super::space::wayland::output_update;
  
-@@ -219,14 +219,39 @@ where
+@@ -105,6 +105,12 @@ where
+         surface,
+         location.into(),
+         |_, states, location: &Point<i32, Logical>| {
++            // The parent is itself an entry in the stack. Its post-filter
++            // runs after the lower children, so stop before one can overwrite
++            // a hit on the parent. An input hole still exposes those children.
++            if found.borrow().is_some() {
++                return TraversalAction::Break;
++            }
+             let mut location = *location;
+             let data = states.data_map.get::<RendererSurfaceStateUserData>();
+ 
+@@ -219,14 +225,39 @@ where
  /// Surfaces the renderer knows to have no buffer, and their subsurfaces, never receive frame
  /// callbacks, the same way they are not rendered.
  pub fn send_frames_surface_tree<T, F>(
@@ -3243,7 +3256,7 @@ index 40104be..20e1a44 100644
  {
      let time = time.into();
  
-@@ -264,17 +289,16 @@ pub fn send_frames_surface_tree<T, F>(
+@@ -264,17 +295,16 @@ pub fn send_frames_surface_tree<T, F>(
              let send_frame_callback = on_primary_scanout_output || frame_overdue;
  
              if send_frame_callback {
@@ -4067,10 +4080,10 @@ index 199aa33..db36948 100644
                      focus.cancel(seat, data, marker);
                  }
 diff --git a/src/wayland/compositor/handlers.rs b/src/wayland/compositor/handlers.rs
-index c18aef3..870c98a 100644
+index c18aef3..a5d7a4c 100644
 --- a/src/wayland/compositor/handlers.rs
 +++ b/src/wayland/compositor/handlers.rs
-@@ -20,6 +20,7 @@ use crate::utils::{
+@@ -20,13 +20,15 @@ use crate::utils::{
      alive_tracker::{AliveTracker, IsAlive},
  };
  
@@ -4078,7 +4091,16 @@ index c18aef3..870c98a 100644
  use crate::wayland::{Dispatch2, GlobalData, GlobalDispatch2};
  
  use super::{
-@@ -275,6 +276,15 @@ where
+     AlreadyHasRole, BufferAssignment, CompositorHandler, Damage, Rectangle, RectangleKind, RegionAttributes,
+     SurfaceAttributes,
+     cache::Cacheable,
+-    tree::{Location, PrivateSurfaceData},
++    subsurface_layout::{Location, SubsurfaceLayout},
++    tree::PrivateSurfaceData,
+ };
+ 
+ use tracing::trace;
+@@ -275,6 +277,15 @@ where
  
                  PrivateSurfaceData::invoke_pre_commit_hooks(state, handle, surface);
  
@@ -4094,7 +4116,17 @@ index c18aef3..870c98a 100644
                  PrivateSurfaceData::commit(surface, handle, state);
              }
              wl_surface::Request::SetBufferTransform { transform } => {
-@@ -390,20 +400,28 @@ where
+@@ -344,6 +355,9 @@ where
+         // We let the destruction hooks run first and then tell the compositor handler the surface was
+         // destroyed.
+         self.alive_tracker.destroy_notify();
++        if PrivateSurfaceData::get_parent(surface).is_some() {
++            state.subsurface_removed(surface);
++        }
+         state.destroyed(surface);
+ 
+         // Remove the surface after the callback is invoked.
+@@ -390,20 +404,28 @@ where
          let client_scale = state.client_compositor_state(client).client_scale();
  
          match request {
@@ -4137,6 +4169,493 @@ index c18aef3..870c98a 100644
              wl_region::Request::Destroy => {
                  // all is handled by our destructor
              }
+@@ -458,15 +480,27 @@ where
+                     return;
+                 }
+ 
+-                data_init.init(
++                let role = data_init.init(
+                     id,
+                     SubsurfaceUserData {
+                         surface: surface.clone(),
++                        parent: parent.downgrade(),
+                     },
+                 );
++                PrivateSurfaceData::with_states(&parent, |states| {
++                    states
++                        .cached_state
++                        .get::<SubsurfaceLayout>()
++                        .pending()
++                        .add(&parent, &surface, &role);
++                });
+ 
+                 super::with_states(&surface, |states| {
+-                    states.data_map.insert_if_missing_threadsafe(SubsurfaceState::new)
++                    if !states.data_map.insert_if_missing_threadsafe(SubsurfaceState::new) {
++                        // A surviving surface can acquire a new parent after
++                        // destruction of the old parent or subsurface role.
++                        SubsurfaceState::reset(states);
++                    }
+                 });
+ 
+                 state.new_subsurface(&surface, &parent);
+@@ -485,6 +519,7 @@ where
+ #[derive(Debug)]
+ pub struct SubsurfaceUserData {
+     surface: WlSurface,
++    parent: wayland_server::Weak<WlSurface>,
+ }
+ 
+ impl SubsurfaceUserData {
+@@ -526,6 +561,16 @@ pub(crate) struct SubsurfaceState {
+ }
+ 
+ impl SubsurfaceState {
++    fn reset(state: &super::SurfaceData) {
++        state
++            .data_map
++            .get::<Self>()
++            .unwrap()
++            .sync
++            .store(true, Ordering::Release);
++        *state.cached_state.get::<SubsurfaceCachedState>() = Default::default();
++    }
++
+     fn new() -> SubsurfaceState {
+         SubsurfaceState {
+             sync: AtomicBool::new(true),
+@@ -566,36 +611,44 @@ where
+         _dh: &DisplayHandle,
+         _data_init: &mut DataInit<'_, D>,
+     ) {
++        // A role whose parent was destroyed cannot affect a later role
++        // acquired by this wl_surface.
++        let Ok(parent) = self.parent.upgrade() else { return };
++        if !self.surface.is_alive() {
++            return;
++        }
++        let reorder = |to, sibling: WlSurface| {
++            let result = PrivateSurfaceData::with_states(&parent, |states| {
++                states
++                    .cached_state
++                    .get::<SubsurfaceLayout>()
++                    .pending()
++                    .reorder(&self.surface, to, &sibling)
++            });
++            if result.is_err() {
++                subsurface.post_error(
++                    wl_subsurface::Error::BadSurface,
++                    "Provided surface is not a sibling or parent.",
++                );
++            }
++        };
+         match request {
+             wl_subsurface::Request::SetPosition { x, y } => {
+                 let client_scale = state.client_compositor_state(client).client_scale();
+-                PrivateSurfaceData::with_states(&self.surface, |state| {
+-                    state
++                let point = Point::<i32, Client>::from((x, y))
++                    .to_f64()
++                    .to_logical(client_scale)
++                    .to_i32_round();
++                PrivateSurfaceData::with_states(&parent, |states| {
++                    states
+                         .cached_state
+-                        .get::<SubsurfaceCachedState>()
++                        .get::<SubsurfaceLayout>()
+                         .pending()
+-                        .location = Point::<i32, Client>::from((x, y))
+-                        .to_f64()
+-                        .to_logical(client_scale)
+-                        .to_i32_round();
++                        .position(&self.surface, point);
+                 })
+             }
+-            wl_subsurface::Request::PlaceAbove { sibling } => {
+-                if let Err(()) = PrivateSurfaceData::reorder(&self.surface, Location::After, &sibling) {
+-                    subsurface.post_error(
+-                        wl_subsurface::Error::BadSurface,
+-                        "Provided surface is not a sibling or parent.",
+-                    )
+-                }
+-            }
+-            wl_subsurface::Request::PlaceBelow { sibling } => {
+-                if let Err(()) = PrivateSurfaceData::reorder(&self.surface, Location::Before, &sibling) {
+-                    subsurface.post_error(
+-                        wl_subsurface::Error::BadSurface,
+-                        "Provided surface is not a sibling or parent.",
+-                    )
+-                }
+-            }
++            wl_subsurface::Request::PlaceAbove { sibling } => reorder(Location::After, sibling),
++            wl_subsurface::Request::PlaceBelow { sibling } => reorder(Location::Before, sibling),
+             wl_subsurface::Request::SetSync => PrivateSurfaceData::with_states(&self.surface, |state| {
+                 state
+                     .data_map
+@@ -621,23 +674,15 @@ where
+ 
+     fn destroyed(
+         &self,
+-        _state: &mut D,
++        state: &mut D,
+         _client_id: wayland_server::backend::ClientId,
+         _object: &WlSubsurface,
+     ) {
+-        PrivateSurfaceData::unset_parent(&self.surface);
+-        PrivateSurfaceData::with_states(&self.surface, |state| {
+-            state
+-                .data_map
+-                .get::<SubsurfaceState>()
+-                .unwrap()
+-                .sync
+-                .store(true, Ordering::Release);
+-
+-            let mut guard = state.cached_state.get::<SubsurfaceCachedState>();
+-            *guard.pending() = Default::default();
+-            *guard.current() = Default::default();
+-        });
++        if !self.parent.is_alive() || !PrivateSurfaceData::unset_parent(&self.surface) {
++            return;
++        }
++        state.subsurface_removed(&self.surface);
++        PrivateSurfaceData::with_states(&self.surface, SubsurfaceState::reset);
+     }
+ }
+ 
+diff --git a/src/wayland/compositor/mod.rs b/src/wayland/compositor/mod.rs
+index 81bac6d..0de5bf8 100644
+--- a/src/wayland/compositor/mod.rs
++++ b/src/wayland/compositor/mod.rs
+@@ -107,6 +107,7 @@
+ 
+ mod cache;
+ mod handlers;
++mod subsurface_layout;
+ mod transaction;
+ mod tree;
+ 
+@@ -173,6 +174,9 @@ pub struct SurfaceData {
+     pub data_map: UserDataMap,
+     /// The double-buffered typemap storage of this surface
+     pub cached_state: MultiCache,
++    /// The last applied parent commit changed a child position or the
++    /// stacking order. This can require repainting without buffer damage.
++    pub subsurface_layout_changed: bool,
+ }
+ 
+ /// New buffer assignation for a surface
+@@ -588,6 +592,10 @@ pub trait CompositorHandler {
+         let _ = parent;
+     }
+ 
++    /// A sub-surface was detached, either by releasing its role or by
++    /// destroying its wl_surface. The unmap takes effect without a commit.
++    fn subsurface_removed(&mut self, _surface: &WlSurface) {}
++
+     /// Surface commit handler
+     ///
+     /// This is called when any changed state from a commit actually becomes visible.
+diff --git a/src/wayland/compositor/subsurface_layout.rs b/src/wayland/compositor/subsurface_layout.rs
+new file mode 100644
+index 0000000..e06b9e3
+--- /dev/null
++++ b/src/wayland/compositor/subsurface_layout.rs
+@@ -0,0 +1,134 @@
++//! Position and stacking belong to the parent transaction even when the
++//! child's own buffer commits are desynchronized (wl_subsurface v1).
++
++use super::{Cacheable, SubsurfaceCachedState, tree::PrivateSurfaceData};
++use crate::utils::{Logical, Point};
++use wayland_server::{
++    DisplayHandle, Resource, Weak,
++    protocol::{wl_subsurface::WlSubsurface, wl_surface::WlSurface},
++};
++
++pub(super) enum Location {
++    Before,
++    After,
++}
++
++#[derive(Clone, Debug)]
++struct Placement {
++    surface: Weak<WlSurface>,
++    // None marks the parent. Destroying a role invalidates queued snapshots
++    // even if the same wl_surface later becomes a child of the same parent.
++    role: Option<Weak<WlSubsurface>>,
++    location: Point<i32, Logical>,
++}
++
++#[derive(Debug, Default)]
++pub(super) struct SubsurfaceLayout {
++    order: Vec<Placement>,
++    dirty: bool,
++    latch: bool,
++}
++
++impl SubsurfaceLayout {
++    pub fn add(&mut self, parent: &WlSurface, surface: &WlSurface, role: &WlSubsurface) {
++        if self.order.is_empty() {
++            self.order.push(Placement {
++                surface: parent.downgrade(),
++                role: None,
++                location: (0, 0).into(),
++            });
++        }
++        self.order.push(Placement {
++            surface: surface.downgrade(),
++            role: Some(role.downgrade()),
++            location: (0, 0).into(),
++        });
++    }
++
++    pub fn remove(&mut self, child: &WlSurface) {
++        self.order.retain(|p| p.surface.id() != child.id());
++    }
++
++    pub fn position(&mut self, surface: &WlSurface, location: Point<i32, Logical>) {
++        if let Some(child) = self.order.iter_mut().find(|p| p.surface.id() == surface.id()) {
++            self.dirty |= child.location != location;
++            child.location = location;
++        }
++    }
++
++    pub fn reorder(&mut self, surface: &WlSurface, to: Location, relative_to: &WlSurface) -> Result<(), ()> {
++        let index = |s: &WlSurface| self.order.iter().position(|p| p.surface.id() == s.id()).ok_or(());
++        let from = index(surface)?;
++        let other = index(relative_to)?;
++        if from == other {
++            return Err(());
++        }
++        let target = other - usize::from(from < other) + usize::from(matches!(to, Location::After));
++        if from != target {
++            let entry = self.order.remove(from);
++            self.order.insert(target, entry);
++            self.dirty = true;
++        }
++        Ok(())
++    }
++
++    // An ancestor may apply the last synchronized parent state without
++    // committing any new requests made since that parent's wl_surface.commit.
++    pub fn parent_commit(&mut self) {
++        self.latch = std::mem::take(&mut self.dirty);
++    }
++
++    pub fn apply(&mut self, children: &mut [WlSurface]) -> bool {
++        let mut changed = false;
++        // New roles are always appended at the top. A snapshot only replaces
++        // the prefix that existed at commit time and still exists today.
++        let mut slots = children.iter_mut();
++        for entry in std::mem::take(&mut self.order) {
++            if entry.role.as_ref().is_some_and(|role| !role.is_alive()) {
++                continue;
++            }
++            let Ok(surface) = entry.surface.upgrade() else {
++                continue;
++            };
++            if entry.role.is_some() {
++                PrivateSurfaceData::with_states(&surface, |states| {
++                    let mut position = states.cached_state.get::<SubsurfaceCachedState>();
++                    if position.current().location != entry.location {
++                        // Discard child snapshots of the previous offset. A later
++                        // independent buffer commit must never roll it back.
++                        *position = Default::default();
++                        position.current().location = entry.location;
++                        position.pending().location = entry.location;
++                        changed = true;
++                    }
++                });
++            }
++            if let Some(slot) = slots.next() {
++                if *slot != surface {
++                    *slot = surface;
++                    changed = true;
++                }
++            }
++        }
++        changed
++    }
++}
++
++impl Cacheable for SubsurfaceLayout {
++    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
++        if std::mem::take(&mut self.latch) {
++            Self {
++                order: self.order.clone(),
++                ..Self::default()
++            }
++        } else {
++            Self::default()
++        }
++    }
++
++    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
++        if !self.order.is_empty() {
++            *into = self;
++        }
++    }
++}
+diff --git a/src/wayland/compositor/transaction.rs b/src/wayland/compositor/transaction.rs
+index 41083d6..5edc9b3 100644
+--- a/src/wayland/compositor/transaction.rs
++++ b/src/wayland/compositor/transaction.rs
+@@ -264,9 +264,7 @@ impl Transaction {
+                 continue;
+             };
+ 
+-            PrivateSurfaceData::with_states(&surface, |states| {
+-                states.cached_state.apply_state(id, dh);
+-            });
++            PrivateSurfaceData::apply_state(&surface, id, dh);
+ 
+             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &surface);
+ 
+diff --git a/src/wayland/compositor/tree.rs b/src/wayland/compositor/tree.rs
+index a563576..eeae109 100644
+--- a/src/wayland/compositor/tree.rs
++++ b/src/wayland/compositor/tree.rs
+@@ -10,6 +10,7 @@ use super::{
+     BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
+     cache::MultiCache,
+     handlers::{SurfaceUserData, is_effectively_sync},
++    subsurface_layout::SubsurfaceLayout,
+     transaction::{Blocker, PendingTransaction, TransactionQueue},
+ };
+ use std::{
+@@ -81,11 +82,6 @@ impl std::fmt::Display for AlreadyHasRole {
+ 
+ impl std::error::Error for AlreadyHasRole {}
+ 
+-pub enum Location {
+-    Before,
+-    After,
+-}
+-
+ /// Possible actions to do after handling a node during tree traversal
+ #[derive(Debug)]
+ pub enum TraversalAction<T> {
+@@ -106,6 +102,7 @@ impl PrivateSurfaceData {
+                 role: Default::default(),
+                 data_map: Default::default(),
+                 cached_state: MultiCache::new(),
++                subsurface_layout_changed: false,
+             },
+             pending_transaction: Default::default(),
+             current_txid: Serial(0),
+@@ -130,7 +127,7 @@ impl PrivateSurfaceData {
+             // We had a parent, lets unregister ourselves from it
+             let old_parent_mutex = &old_parent.data::<SurfaceUserData>().unwrap().inner;
+             let mut old_parent_guard = old_parent_mutex.lock().unwrap();
+-            old_parent_guard.children.retain(|c| c.id() != surface.id());
++            old_parent_guard.remove_child(surface);
+         }
+ 
+         let my_data_mutex = &surface_data.inner;
+@@ -282,7 +279,16 @@ impl PrivateSurfaceData {
+         let is_sync = is_effectively_sync(surface);
+         let children = PrivateSurfaceData::get_children(surface);
+         let mut my_data = Self::lock_user_data(surface);
+-        // commit our state
++        // Commit our state, including child positions and stacking. Only
++        // explicit parent commits latch changes to these requests.
++        if my_data.children.len() > 1 {
++            my_data
++                .public_data
++                .cached_state
++                .get::<SubsurfaceLayout>()
++                .pending()
++                .parent_commit();
++        }
+         let current_txid = my_data.current_txid;
+         my_data.public_data.cached_state.commit(Some(current_txid), dh);
+         // take all our children state into our pending transaction
+@@ -388,16 +394,40 @@ impl PrivateSurfaceData {
+     /// Remove a pre-existing parent of this child
+     ///
+     /// Does nothing if it has no parent
+-    pub fn unset_parent(child: &WlSurface) {
++    pub fn unset_parent(child: &WlSurface) -> bool {
+         let old_parent = Self::lock_user_data(child).parent.take();
+-        // unregister from our parent
+         if let Some(old_parent) = old_parent {
+-            Self::lock_user_data(&old_parent)
+-                .children
+-                .retain(|c| c.id() != child.id());
++            Self::lock_user_data(&old_parent).remove_child(child);
++            true
++        } else {
++            false
+         }
+     }
+ 
++    fn remove_child(&mut self, child: &WlSurface) {
++        self.children.retain(|c| c.id() != child.id());
++        let mut layout = self.public_data.cached_state.get::<SubsurfaceLayout>();
++        if self.children.len() == 1 {
++            // No queued snapshot contains a surviving child.
++            *layout = Default::default();
++        } else {
++            layout.pending().remove(child);
++        }
++    }
++
++    pub fn apply_state(surface: &WlSurface, id: Serial, dh: &DisplayHandle) {
++        let mut data = Self::lock_user_data(surface);
++        let Self {
++            public_data,
++            children,
++            ..
++        } = &mut *data;
++        let cache = &public_data.cached_state;
++        cache.apply_state(id, dh);
++        public_data.subsurface_layout_changed =
++            children.len() > 1 && cache.get::<SubsurfaceLayout>().current().apply(children);
++    }
++
+     /// Retrieve the parent surface (if any) of this surface
+     pub fn get_parent(child: &WlSurface) -> Option<WlSurface> {
+         Self::lock_user_data(child).parent.clone()
+@@ -412,40 +442,6 @@ impl PrivateSurfaceData {
+             .cloned()
+             .collect()
+     }
+-
+-    /// Reorders a surface relative to one of its sibling
+-    ///
+-    /// Fails if `relative_to` is not a sibling or parent of `surface`.
+-    pub fn reorder(surface: &WlSurface, to: Location, relative_to: &WlSurface) -> Result<(), ()> {
+-        let parent = Self::get_parent(surface).ok_or(())?;
+-
+-        fn index_of(surface: &WlSurface, slice: &[WlSurface]) -> Option<usize> {
+-            for (i, s) in slice.iter().enumerate() {
+-                if s.id() == surface.id() {
+-                    return Some(i);
+-                }
+-            }
+-            None
+-        }
+-
+-        let mut parent_guard = Self::lock_user_data(&parent);
+-        let my_index = index_of(surface, &parent_guard.children).unwrap();
+-        let mut other_index = match index_of(relative_to, &parent_guard.children) {
+-            Some(idx) => idx,
+-            None => return Err(()),
+-        };
+-        let me = parent_guard.children.remove(my_index);
+-        if my_index < other_index {
+-            other_index -= 1;
+-        }
+-        let new_index = match to {
+-            Location::Before => other_index,
+-            Location::After => other_index + 1,
+-        };
+-        parent_guard.children.insert(new_index, me);
+-
+-        Ok(())
+-    }
+ }
+ 
+ impl PrivateSurfaceData {
 diff --git a/src/wayland/drm_syncobj/mod.rs b/src/wayland/drm_syncobj/mod.rs
 index 7340c18..42b392a 100644
 --- a/src/wayland/drm_syncobj/mod.rs
@@ -6868,7 +7387,7 @@ index ddbd91b..67e74a0 100644
  
  /// Open an unix socket for listening and bind it to given path
 diff --git a/src/xwayland/xwm/mod.rs b/src/xwayland/xwm/mod.rs
-index 29e2f57..dd6f69a 100644
+index 29e2f57..413d1a2 100644
 --- a/src/xwayland/xwm/mod.rs
 +++ b/src/xwayland/xwm/mod.rs
 @@ -181,8 +181,8 @@ use x11rb::{
@@ -7045,7 +7564,33 @@ index 29e2f57..dd6f69a 100644
          Ok(())
      }
  
-@@ -1470,6 +1548,52 @@ impl X11Wm {
+@@ -1368,6 +1446,25 @@ impl X11Wm {
+         Ok(())
+     }
+ 
++    /// Cancel outstanding X11 selection transfers before disconnecting the WM.
++    ///
++    /// Call this with the event loop passed to `start_wm`. A disconnected
++    /// X server cannot send the property or destroy events that normally
++    /// retire these sources, including disabled incremental transfers.
++    pub fn cancel_selection_transfers<D>(&mut self, handle: &LoopHandle<'_, D>) {
++        for selection in [&mut self.clipboard, &mut self.primary, &mut self.dnd.selection] {
++            for (_, transfer) in selection.incoming.drain() {
++                transfer.destroy(handle);
++            }
++            for (_, transfer) in selection.outgoing.drain() {
++                transfer.destroy(handle);
++            }
++            if let Ok(mut pending) = selection.pending_transfers.lock() {
++                pending.clear();
++            }
++        }
++    }
++
+     /// Updates XSETTINGS with the newly provided name/value-pairs.
+     pub fn set_xsettings(
+         &mut self,
+@@ -1470,6 +1567,52 @@ impl X11Wm {
          Err(PrimaryOutputError::OutputUnknown)
      }
  
@@ -7098,7 +7643,7 @@ index 29e2f57..dd6f69a 100644
      /// Sets the state of the "showing desktop" flag
      ///
      /// This updates the `_NET_SHOWING_DESKTOP` property on the root window to reflect whether or
-@@ -1561,6 +1685,20 @@ where
+@@ -1561,6 +1704,20 @@ where
      }
  
      match event {
@@ -7119,7 +7664,7 @@ index 29e2f57..dd6f69a 100644
          Event::CreateNotify(n) => {
              if n.window == *xwm.wm_window
                  || n.window == *xwm.xsettings.window
-@@ -1725,7 +1863,9 @@ where
+@@ -1725,7 +1882,9 @@ where
                  if n.override_redirect {
                      drop(_guard);
                      state.mapped_override_redirect_window(xwm_id, surface);
@@ -7130,7 +7675,7 @@ index 29e2f57..dd6f69a 100644
                      xwm.client_list.push(surface.window_id());
                      xwm.client_list_stacking.push(surface.window_id());
                      conn.change_property32(
-@@ -1884,6 +2024,7 @@ where
+@@ -1884,6 +2043,7 @@ where
                              state.last_configure.loc.y as i16,
                          )?;
                          if let Some(frame) = state.mapped_onto.take() {
@@ -7138,7 +7683,55 @@ index 29e2f57..dd6f69a 100644
                              conn.destroy_window(frame)?;
                          }
                          conn.change_property32(
-@@ -2400,25 +2541,29 @@ where
+@@ -2009,7 +2169,6 @@ where
+                             return Ok(());
+                         };
+ 
+-                        let loop_handle_clone = loop_handle.clone();
+                         let incoming_window = *window;
+                         let atom = n.selection;
+                         let token = loop_handle
+@@ -2034,11 +2193,11 @@ where
+                                                 return Ok(PostAction::Disable);
+                                             }
+                                             Ok(_) | Err(_) => {
+-                                                selection
+-                                                    .incoming
+-                                                    .remove(&incoming_window)
+-                                                    .unwrap()
+-                                                    .destroy(&loop_handle_clone);
++                                                // PostAction::Remove unregisters this very source.
++                                                // Capturing a strong LoopHandle here would retain
++                                                // the loop while waiting for an INCR property.
++                                                transfer.token = None;
++                                                selection.incoming.remove(&incoming_window);
+                                             }
+                                         };
+                                     }
+@@ -2308,9 +2467,13 @@ where
+                 } {
+                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
+                     if transfer.incr {
++                        // A deletion tells the owner to send its next chunk. Only the
++                        // write callback may acknowledge a nonempty chunk, after the
++                        // Wayland pipe has accepted it. Deleting here as well could
++                        // discard the next chunk before its PropertyNotify is handled.
+                         if let Some(prop) = conn
+                             .get_property(
+-                                true,
++                                false,
+                                 *transfer.window,
+                                 xwm.atoms._WL_SELECTION,
+                                 AtomEnum::ANY,
+@@ -2320,6 +2483,7 @@ where
+                             .reply_unchecked()?
+                         {
+                             if prop.value_len == 0 {
++                                conn.delete_property(*transfer.window, xwm.atoms._WL_SELECTION)?;
+                                 debug!(?transfer, "Incr Transfer complete!");
+                                 if transfer.source_data.is_empty() {
+                                     selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
+@@ -2400,25 +2564,29 @@ where
                  }
              }
          }
@@ -7180,7 +7773,7 @@ index 29e2f57..dd6f69a 100644
                  )?;
              }
          }
-@@ -2499,6 +2644,19 @@ where
+@@ -2499,6 +2667,19 @@ where
                          }
                      }
                  }
@@ -7200,7 +7793,7 @@ index 29e2f57..dd6f69a 100644
                  x if x == xwm.atoms.WM_CHANGE_STATE => {
                      let data = msg.data.as_data32();
                      if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
-@@ -2529,6 +2687,12 @@ where
+@@ -2529,6 +2710,12 @@ where
                      );
                      if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
                          drop(_guard);
@@ -7213,6 +7806,90 @@ index 29e2f57..dd6f69a 100644
                          match &data[1..=2] {
                              &[x, y]
                                  if (x == xwm.atoms._NET_WM_STATE_MAXIMIZED_HORZ
+diff --git a/src/xwayland/xwm/selection.rs b/src/xwayland/xwm/selection.rs
+index 9f2212e..6f60440 100644
+--- a/src/xwayland/xwm/selection.rs
++++ b/src/xwayland/xwm/selection.rs
+@@ -62,7 +62,7 @@ impl fmt::Debug for IncomingTransfer {
+             .field("token", &self.token)
+             .field("window", &self.window)
+             .field("incr", &self.incr)
+-            .field("source_data", &self.source_data)
++            .field("buffered_bytes", &self.source_data.len())
+             .field("incr_done", &self.incr_done)
+             .finish()
+     }
+@@ -86,6 +86,13 @@ impl IncomingTransfer {
+ 
+     pub fn destroy<D>(mut self, handle: &LoopHandle<'_, D>) {
+         if let Some(token) = self.token.take() {
++            // Between INCR chunks the writable source is disabled. calloop
++            // 0.14 removes it from the poller on Disable, then unconditionally
++            // unregisters it again on remove. Re-enable it for that final
++            // unregister. No dispatch can run between these synchronous calls.
++            if self.incr && self.source_data.is_empty() {
++                let _ = handle.enable(&token);
++            }
+             handle.remove(token);
+         }
+     }
+@@ -122,7 +129,7 @@ impl fmt::Debug for OutgoingTransfer {
+             .field("conn", &"...")
+             .field("token", &self.token)
+             .field("incr", &self.incr)
+-            .field("source_data", &self.source_data)
++            .field("buffered_bytes", &self.source_data.len())
+             .field("request", &self.request)
+             .field("property_set", &self.property_set)
+             .field("flush_property_on_delete", &self.flush_property_on_delete)
+@@ -352,26 +359,31 @@ pub fn write_selection_callback(
+     transfer: &mut IncomingTransfer,
+ ) -> Result<IncomingAction, ReplyOrIdError> {
+     match transfer.write_selection(fd) {
+-        Ok(true) => {
+-            if transfer.incr {
+-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+-                Ok(IncomingAction::WaitForProperty)
+-            } else {
+-                debug!(?transfer, "Non-Incr Transfer complete!");
+-                Ok(IncomingAction::Done)
+-            }
++        Ok(false) => return Ok(IncomingAction::WaitForWritable),
++        Err(err)
++            if matches!(
++                err.kind(),
++                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
++            ) =>
++        {
++            return Ok(IncomingAction::WaitForWritable);
+         }
+-        Ok(false) => Ok(IncomingAction::WaitForWritable),
+         Err(err) => {
+             warn!(?err, "Transfer errored");
+-            if transfer.incr {
+-                // even if it failed, we still need to drain the incr transfer
+-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+-                Ok(IncomingAction::WaitForProperty)
+-            } else {
+-                Ok(IncomingAction::Done)
+-            }
++            // Drain INCR even after the recipient has closed its pipe, but
++            // do not retain undeliverable chunks for the rest of the transfer.
++            transfer.source_data.clear();
+         }
++        Ok(true) => {}
++    }
++    if transfer.incr && !transfer.incr_done {
++        conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
++        // This callback runs on pipe readiness, outside X11 event dispatch.
++        // The owner cannot send the next chunk until it sees our deletion.
++        conn.flush()?;
++        Ok(IncomingAction::WaitForProperty)
++    } else {
++        Ok(IncomingAction::Done)
+     }
+ }
+ 
 diff --git a/src/xwayland/xwm/surface.rs b/src/xwayland/xwm/surface.rs
 index 90fc338..4c6655a 100644
 --- a/src/xwayland/xwm/surface.rs

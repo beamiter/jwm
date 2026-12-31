@@ -28,6 +28,7 @@ impl Drop for Job {
 }
 pub(super) struct Diagrams {
     pub revision: u64,
+    pub(super) ready: crate::worker_wake::Registration,
     key: Option<ui::TextLayoutKey>,
     width: f64,
     scale: f64,
@@ -134,6 +135,7 @@ impl Diagrams {
             .clamp(0.5, 4.);
         let mut result = Self {
             revision,
+            ready: Default::default(),
             key: ui::TextLayoutKey::for_draw(cr, width),
             width,
             scale,
@@ -170,10 +172,11 @@ impl Diagrams {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let (tx, rx) = channel();
+        let ready = self.ready.notifier();
         match std::thread::Builder::new()
             .name("notes-mermaid".into())
             .spawn(move || {
-                let _ = tx.send(jwm_content_mermaid::render(&code, width, &flag));
+                ready.publish(tx, jwm_content_mermaid::render(&code, width, &flag));
             }) {
             Ok(_) => {
                 self.job = Some(Job {

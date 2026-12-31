@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Drive the real Files shortcut and foot PTY inside private nested Wayland."""
 import argparse
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
-import re
 import select
 import shutil
 import signal
@@ -15,18 +15,10 @@ import tempfile
 import time
 
 
-def replace_setting(text, section, key, value, required=True):
-    group = re.compile(r"(?ms)^\[" + re.escape(section) + r"\]\n(.*?)(?=^\[|\Z)")
-    match = group.search(text)
-    if match is None:
-        if required:
-            raise AssertionError(f"missing fixture section {section}")
-        return text
-    field = re.compile(r"(?m)^" + re.escape(key) + r"\s*=.*$")
-    body, count = field.subn(lambda _: f"{key} = {value}", match[1])
-    if count != 1 and required:
-        raise AssertionError(f"expected one fixture field {section}.{key}, found {count}")
-    return text[:match.start(1)] + body + text[match.end(1):]
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("private_desktop", ROOT / "eva/tests/desktop-ipc.py")
+FIXTURE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(FIXTURE)
 
 
 def bounded(predicate, what, seconds=14):
@@ -96,6 +88,7 @@ exec "$JWM_WL_FILES_FOOT" --title='JWM Files Native Foot Fixture' \
 def run(args, root, log):
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
            "LIBGL_ALWAYS_SOFTWARE": "1", "LP_NUM_THREADS": "2", "WINIT_X11_SCALE_FACTOR": "1",
+           "JWM_DESKTOP_CLOCK": "0", "JWM_NESTED_XWAYLAND": "0", "JWM_LOG_DIR": "",
            "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={root}/absent-system-bus"}
     for var, leaf in (("HOME", "home"), ("XDG_RUNTIME_DIR", "runtime"),
                       ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
@@ -170,10 +163,9 @@ def run(args, root, log):
                 os.close(write)
         command(args.jwm, "--backend", "wayland-winit", "--gen-config")
         cfg = root / "config/jwm/config_wayland.toml"
-        text = cfg.read_text()
-        text = replace_setting(text, "status_bar", "show_bar", "false")
-        text = replace_setting(text, "status_bar", "name", '"/bin/true"')
-        text = replace_setting(text, "desktop_shell", "enabled", "false", required=False)
+        text = FIXTURE.disable_desktop_shell(cfg.read_text())
+        text = FIXTURE.edit_setting(text, "status_bar", "show_bar", "false")
+        text = FIXTURE.edit_setting(text, "status_bar", "name", '"/bin/true"')
         cfg.write_text(text)
         command(args.jwm, "--backend", "wayland-winit", "--check-config")
         compositor = spawn([args.jwm, "--backend", "wayland-winit"])
@@ -182,6 +174,7 @@ def run(args, root, log):
         command("xdotool", "windowsize", outer, width, height)
         command("xdotool", "windowfocus", outer)
         bounded(lambda: jwm_query("get_monitors"), "real nested output")
+        assert jwm_query("get_desktop_shell")["host"].get("pid") is None, "unexpected desktop shell"
         runtime = Path(env["XDG_RUNTIME_DIR"])
         socket = bounded(lambda: next((p.name for p in runtime.glob("wayland-*")
                                        if p.is_socket()), None), "private native Wayland socket")

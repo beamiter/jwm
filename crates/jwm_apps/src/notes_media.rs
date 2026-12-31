@@ -7,6 +7,7 @@ use clock::PlaybackClock;
 use crate::{
     ui::{self, Rect},
     viewer,
+    worker_wake::{Registration, Wake},
 };
 use jwm_content_core::FileVersion;
 use std::{
@@ -116,6 +117,7 @@ pub(crate) struct MediaPreview {
     file: File,
     version: FileVersion,
     receiver: Option<Receiver<Result<Loaded, String>>>,
+    ready: Registration,
     cancelled: Arc<AtomicBool>,
     image: Option<cairo::ImageSurface>,
     peaks: Vec<f64>,
@@ -166,12 +168,14 @@ impl MediaPreview {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancelled.clone();
         let (tx, rx) = mpsc::sync_channel(1);
+        let ready = Registration::default();
+        let notifier = ready.notifier();
         thread::Builder::new()
             .name("notes-media-preview".into())
             .spawn(move || {
                 let result = load(&worker_path, input, kind, version, &worker_cancel);
-                if !worker_cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(result);
+                if !worker_cancel.load(Ordering::Relaxed) && tx.send(result).is_ok() {
+                    notifier.notify();
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -181,6 +185,7 @@ impl MediaPreview {
             file,
             version,
             receiver: Some(rx),
+            ready,
             cancelled,
             image: None,
             peaks: Vec::new(),
@@ -206,6 +211,9 @@ impl MediaPreview {
     }
     pub(crate) fn loading(&self) -> bool {
         self.receiver.is_some()
+    }
+    pub(crate) fn install_wake(&self, wake: &Wake) {
+        self.ready.install(wake);
     }
     pub(crate) fn duration(&self) -> Option<f64> {
         self.clock.duration()

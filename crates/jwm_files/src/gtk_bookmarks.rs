@@ -677,37 +677,7 @@ fn update_row(button: &gtk4::Button, target: &BookmarkTarget, label: &str, locat
 
 #[cfg(test)]
 pub(super) fn assert_accessible(button: &gtk4::Button, label: &str, location: &str) {
-    use gtk4::{ffi, glib, prelude::*};
-    use std::ffi::{CString, c_char};
-
-    #[link(name = "gtk-4")]
-    unsafe extern "C" {
-        fn gtk_test_accessible_check_property(
-            accessible: *mut ffi::GtkAccessible,
-            property: ffi::GtkAccessibleProperty,
-            ...
-        ) -> *mut c_char;
-    }
-
-    for (property, value) in [
-        (ffi::GTK_ACCESSIBLE_PROPERTY_LABEL, label),
-        (ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, location),
-    ] {
-        let value = CString::new(value).unwrap();
-        // SAFETY: the button implements GtkAccessible, and both properties
-        // expect a live NUL-terminated string. A non-null diagnostic is owned.
-        let failure: Option<glib::GString> = unsafe {
-            glib::translate::from_glib_full(gtk_test_accessible_check_property(
-                button.as_ptr().cast(),
-                property,
-                value.as_ptr(),
-            ))
-        };
-        assert!(
-            failure.is_none(),
-            "GTK bookmark accessibility property: {failure:?}"
-        );
-    }
+    crate::browser_chrome::assert_accessible_text(button, label, Some(location));
 }
 
 #[cfg(test)]

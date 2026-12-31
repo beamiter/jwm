@@ -11,10 +11,46 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     path::PathBuf,
-    rc::Rc,
+    rc::{Rc, Weak},
+    sync::Arc,
 };
 
-const MAX_SELECTION: usize = 2000;
+pub(super) const MAX_SELECTION: usize = 2000;
+
+// Comparison and export preserve the order in which sources were checked.
+// Page redraws and checkbox updates use an index instead of re-scanning up
+// to 2,000 full paths for each displayed row.
+#[derive(Default)]
+struct Selection {
+    files: Vec<SourceFile>,
+    positions: HashMap<PathBuf, usize>,
+}
+
+impl Selection {
+    fn add(&mut self, file: &SourceFile) {
+        if self.files.len() < MAX_SELECTION && !self.positions.contains_key(&file.full) {
+            self.positions.insert(file.full.clone(), self.files.len());
+            self.files.push(file.clone());
+        }
+    }
+
+    fn remove(&mut self, path: &std::path::Path) {
+        let Some(index) = self.positions.remove(path) else {
+            return;
+        };
+        self.files.remove(index);
+        for other in self.positions.values_mut() {
+            if *other > index {
+                *other -= 1;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.files.clear();
+        self.positions.clear();
+    }
+}
 
 pub(super) struct Pane {
     page: gtk::Box,
@@ -31,10 +67,13 @@ pub(super) struct Pane {
     export: gtk::Button,
     copy: gtk::Button,
     scope: Cell<Option<SpaceId>>,
-    selected: RefCell<Vec<SourceFile>>,
+    selected: RefCell<Selection>,
     checks: RefCell<Vec<(PathBuf, glib::WeakRef<gtk::CheckButton>)>>,
+    deferred: RefCell<Vec<(glib::WeakRef<gtk::Box>, SourceFile)>>,
     updating: Cell<bool>,
     busy: Cell<bool>,
+    page_ready: Cell<bool>,
+    page_epoch: Cell<u64>,
 }
 
 impl Pane {
@@ -106,8 +145,11 @@ impl Pane {
             scope: Cell::default(),
             selected: RefCell::default(),
             checks: RefCell::default(),
+            deferred: RefCell::default(),
             updating: Cell::default(),
             busy: Cell::default(),
+            page_ready: Cell::new(true),
+            page_epoch: Cell::default(),
         });
         pane.refresh();
         pane
@@ -122,17 +164,12 @@ impl Pane {
 
     pub(super) fn reconcile(&self, files: &[SourceFile]) {
         let mut selection = self.selected.borrow_mut();
-        if selection.is_empty() {
+        if selection.files.is_empty() {
             return;
         }
-        let indexes: HashMap<_, _> = selection
-            .iter()
-            .enumerate()
-            .map(|(index, file)| (file.full.clone(), index))
-            .collect();
         for file in files {
-            if let Some(&index) = indexes.get(&file.full) {
-                let selected = &mut selection[index];
+            if let Some(&index) = selection.positions.get(&file.full) {
+                let selected = &mut selection.files[index];
                 if file.identity == selected.identity
                     && file.root_identity == selected.root_identity
                 {
@@ -148,13 +185,9 @@ impl Pane {
         path: &std::path::Path,
         identity: jwm_file_core::FileIdentity,
     ) {
-        for file in self
-            .selected
-            .borrow_mut()
-            .iter_mut()
-            .filter(|file| file.full == path)
-        {
-            file.identity = identity;
+        let mut selection = self.selected.borrow_mut();
+        if let Some(&index) = selection.positions.get(path) {
+            selection.files[index].identity = identity;
         }
     }
 
@@ -168,10 +201,24 @@ impl Pane {
 
     pub(super) fn clear_checks(&self) {
         // The selections span pages, the check widgets only live on one.
+        self.page_epoch.set(self.page_epoch.get().wrapping_add(1));
         self.checks.borrow_mut().clear();
+        self.deferred.borrow_mut().clear();
     }
 
-    pub(super) fn check(self: &Rc<Self>, file: &SourceFile) -> gtk::CheckButton {
+    pub(super) fn bind_check(self: &Rc<Self>, parent: &gtk::Box, file: &SourceFile) {
+        // A normal page never needs a checkbox subtree. Create it on
+        // entry to batch mode without replacing rows or moving focus.
+        if self.active() {
+            parent.prepend(&self.check(file.clone()));
+        } else {
+            self.deferred
+                .borrow_mut()
+                .push((parent.downgrade(), file.clone()));
+        }
+    }
+
+    fn check(self: &Rc<Self>, file: SourceFile) -> gtk::CheckButton {
         let check = gtk::CheckButton::new();
         check.set_widget_name("jwm-knowledge-source-batch-check");
         check.set_tooltip_text(Some(&format!(
@@ -180,30 +227,30 @@ impl Pane {
         )));
         check.set_visible(self.active());
         check.set_sensitive(!self.busy.get());
-        check.set_active(
-            self.selected
-                .borrow()
-                .iter()
-                .any(|selected| selected.full == file.full),
-        );
+        check.set_active(self.selected.borrow().positions.contains_key(&file.full));
         self.checks
             .borrow_mut()
             .push((file.full.clone(), check.downgrade()));
         let weak = Rc::downgrade(self);
-        let file = file.clone();
+        let epoch = self.page_epoch.get();
         check.connect_toggled(move |check| {
             let Some(pane) = weak.upgrade().filter(|pane| !pane.updating.get()) else {
                 return;
             };
+            // GTK can still dispatch a queued signal to a retired list or
+            // gallery row. Only the current page may change the batch.
+            if epoch != pane.page_epoch.get() {
+                return;
+            }
+            if !pane.page_ready.get() || pane.busy.get() || !pane.active() {
+                pane.refresh();
+                return;
+            }
             let mut selected = pane.selected.borrow_mut();
             if check.is_active() {
-                if selected.len() < MAX_SELECTION
-                    && !selected.iter().any(|value| value.full == file.full)
-                {
-                    selected.push(file.clone());
-                }
+                selected.add(&file);
             } else {
-                selected.retain(|value| value.full != file.full);
+                selected.remove(&file.full);
             }
             drop(selected);
             pane.refresh();
@@ -211,9 +258,15 @@ impl Pane {
         check
     }
 
+    pub(super) fn set_page_ready(&self, ready: bool) {
+        self.page_ready.set(ready);
+        self.select_page
+            .set_sensitive(ready && self.active() && !self.busy.get());
+    }
+
     fn refresh(&self) {
         let selected = self.selected.borrow();
-        let count = selected.len();
+        let count = selected.files.len();
         self.bar.set_visible(self.active());
         self.toggle.set_label(if self.active() {
             "退出批量"
@@ -234,7 +287,8 @@ impl Pane {
             button.set_sensitive(available);
         }
         self.compare.set_sensitive(count >= 2 && !self.busy.get());
-        self.select_page.set_sensitive(!self.busy.get());
+        self.select_page
+            .set_sensitive(self.active() && !self.busy.get() && self.page_ready.get());
         self.toggle.set_sensitive(!self.busy.get());
         self.updating.set(true);
         self.checks.borrow_mut().retain(|(path, weak)| {
@@ -243,21 +297,27 @@ impl Pane {
             };
             check.set_visible(self.active());
             check.set_sensitive(!self.busy.get());
-            check.set_active(selected.iter().any(|file| &file.full == path));
+            check.set_active(selected.positions.contains_key(path));
             true
         });
         self.updating.set(false);
     }
 
     fn files(&self) -> Vec<SourceFile> {
-        self.selected.borrow().clone()
+        self.selected.borrow().files.clone()
     }
 
     pub(super) fn connect(self: &Rc<Self>, view: &Rc<View>) {
         let weak = Rc::downgrade(self);
         self.toggle.connect_toggled(move |toggle| {
             if let Some(pane) = weak.upgrade() {
-                if !toggle.is_active() {
+                if toggle.is_active() {
+                    for (parent, file) in pane.deferred.take() {
+                        if let Some(parent) = parent.upgrade() {
+                            parent.prepend(&pane.check(file));
+                        }
+                    }
+                } else {
                     pane.selected.borrow_mut().clear();
                 }
                 pane.refresh();
@@ -271,20 +331,19 @@ impl Pane {
             }
         });
         let weak = Rc::downgrade(view);
-        self.select_page.connect_clicked(move |_| {
+        self.select_page.connect_clicked(move |button| {
             let Some(view) = weak.upgrade() else { return };
             let pane = &view.source_browser;
+            if !button.is_sensitive() || !pane.batch.active() || pane.filter_pending() {
+                return;
+            }
             let files = pane.files.borrow();
             let mut selected = pane.batch.selected.borrow_mut();
             for &index in pane.visible.borrow().iter() {
                 let Some(file) = files.get(index) else {
                     continue;
                 };
-                if selected.len() < MAX_SELECTION
-                    && !selected.iter().any(|entry| entry.full == file.full)
-                {
-                    selected.push(file.clone());
-                }
+                selected.add(file);
             }
             drop(selected);
             drop(files);
@@ -350,6 +409,19 @@ impl Pane {
     }
 }
 
+// View::run drops its completion on errors and superseded requests. Tie
+// the disabled controls to that completion instead of polling global jobs.
+struct BatchWrite(Weak<Pane>);
+
+impl Drop for BatchWrite {
+    fn drop(&mut self) {
+        if let Some(pane) = self.0.upgrade() {
+            pane.busy.set(false);
+            pane.refresh();
+        }
+    }
+}
+
 fn apply(view: &Rc<View>, patch: SourceMarkPatch) {
     let pane = &view.source_browser.batch;
     if pane.busy.get() || view.pending.borrow().is_some() {
@@ -368,7 +440,8 @@ fn apply(view: &Rc<View>, patch: SourceMarkPatch) {
     };
     pane.busy.set(true);
     pane.refresh();
-    let weak = Rc::downgrade(pane);
+    let write = BatchWrite(Rc::downgrade(pane));
+    let stars_changed = patch.starred.is_some();
     view.run(
         Job::Write,
         Some(hold),
@@ -401,56 +474,41 @@ fn apply(view: &Rc<View>, patch: SourceMarkPatch) {
                     Ok((root.clone(), file.full.clone()))
                 })
                 .collect::<Result<Vec<(Root, PathBuf)>, String>>()?;
-            store
+            let marks = store
                 .set_source_marks(space, &targets, patch)
-                .map_err(error_text)
+                .map_err(error_text)?;
+            Ok(marks
+                .into_iter()
+                .map(|mark| (mark.path.clone(), Arc::new(mark)))
+                .collect::<HashMap<_, _>>())
         },
         move |view, marks| {
-            if let Some(pane) = weak.upgrade() {
-                pane.busy.set(false);
-                pane.refresh();
-            }
-            for mark in marks.iter().cloned().map(std::sync::Arc::new) {
-                for file in view
-                    .source_browser
-                    .files
-                    .borrow_mut()
-                    .iter_mut()
-                    .filter(|file| file.full == mark.path)
-                {
-                    file.mark = mark.clone();
+            for mark in marks.values() {
+                if let Some(scan) = view.source_browser.scan.borrow().as_ref() {
+                    scan.committed(mark);
                 }
-                for file in view
-                    .source_browser
-                    .batch
-                    .selected
-                    .borrow_mut()
-                    .iter_mut()
-                    .filter(|file| file.full == mark.path)
-                {
-                    file.mark = mark.clone();
+                view.source_browser.marks.apply_saved(space, mark);
+            }
+            // Walk the inventory once, including selected sources currently
+            // hidden by another filter or root. Keep the same mark objects.
+            {
+                let mut files = view.source_browser.files_mut();
+                let mut selected = view.source_browser.batch.selected.borrow_mut();
+                for file in files.iter_mut().chain(selected.files.iter_mut()) {
+                    if let Some(mark) = marks.get(&file.full) {
+                        file.mark = mark.clone();
+                    }
                 }
             }
+            if stars_changed {
+                view.refresh_source_priority();
+            }
+            drop(write);
             view.status
                 .set_text(&format!("已更新 {} 份所选资料。", marks.len()));
-            view.render_source_files(true, false);
+            view.render_source_files(super::SourceChange::Marks);
         },
     );
-    // `View::run` reports errors in the shared status. Its pending-state callback
-    // re-enables the batch controls after both successful and failed work.
-    let weak = Rc::downgrade(view);
-    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-        let Some(view) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        if view.pending.borrow().is_none() {
-            view.source_browser.batch.busy.set(false);
-            view.source_browser.batch.refresh();
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
-        }
-    });
 }
 
 #[cfg(test)]
@@ -496,6 +554,160 @@ mod tests {
     }
 
     #[test]
+    fn removing_then_readding_keeps_batch_order_and_positions() {
+        let path = std::env::temp_dir().join(format!(
+            "jwm-batch-order-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        for name in ["first.txt", "second.txt", "third.txt"] {
+            fs::write(path.join(name), "report").unwrap();
+        }
+        let root = Root {
+            identity: local_source::root_identity(&path)
+                .unwrap()
+                .key_bytes()
+                .to_vec(),
+            path: path.clone(),
+        };
+        let files = super::super::catalog::scan_roots(
+            &[root],
+            &[],
+            &jwm_file_core::Cancellation::default(),
+        )
+        .unwrap()
+        .files;
+        fs::remove_dir_all(path).unwrap();
+        assert_eq!(files.len(), 3);
+        let mut selected = Selection::default();
+        for index in [2, 0, 1, 0] {
+            selected.add(&files[index]);
+        }
+        selected.remove(&files[0].full);
+        selected.remove(&files[0].full);
+        selected.add(&files[0]);
+        assert_eq!(selected.files.len(), 3);
+        assert_eq!(selected.positions.len(), 3);
+        for (index, original) in [2, 1, 0].into_iter().enumerate() {
+            let path = &files[original].full;
+            assert_eq!(&selected.files[index].full, path);
+            assert_eq!(selected.positions[path], index);
+        }
+        selected.clear();
+        assert!(selected.files.is_empty() && selected.positions.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires isolated XDG data and native GTK display"]
+    fn native_marks_follow_writes_without_switching_the_preview() {
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+        assert!(data.starts_with(std::env::temp_dir()));
+        gtk::init().unwrap();
+        let source = data.join("review");
+        fs::create_dir_all(&source).unwrap();
+        let first = source.join("alpha.md");
+        let second = source.join("beta.md");
+        fs::write(&first, "Alpha").unwrap();
+        fs::write(&second, "Beta").unwrap();
+        let mut store = Store::from_environment().unwrap();
+        let space = store.create_space("Review").unwrap();
+        let identity = local_source::root_identity(&source).unwrap();
+        store
+            .allow_root(space, &source, &identity.key_bytes())
+            .unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.PreviewMarks")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        crate::open_window(
+            &app,
+            &source,
+            &source,
+            &[],
+            &crate::copy_ui::CopyBuffer::default(),
+        );
+        let window = app.active_window().unwrap();
+        window.set_default_size(1280, 900);
+        gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+        let named = |name| find::<gtk::Widget>(window.upcast_ref(), name).unwrap();
+        let list: gtk::ListBox = named("jwm-knowledge-source-files").downcast().unwrap();
+        let sort: gtk::ComboBoxText = named("jwm-knowledge-source-sort").downcast().unwrap();
+        let mark: gtk::ComboBoxText = named("jwm-knowledge-source-mark").downcast().unwrap();
+        let batch: gtk::ToggleButton = named("jwm-knowledge-source-batch-toggle")
+            .downcast()
+            .unwrap();
+        let star: gtk::Button = named("jwm-knowledge-source-batch-star").downcast().unwrap();
+        let preview = named("jwm-knowledge-source-collect").parent().unwrap();
+        let single = find::<gtk::ToggleButton>(&preview, "jwm-knowledge-asset-star").unwrap();
+        let detail = find::<gtk::Label>(&preview, "jwm-knowledge-source-preview-detail").unwrap();
+        until(|| list.row_at_index(1).is_some(), "both reports loaded");
+        assert!(sort.set_active_id(Some("name")));
+        let select = |index| list.select_row(list.row_at_index(index).as_ref());
+        select(0);
+        until(
+            || single.is_mapped() && single.is_sensitive() && detail.text() != "正在读取预览…",
+            "first report marks loaded",
+        );
+        assert!(!single.is_active());
+        batch.set_active(true);
+        find::<gtk::CheckButton>(
+            list.row_at_index(0).unwrap().upcast_ref(),
+            "jwm-knowledge-source-batch-check",
+        )
+        .unwrap()
+        .set_active(true);
+        let reloaded = Rc::new(Cell::new(false));
+        let watch = detail.connect_label_notify({
+            let reloaded = reloaded.clone();
+            move |detail| {
+                if detail.text() == "正在读取预览…" {
+                    reloaded.set(true);
+                }
+            }
+        });
+        star.emit_clicked();
+        until(
+            || star.is_sensitive() && single.is_sensitive(),
+            "batch star saved",
+        );
+        detail.disconnect(watch);
+        assert!(!reloaded.get(), "a mark update restarted the preview");
+        assert!(store.source_mark(space, &first).unwrap().unwrap().starred);
+        assert!(single.is_active(), "the preview missed the batch star");
+
+        // Make the second half independent of the in-place update above by
+        // reloading Alpha from disk before switching away during its save.
+        select(1);
+        until(
+            || single.is_sensitive() && !single.is_active(),
+            "second report loaded",
+        );
+        select(0);
+        until(
+            || single.is_sensitive() && single.is_active(),
+            "first report reopened",
+        );
+        single.set_active(false);
+        assert!(!single.is_sensitive());
+        select(1);
+        until(
+            || single.is_sensitive() && store.source_mark(space, &first).unwrap().is_none(),
+            "star removed from first report",
+        );
+        let selected = list.selected_row().unwrap().tooltip_text().unwrap();
+        assert_eq!(selected, crate::knowledge_ui::display_path(&second));
+        assert!(!single.is_active());
+        assert!(store.source_mark(space, &second).unwrap().is_none());
+        assert!(mark.set_active_id(Some("starred")));
+        until(
+            || list.row_at_index(0).is_none(),
+            "the previous file left the starred filter",
+        );
+        window.close();
+    }
+
+    #[test]
     #[ignore = "requires isolated XDG data and native GTK display"]
     fn native_batch_selection_survives_filters_gallery_and_marks_exact_sources() {
         let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG profile"));
@@ -505,6 +717,12 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         for name in ["alpha.md", "beta.md", "unselected.txt"] {
             fs::write(source.join(name), format!("# {name}\n")).unwrap();
+        }
+        for name in ["alpha.md", "beta.md"] {
+            fs::File::open(source.join(name))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(2))
+                .unwrap();
         }
         for index in 0..79 {
             fs::write(
@@ -541,6 +759,7 @@ mod tests {
             .unwrap();
         let filter: gtk::Entry = named("jwm-knowledge-source-filter").downcast().unwrap();
         let layout: gtk::ComboBoxText = named("jwm-knowledge-source-layout").downcast().unwrap();
+        let sort: gtk::ComboBoxText = named("jwm-knowledge-source-sort").downcast().unwrap();
         let star: gtk::Button = named("jwm-knowledge-source-batch-star").downcast().unwrap();
         let label: gtk::ComboBoxText = named("jwm-knowledge-source-batch-label")
             .downcast()
@@ -551,22 +770,92 @@ mod tests {
         let count: gtk::Label = named("jwm-knowledge-source-batch-count")
             .downcast()
             .unwrap();
+        let previous: gtk::Button = named("jwm-knowledge-source-previous-page")
+            .downcast()
+            .unwrap();
         until(|| list.row_at_index(2).is_some(), "all source files loaded");
+        let title = |row: &gtk::ListBoxRow| {
+            crate::knowledge_ui::tests::find::<gtk::Label>(row.upcast_ref(), &|label| {
+                label.has_css_class("jwm-knowledge-row-title")
+            })
+            .unwrap()
+            .text()
+        };
+        let first_two = || {
+            let mut names = [0, 1].map(|i| {
+                let row = list.row_at_index(i).unwrap();
+                let label = row.tooltip_text().unwrap();
+                let name = std::path::Path::new(label.as_str())
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert_eq!(title(&row), name);
+                name.to_owned()
+            });
+            names.sort();
+            names
+        };
+        // Birth times can tie for this entire fixture. Pick a known file
+        // before reordering, then explicitly return from its new page.
+        assert!(sort.set_active_id(Some("name")));
+        if previous.is_sensitive() {
+            previous.emit_clicked();
+        }
+        assert_eq!(first_two(), ["alpha.md", "beta.md"]);
+        list.select_row(list.row_at_index(0).as_ref());
+        assert!(sort.set_active_id(Some("priority")));
+        assert_eq!(title(&list.selected_row().unwrap()), "alpha.md");
+        assert!(previous.is_sensitive());
+        assert!(list.row_at_index(2).is_none());
+        previous.emit_clicked();
+        assert!(list.row_at_index(79).is_some());
+        assert_ne!(first_two(), ["alpha.md", "beta.md"]);
+        let held = list.row_at_index(0).unwrap();
+        let held_title = title(&held);
+        assert!(
+            find::<gtk::CheckButton>(held.upcast_ref(), "jwm-knowledge-source-batch-check")
+                .is_none()
+        );
         toggle.set_active(true);
+        assert_eq!(list.row_at_index(0).unwrap(), held);
+        assert!(
+            find::<gtk::CheckButton>(held.upcast_ref(), "jwm-knowledge-source-batch-check")
+                .unwrap()
+                .is_visible()
+        );
         filter.set_text("alpha");
         until(
             || list.row_at_index(0).is_some() && list.row_at_index(1).is_none(),
             "first exact filtered source",
         );
-        find::<gtk::CheckButton>(
+        assert_eq!(title(&held), held_title);
+        assert!(held.parent().is_none());
+        list.emit_by_name::<()>("row-activated", &[&held]);
+        assert_eq!(title(&list.row_at_index(0).unwrap()), "alpha.md");
+        let previous_check = find::<gtk::CheckButton>(
             list.row_at_index(0).unwrap().upcast_ref(),
             "jwm-knowledge-source-batch-check",
         )
-        .unwrap()
-        .set_active(true);
+        .unwrap();
+        previous_check.set_active(true);
         assert!(count.text().starts_with("已选 1"));
         layout.set_active_id(Some("gallery"));
+        // Replacing one query must never publish the intermediate empty
+        // query as a full, actionable page.
+        let summary: gtk::Label = named("jwm-knowledge-source-summary").downcast().unwrap();
+        let full_page = Rc::new(Cell::new(false));
+        let watch = summary.connect_label_notify({
+            let full_page = full_page.clone();
+            move |summary| {
+                if summary.text().contains("82 个文件") {
+                    full_page.set(true);
+                }
+            }
+        });
         filter.set_text("beta");
+        summary.disconnect(watch);
+        assert!(!full_page.get(), "query replacement exposed all 82 files");
         let grid: gtk::FlowBox = named("jwm-knowledge-source-gallery").downcast().unwrap();
         until(
             || {
@@ -576,14 +865,31 @@ mod tests {
             },
             "gallery reflects next filter",
         );
+        let before = count.text();
+        previous_check.set_active(false);
+        let after = count.text();
+        previous_check.set_active(true);
+        let retired_card = grid.child_at_index(0).unwrap();
         find::<gtk::CheckButton>(
-            grid.child_at_index(0).unwrap().upcast_ref(),
+            retired_card.upcast_ref(),
             "jwm-knowledge-source-batch-check",
         )
         .unwrap()
         .set_active(true);
         assert!(count.text().starts_with("已选 2"));
         filter.set_text("unselected");
+        assert!(retired_card.parent().is_none());
+        let activation = Rc::new(Cell::new(false));
+        let watch = list.connect_row_activated({
+            let activation = activation.clone();
+            move |_, _| activation.set(true)
+        });
+        grid.emit_by_name::<()>("child-activated", &[&retired_card]);
+        list.disconnect(watch);
+        assert!(
+            !activation.get(),
+            "a stale gallery card activated a new file"
+        );
         until(
             || star.is_sensitive(),
             "batch enabled for hidden selected items",
@@ -628,6 +934,17 @@ mod tests {
             || list.row_at_index(79).is_some(),
             "full first page rendered",
         );
+        let priority = first_two();
+        eprintln!("retired checkbox {before} -> {after}, priority rows {priority:?}");
+        assert_eq!(
+            before, after,
+            "a retired row cannot alter a saved batch selection"
+        );
+        assert_eq!(
+            priority,
+            ["alpha.md", "beta.md"],
+            "batch stars must refresh priority order"
+        );
         let page: gtk::Button = named("jwm-knowledge-source-batch-select-page")
             .downcast()
             .unwrap();
@@ -644,6 +961,27 @@ mod tests {
         assert!(count.text().starts_with("已选 82 "));
         toggle.set_active(false);
         assert!(count.text().starts_with("已选 0"));
+
+        // The failed write must release controls without applying the old
+        // selection to a replacement that has the same native path.
+        toggle.set_active(true);
+        filter.set_text("unselected");
+        until(
+            || list.row_at_index(0).is_some() && list.row_at_index(1).is_none(),
+            "unselected file shown by itself",
+        );
+        page.emit_clicked();
+        assert!(count.text().starts_with("已选 1 "));
+        let replacement = source.join("unselected.txt");
+        fs::rename(&replacement, source.join("saved-original")).unwrap();
+        fs::write(&replacement, "replacement").unwrap();
+        star.emit_clicked();
+        assert!(!apply.is_sensitive());
+        until(
+            || apply.is_sensitive(),
+            "controls recovered after refused replacement",
+        );
+        assert!(store.source_mark(space, &replacement).unwrap().is_none());
         window.close();
     }
 }

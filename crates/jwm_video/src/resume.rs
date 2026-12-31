@@ -33,6 +33,9 @@ pub fn stamp(metadata: &fs::Metadata) -> Vec<u8> {
 
 pub struct ResumeStore {
     connection: Connection,
+    // One store belongs to one engine. The generation identifies the
+    // opened descriptor, even when the same path is selected again.
+    last_pause: Option<(u64, SavedPlayback)>,
 }
 
 fn private_file(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
@@ -168,10 +171,49 @@ impl ResumeStore {
         {
             return Err("Resume database exceeds its page limit".into());
         }
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            last_pause: None,
+        })
+    }
+
+    pub(crate) fn new_pause(&mut self) {
+        self.last_pause = None;
+    }
+
+    pub(crate) fn paused_at(&self, source: u64) -> Option<&SavedPlayback> {
+        self.last_pause
+            .as_ref()
+            .filter(|(generation, _)| *generation == source)
+            .map(|(_, state)| state)
+    }
+
+    pub(crate) fn checkpoint(
+        &mut self,
+        source: u64,
+        state: &SavedPlayback,
+        force: bool,
+        foreground: Option<&SavedPlayback>,
+    ) -> Result<(), String> {
+        if !force && self.paused_at(source) == Some(state) {
+            return Ok(());
+        }
+        self.save_preserving(state, foreground.filter(|_| state.paused))?;
+        self.last_pause = state.paused.then(|| (source, state.clone()));
+        Ok(())
     }
 
     pub fn save(&mut self, state: &SavedPlayback) -> Result<(), String> {
+        self.save_preserving(state, None)?;
+        self.last_pause = None;
+        Ok(())
+    }
+
+    fn save_preserving(
+        &mut self,
+        state: &SavedPlayback,
+        foreground: Option<&SavedPlayback>,
+    ) -> Result<(), String> {
         if !state.position.is_finite()
             || state.position < 0.
             || !state.speed.is_finite()
@@ -191,6 +233,40 @@ impl ResumeStore {
             .map_err(|error| error.to_string())?
             .checked_add(1)
             .ok_or("Playback history sequence exhausted")?;
+        // A newly paused background window may reach its first timer
+        // only after the foreground player has already committed Stop.
+        // Protect only the exact record still at the front of the history.
+        let keep = match foreground {
+            Some(current)
+                if Self::latest(&transaction)
+                    .map_err(|e| e.to_string())?
+                    .as_ref()
+                    == Some(current) =>
+            {
+                if current.path == state.path {
+                    return Ok(());
+                }
+                Some(current)
+            }
+            _ => None,
+        };
+        Self::write_playback(&transaction, state, updated)?;
+        if let Some(current) = keep {
+            let next = updated
+                .checked_add(1)
+                .ok_or("Playback history sequence exhausted")?;
+            Self::write_playback(&transaction, current, next)?;
+        }
+        transaction.execute("DELETE FROM playback WHERE path IN (SELECT path FROM playback ORDER BY updated DESC,path LIMIT -1 OFFSET 128)", []).map_err(|error| error.to_string())?;
+        transaction.execute("DELETE FROM playback_rates WHERE NOT EXISTS(SELECT 1 FROM playback WHERE playback.path=playback_rates.path)",[]).map_err(|error|error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    fn write_playback(
+        transaction: &rusqlite::Transaction<'_>,
+        state: &SavedPlayback,
+        updated: i64,
+    ) -> Result<(), String> {
         transaction.execute("INSERT INTO playback(path,stamp,position,paused,updated) VALUES(?1,?2,?3,?4,?5)
             ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,position=excluded.position,paused=excluded.paused,updated=excluded.updated",
             params![state.path.as_os_str().as_bytes(), state.stamp, state.position, state.paused, updated]).map_err(|error| error.to_string())?;
@@ -201,27 +277,44 @@ impl ResumeStore {
                 params![state.path.as_os_str().as_bytes(), updated, state.speed],
             )
             .map_err(|error| error.to_string())?;
-        transaction.execute("DELETE FROM playback WHERE path IN (SELECT path FROM playback ORDER BY updated DESC,path LIMIT -1 OFFSET 128)", []).map_err(|error| error.to_string())?;
-        transaction.execute("DELETE FROM playback_rates WHERE NOT EXISTS(SELECT 1 FROM playback WHERE playback.path=playback_rates.path)",[]).map_err(|error|error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())
+        Ok(())
     }
 
     pub fn save_queue(&mut self, entries: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+        self.save_queue_refs(
+            entries
+                .iter()
+                .map(|(path, stamp)| (path.as_path(), stamp.as_slice())),
+        )
+    }
+
+    pub(crate) fn save_queue_refs<'a>(
+        &mut self,
+        entries: impl ExactSizeIterator<Item = (&'a Path, &'a [u8])>,
+    ) -> Result<(), String> {
         if entries.len() > 128 {
             return Err("Queue exceeds 128 entries".into());
         }
         let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
+        // Another window may have saved a different queue. Reconcile every
+        // slot against the database, without rewriting unchanged rows.
         transaction
-            .execute("DELETE FROM video_queue", [])
+            .execute(
+                "DELETE FROM video_queue WHERE slot >= ?1",
+                [entries.len() as i64],
+            )
             .map_err(|e| e.to_string())?;
-        if !entries.is_empty() {
-            // The complete ordered replacement remains one transaction.
-            // Compile the identical insert only once, not once per slot.
-            let mut insert = transaction
-                .prepare("INSERT INTO video_queue VALUES(?1,?2,?3)")
+        if entries.len() > 0 {
+            // Prepare once for all slots in this atomic replacement.
+            let mut write = transaction
+                .prepare(
+                    "INSERT INTO video_queue(slot,path,stamp) VALUES(?1,?2,?3)
+                     ON CONFLICT(slot) DO UPDATE SET path=excluded.path,stamp=excluded.stamp
+                     WHERE path IS NOT excluded.path OR stamp IS NOT excluded.stamp",
+                )
                 .map_err(|e| e.to_string())?;
-            for (slot, (path, stamp)) in entries.iter().enumerate() {
-                insert
+            for (slot, (path, stamp)) in entries.enumerate() {
+                write
                     .execute(params![slot as i64, path.as_os_str().as_bytes(), stamp])
                     .map_err(|e| e.to_string())?;
             }
@@ -283,11 +376,23 @@ impl ResumeStore {
         Ok(state)
     }
 
+    fn latest(connection: &Connection) -> rusqlite::Result<Option<SavedPlayback>> {
+        connection
+            .query_row(
+                "SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1)
+             FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated
+             ORDER BY p.updated DESC,p.path LIMIT 1",
+                [],
+                Self::decode_state,
+            )
+            .optional()
+    }
+
     pub fn load(&self, path: Option<&Path>) -> Result<Option<SavedPlayback>, String> {
         let state=match path {
             Some(path) => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated WHERE p.path=?1",
                 params![path.as_os_str().as_bytes()], Self::decode_state).optional(),
-            None => self.connection.query_row("SELECT p.path,p.stamp,p.position,p.paused,coalesce(r.speed,1) FROM playback p LEFT JOIN playback_rates r ON r.path=p.path AND r.updated=p.updated ORDER BY p.updated DESC,p.path LIMIT 1", [], Self::decode_state).optional(),
+            None => Self::latest(&self.connection),
         }.map_err(|error| error.to_string())?;
         state.map(Self::validate_state).transpose()
     }
@@ -480,6 +585,147 @@ mod tests {
     }
 
     #[test]
+    fn a_late_background_pause_preserves_only_the_committed_foreground_record() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-foreground-{}", std::process::id()));
+        let mut first = ResumeStore::open(&root).unwrap();
+        let mut second = ResumeStore::open(&root).unwrap();
+        let latest = SavedPlayback {
+            path: "/recent.mkv".into(),
+            stamp: vec![6; 56],
+            position: 0.,
+            paused: true,
+            speed: 1.25,
+        };
+        second.checkpoint(8, &latest, true, None).unwrap();
+        assert_eq!(second.paused_at(8), Some(&latest));
+        assert_eq!(second.paused_at(9), None);
+        let mut older = latest.clone();
+        older.position = 1.2;
+        older.speed = 0.75;
+        let changes = first.connection.total_changes();
+        first
+            .checkpoint(1, &older, false, second.paused_at(8))
+            .unwrap();
+        assert_eq!(first.connection.total_changes(), changes);
+        assert_eq!(first.load(None).unwrap().as_ref(), Some(&latest));
+
+        // Rolling back the foreground rate update must also discard the
+        // background bookmark. An unchanged retry still has work to do.
+        older.path = "/earlier.mkv".into();
+        first
+            .connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_foreground BEFORE UPDATE ON playback_rates
+             BEGIN SELECT RAISE(ABORT, 'rate write rejected'); END;",
+            )
+            .unwrap();
+        assert!(
+            first
+                .checkpoint(2, &older, false, second.paused_at(8))
+                .is_err()
+        );
+        assert_eq!(first.paused_at(2), None);
+        assert_eq!(second.load(Some(&older.path)).unwrap(), None);
+        assert_eq!(second.load(None).unwrap().as_ref(), Some(&latest));
+        first
+            .connection
+            .execute_batch("DROP TRIGGER reject_foreground")
+            .unwrap();
+        first
+            .checkpoint(2, &older, false, second.paused_at(8))
+            .unwrap();
+        assert_eq!(second.history().unwrap(), [latest.clone(), older.clone()]);
+        let changes = first.connection.total_changes();
+        first
+            .checkpoint(2, &older, false, second.paused_at(8))
+            .unwrap();
+        assert_eq!(first.connection.total_changes(), changes);
+
+        // A different writer can supersede our cached stop. Never
+        // resurrect the old position, even on the very same path.
+        let mut external = latest.clone();
+        external.position = 7.5;
+        first.save(&external).unwrap();
+        assert_eq!(first.paused_at(2), None);
+        first
+            .checkpoint(3, &older, false, second.paused_at(8))
+            .unwrap();
+        assert_eq!(second.history().unwrap(), [older, external]);
+        drop((first, second));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_paused_checkpoints_preserve_newer_windows_and_retry_failed_writes() {
+        let root = std::env::temp_dir().join(format!("jwm-video-pauses-{}", std::process::id()));
+        let mut first = ResumeStore::open(&root).unwrap();
+        let mut second = ResumeStore::open(&root).unwrap();
+        let mut paused = SavedPlayback {
+            path: "/movie.mkv".into(),
+            stamp: vec![5; 56],
+            position: 1.2,
+            paused: true,
+            speed: 1.,
+        };
+        let sequence = |store: &ResumeStore| {
+            store
+                .connection
+                .query_row("SELECT max(updated) FROM playback", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        first.checkpoint(7, &paused, false, None).unwrap();
+        let mut latest = paused.clone();
+        latest.position = 4.2;
+        second.checkpoint(8, &latest, false, None).unwrap();
+        for _ in 0..3 {
+            first.checkpoint(7, &paused, false, None).unwrap();
+        }
+        assert_eq!(sequence(&first), 2);
+        assert_eq!(first.load(None).unwrap().as_ref(), Some(&latest));
+
+        // Return to the same position after playing. A later pause is new.
+        first.new_pause();
+        first.checkpoint(7, &paused, false, None).unwrap();
+        assert_eq!(sequence(&first), 3);
+        assert_eq!(second.load(None).unwrap().as_ref(), Some(&paused));
+        // Reopening the very same file also starts a new generation.
+        first.checkpoint(9, &paused, false, None).unwrap();
+        assert_eq!(sequence(&first), 4);
+
+        // Fail after the first write, then retry without changing the input.
+        first
+            .connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_rate BEFORE UPDATE ON playback_rates
+             BEGIN SELECT RAISE(ABORT, 'rate write rejected'); END;",
+            )
+            .unwrap();
+        paused.speed = 1.5;
+        assert!(first.checkpoint(9, &paused, false, None).is_err());
+        assert_eq!(sequence(&second), 4);
+        first
+            .connection
+            .execute_batch("DROP TRIGGER reject_rate")
+            .unwrap();
+        first.checkpoint(9, &paused, false, None).unwrap();
+        assert_eq!(sequence(&second), 5);
+        assert_eq!(second.load(None).unwrap().as_ref(), Some(&paused));
+
+        paused.position = 0.;
+        first.checkpoint(9, &paused, false, None).unwrap();
+        first.checkpoint(9, &paused, true, None).unwrap();
+        paused.paused = false;
+        first.checkpoint(9, &paused, false, None).unwrap();
+        first.checkpoint(9, &paused, false, None).unwrap();
+        assert_eq!(sequence(&second), 9);
+        drop((first, second));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn history_snapshot_exact_order_fields_and_invalid_state() {
         let root =
             std::env::temp_dir().join(format!("jwm-video-history-snapshot-{}", std::process::id()));
@@ -632,6 +878,50 @@ mod tests {
                 .unwrap(),
             5
         );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queue_writes_only_changed_slots_in_the_latest_database_snapshot() {
+        let root =
+            std::env::temp_dir().join(format!("jwm-video-queue-diff-{}", std::process::id()));
+        let mut store = ResumeStore::open(&root).unwrap();
+        let mut other = ResumeStore::open(&root).unwrap();
+        let mut entries: Vec<_> = (0..128)
+            .map(|slot| (root.join(format!("{slot}.mkv")), vec![slot as u8; 56]))
+            .collect();
+        entries[7].0 = root.join(std::ffi::OsString::from_vec(vec![b'v', 0xff]));
+        entries[55] = entries[7].clone();
+        store.save_queue(&entries[..127]).unwrap();
+        let before = store.connection.total_changes();
+        store.save_queue(&entries).unwrap();
+        assert_eq!(store.connection.total_changes() - before, 1);
+        store.save_queue(&entries).unwrap();
+        assert_eq!(store.connection.total_changes() - before, 1);
+        assert_eq!(other.load_queue().unwrap(), entries);
+        // A second writer changes only a path in one slot and only a
+        // stamp in another. Neither may survive the next full snapshot.
+        let mut competing = entries.clone();
+        competing[0].0 = competing[1].0.clone();
+        competing[50].1[0] ^= 1;
+        other.save_queue(&competing).unwrap();
+        assert_eq!(store.load_queue().unwrap(), competing);
+        entries.pop();
+        store.save_queue(&entries).unwrap();
+        assert_eq!(store.connection.total_changes() - before, 4);
+        assert_eq!(other.load_queue().unwrap(), entries);
+        let mut bad = entries.clone();
+        bad[0].0 = root.join("bad.mkv");
+        bad[100].1.clear();
+        assert!(store.save_queue(&bad[..101]).is_err());
+        assert_eq!(other.load_queue().unwrap(), entries);
+        entries.rotate_left(23);
+        other.save_queue(&entries).unwrap();
+        assert_eq!(store.load_queue().unwrap(), entries);
+        store.save_queue(&[]).unwrap();
+        assert!(other.load_queue().unwrap().is_empty());
+        drop(other);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

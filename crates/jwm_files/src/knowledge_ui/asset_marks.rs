@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 
-type Changed = Box<dyn Fn(&SourceMark)>;
+type Changed = Box<dyn Fn(SpaceId, &Root, &SourceMark)>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Target {
@@ -110,8 +110,29 @@ impl Pane {
         &self.page
     }
 
-    pub(super) fn connect_changed(&self, changed: impl Fn(&SourceMark) + 'static) {
+    pub(super) fn connect_changed(&self, changed: impl Fn(SpaceId, &Root, &SourceMark) + 'static) {
         self.changed.borrow_mut().push(Box::new(changed));
+    }
+
+    // A batch can finish while this preview is still loading its mark.
+    // Supersede that read, but leave a newer edit in control of its widgets.
+    pub(super) fn apply_saved(&self, space: SpaceId, mark: &SourceMark) {
+        if self
+            .target
+            .borrow()
+            .as_ref()
+            .is_none_or(|target| target.space != space || target.path != mark.path)
+        {
+            return;
+        }
+        if self.busy.get() {
+            if self.value.borrow().is_some() {
+                return;
+            }
+            self.epoch.set(self.epoch.get().wrapping_add(1));
+            self.busy.set(false);
+        }
+        self.render(Some(mark.clone()));
     }
 
     pub(super) fn clear(&self) {
@@ -209,22 +230,31 @@ impl Pane {
             let result = gio::spawn_blocking(move || {
                 let mut store = Store::from_environment().map_err(|error| error.to_string())?;
                 verify_root(&store, &target)?;
-                store
+                let mark = store
                     .set_source_mark(target.space, &target.root, &target.path, patch)
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>((target, mark))
             })
             .await;
-            let Some(pane) = weak.upgrade().filter(|pane| pane.epoch.get() == epoch) else {
+            let Some(pane) = weak.upgrade() else {
                 return;
             };
-            pane.busy.set(false);
+            let current = pane.epoch.get() == epoch;
+            if current {
+                pane.busy.set(false);
+            }
             match result {
-                Ok(Ok(mark)) => {
-                    pane.render(Some(mark.clone()));
+                Ok(Ok((target, mark))) => {
+                    // Selection changes retire the old controls, not a
+                    // successful write to the originating space and root.
+                    if pane.target.borrow().as_ref() == Some(&target) {
+                        pane.apply_saved(target.space, &mark);
+                    }
                     for changed in pane.changed.borrow().iter() {
-                        changed(&mark);
+                        changed(target.space, &target.root, &mark);
                     }
                 }
+                _ if !current => {}
                 Ok(Err(message)) => {
                     let value = pane.value.borrow().clone();
                     pane.render(value);
@@ -415,7 +445,7 @@ mod tests {
         pane.select(space, root.clone(), folder);
         until(|| pane.star.is_sensitive() && pane.value.borrow().is_some());
         assert!(!pane.star.is_active());
-        pane.select(space, root, file.clone());
+        pane.select(space, root.clone(), file.clone());
         until(|| pane.star.is_sensitive() && pane.star.is_active());
         assert_eq!(pane.label.active_id().as_deref(), Some("todo"));
         assert_eq!(
@@ -427,6 +457,28 @@ mod tests {
             store.source_mark(space, &file).unwrap().unwrap().note,
             "Review the contact plots"
         );
+        // The same path may have different marks in two spaces. Deliver
+        // the first write to its owner without repainting the new target.
+        let other = store.create_space("Another review").unwrap();
+        store.allow_root(other, &root.path, &root.identity).unwrap();
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        pane.connect_changed({
+            let changes = changes.clone();
+            move |space, root, mark| {
+                changes
+                    .borrow_mut()
+                    .push((space, root.clone(), mark.clone()));
+            }
+        });
+        pane.star.set_active(false);
+        pane.select(other, root.clone(), file.clone());
+        until(|| !pane.busy.get() && !changes.borrow().is_empty());
+        let saved = store.source_mark(space, &file).unwrap().unwrap();
+        assert!(!saved.starred && saved.label == AssetLabel::Todo);
+        assert_eq!(*changes.borrow(), [(space, root, saved)]);
+        assert!(store.source_mark(other, &file).unwrap().is_none());
+        assert_eq!(pane.label.active_id().as_deref(), Some(""));
+        assert!(pane.note.tooltip_text().is_none());
         window.close();
     }
 }

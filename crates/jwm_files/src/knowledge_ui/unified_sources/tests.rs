@@ -6,6 +6,241 @@ use std::{
 };
 
 #[test]
+#[ignore = "requires isolated GTK and XDG data"]
+fn native_unified_deselection_retires_preview_across_layouts() {
+    use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
+
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    let local = data.join("review");
+    fs::create_dir_all(&local).unwrap();
+    let phrase = "Visible local finding";
+    fs::write(local.join("local.md"), phrase).unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Selection").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&local).unwrap();
+    store
+        .allow_root(space, &local, &identity.key_bytes())
+        .unwrap();
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.UnifiedSelection")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &local,
+        &local,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    window.set_default_size(800, 600);
+    window.activate_action("win.knowledge", None).unwrap();
+    let tree = window.upcast_ref::<gtk::Widget>();
+    let locations: gtk::ComboBoxText = named(tree, "jwm-knowledge-locations");
+    wait(|| locations.is_sensitive(), "local sources loaded");
+    assert!(locations.set_active_id(Some("all")));
+    let list: gtk::ListBox = named(tree, "jwm-knowledge-unified-list");
+    let tools: gtk::FlowBox = named(tree, "jwm-knowledge-unified-preview-tools");
+    let layout: gtk::ComboBoxText = named(tree, "jwm-knowledge-unified-layout");
+    let loaded =
+        || list.selected_row().is_some() && tools.is_visible() && visible_text(tree, phrase);
+    wait(loaded, "the local result opens");
+
+    // Expanded controls must fit a small desktop and remain reachable
+    // by keyboard without pushing the live results below the window.
+    let fits = || {
+        let width = window.measure(gtk::Orientation::Horizontal, -1).0;
+        let height = window.measure(gtk::Orientation::Vertical, width.max(800)).0;
+        assert!(width <= 800 && height <= 600, "minimum {width} x {height}");
+    };
+    fits();
+    let close: gtk::Button = named(tree, "jwm-knowledge-unified-preview-close");
+    wait(|| close.is_mapped() && close.width() > 0, "preview toolbar");
+    let next: gtk::Button = named(tree, "jwm-knowledge-unified-next");
+    let paging = next.parent().unwrap();
+    for (action, container) in [(&close, tools.upcast_ref()), (&next, &paging)] {
+        assert!(action.is_mapped() && action.width() > 0);
+        for area in [tree, container] {
+            let rect = action.compute_bounds(area).unwrap();
+            assert!(
+                rect.x() >= -1.0
+                    && rect.x() + rect.width() <= area.width() as f32 + 1.0
+                    && rect.y() >= -1.0
+                    && rect.y() + rect.height() <= area.height() as f32 + 1.0,
+                "{} {rect:?} outside {} × {} {}",
+                action.widget_name(),
+                area.width(),
+                area.height(),
+                area.widget_name()
+            );
+        }
+    }
+    let options: gtk::ScrolledWindow = named(tree, "jwm-knowledge-unified-options");
+    let batch: gtk::ToggleButton = named(tree, "jwm-knowledge-unified-batch");
+    let details: gtk::Expander = named(tree, "jwm-knowledge-unified-scope-details");
+    details.set_expanded(true);
+    batch.set_active(true);
+    let select: gtk::Button = named(tree, "jwm-knowledge-unified-batch-select-page");
+    let apply: gtk::Button = named(tree, "jwm-knowledge-unified-batch-apply-label");
+    select.emit_clicked();
+    wait(
+        || apply.is_mapped() && apply.is_sensitive() && apply.height() > 0,
+        "batch controls ready",
+    );
+    fits();
+    assert!(apply.grab_focus());
+    wait(
+        || {
+            apply.compute_bounds(&options).is_some_and(|rect| {
+                rect.y() >= -1.0 && rect.y() + rect.height() <= options.height() as f32 + 1.0
+            })
+        },
+        "keyboard focus reveals the last batch action",
+    );
+    assert!(list.is_mapped());
+    let row = list.selected_row().unwrap();
+    let check: gtk::CheckButton = named(row.upcast_ref(), "jwm-knowledge-unified-batch-check");
+    assert!(check.is_active());
+    list.unselect_all();
+    assert!(!tools.is_visible());
+    assert!(!visible_text(tree, phrase));
+    assert!(check.is_active() && apply.is_sensitive());
+    list.emit_by_name::<()>("row-selected", &[&row]);
+    assert!(!tools.is_visible());
+    let clear: gtk::Button = named(tree, "jwm-knowledge-unified-batch-clear");
+    clear.emit_clicked();
+    assert!(!check.is_active() && !apply.is_sensitive());
+    batch.set_active(false);
+    details.set_expanded(false);
+
+    list.select_row(Some(&row));
+    wait(loaded, "selecting the same result reopens it");
+    assert!(layout.set_active_id(Some("gallery")));
+    let cards: gtk::FlowBox = named(tree, "jwm-knowledge-unified-gallery");
+    wait(
+        || cards.is_mapped() && cards.selected_children().len() == 1,
+        "gallery reflects selection",
+    );
+    let card = cards.child_at_index(0).unwrap();
+    cards.unselect_all();
+    assert!(list.selected_row().is_none());
+    assert!(!tools.is_visible());
+    cards.select_child(&card);
+    wait(loaded, "gallery reopens the local report");
+    list.unselect_all();
+    assert!(cards.selected_children().is_empty());
+    assert!(!tools.is_visible());
+    let results = list.ancestor(gtk::Stack::static_type()).unwrap();
+    assert_busy(&results, false);
+    window
+        .activate_action("win.knowledge-refresh", None)
+        .unwrap();
+    assert_busy(&results, true);
+    window.destroy();
+    assert_busy(&results, false);
+}
+
+#[test]
+#[ignore = "requires isolated GTK and XDG data"]
+fn native_failed_refresh_retires_removed_source_and_batch_actions() {
+    use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
+
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    let local = data.join("previous-scope");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("review.md"), "review this").unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Refresh").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&local).unwrap();
+    store
+        .allow_root(space, &local, &identity.key_bytes())
+        .unwrap();
+    let roots = store.roots(space).unwrap();
+    let scope = model::Scope::Source(model::Source::Local(roots[0].clone()).key());
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.UnifiedRefresh")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let window = gtk::ApplicationWindow::new(&app);
+    let pages = gtk::Stack::new();
+    let pane = Pane::new(&window, gtk::ComboBoxText::new(), &pages);
+    pane.grants.replace(Some(Grants {
+        space,
+        local: roots,
+        sftp: Vec::new(),
+    }));
+    pane.location.replace(Location::All);
+    pane.batch.connect(&pane);
+    window.set_child(Some(&pages));
+    window.present();
+    let settings = Preferences {
+        scope,
+        ..Preferences::default()
+    };
+    pane.restore(&settings);
+    pane.scan(settings.clone(), false);
+    assert_busy(&pane.results, true);
+    wait(|| pane.scan.borrow().is_none(), "first local scan");
+    assert_busy(&pane.results, false);
+    assert_eq!(count(&pane.rows), 1);
+    assert!(pane.preview_hit.borrow().is_some());
+    assert!(pane.export_current.is_sensitive());
+    let tree = pages.upcast_ref::<gtk::Widget>();
+    let batch: gtk::ToggleButton = named(tree, "jwm-knowledge-unified-batch");
+    let select: gtk::Button = named(tree, "jwm-knowledge-unified-batch-select-page");
+    let apply: gtk::Button = named(tree, "jwm-knowledge-unified-batch-apply-label");
+    batch.set_active(true);
+    select.emit_clicked();
+    assert!(apply.is_sensitive());
+
+    pane.scan(
+        Preferences {
+            query: "x".repeat(4097),
+            ..settings.clone()
+        },
+        false,
+    );
+    assert_busy(&pane.results, false);
+    assert!(pane.scan.borrow().is_none());
+    assert!(apply.is_sensitive(), "an invalid draft keeps the selection");
+    pane.scan(settings.clone(), false);
+    assert_busy(&pane.results, true);
+    pane.cancel_scan();
+    assert_busy(&pane.results, false);
+    pane.refresh();
+    pane.refresh();
+    assert_busy(&pane.results, true);
+    wait(|| pane.scan.borrow().is_none(), "replacement scan");
+    assert_busy(&pane.results, false);
+    assert!(pane.preview_hit.borrow().is_some() && apply.is_sensitive());
+
+    // A second window removes the source before this pane refreshes.
+    store.revoke_root(space, &local).unwrap();
+    pane.refresh();
+    assert_busy(&pane.results, true);
+    wait(|| pane.scan.borrow().is_none(), "source removal detected");
+    assert_busy(&pane.results, false);
+    assert!(pane.summary.text().contains("移除"));
+    assert_eq!(count(&pane.rows), 0);
+    assert!(pane.preview_hit.borrow().is_none());
+    assert!(pane.selected.borrow().is_none());
+    assert!(!pane.preview_tools.is_visible());
+    assert!(!pane.export_current.is_sensitive());
+    assert!(!select.is_sensitive() && !apply.is_sensitive());
+    pane.scan(settings, false);
+    assert_busy(&pane.results, true);
+    pane.stop();
+    assert_busy(&pane.results, false);
+    window.close();
+}
+
+#[test]
 #[ignore = "requires private delayed loopback SFTP and an isolated GTK/XDG profile"]
 fn native_progress_keeps_the_open_local_passage_while_sftp_finishes() {
     let remote = RemoteLocation::parse(&std::env::var("JWM_NATIVE_PROGRESS_SFTP").unwrap())
@@ -122,6 +357,68 @@ fn native_unified_locations_preview_and_batch() {
         if server.contains("@127.0.0.1:") && path.starts_with("/tmp")));
     let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
     assert!(isolated.starts_with(std::env::temp_dir()));
+    let RemoteLocation::Sftp { path, .. } = &remote else {
+        unreachable!();
+    };
+    assert_eq!(path.parent(), isolated.parent());
+    assert_eq!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("source")
+    );
+    exercise_unified_locations(&remote, &isolated, path);
+}
+
+#[test]
+#[ignore = "requires a private GTK process, local GIO backend and isolated XDG data"]
+fn native_unified_locations_with_local_gio() {
+    assert_eq!(std::env::var("GIO_USE_VFS").as_deref(), Ok("local"));
+    let isolated = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(isolated.starts_with(std::env::temp_dir()));
+    let path = isolated.join("fixture/source");
+    fs::create_dir_all(&path).unwrap();
+    let report = path.join("report.md");
+    fs::write(&report, "# Report\nmixed needle remote preview\n").unwrap();
+    let remote = RemoteLocation::parse("sftp://example.invalid/source")
+        .unwrap()
+        .unwrap();
+    // Exercise the same mixed-source UI without a server. Resolve only
+    // the two synthetic URIs, never a path supplied by the caller.
+    let vfs = gio::Vfs::default();
+    assert_eq!(vfs.type_(), gio::Vfs::local().type_());
+    let root_uri = remote.uri();
+    let file_uri = remote
+        .child(std::ffi::OsStr::new("report.md"))
+        .unwrap()
+        .uri();
+    let dir = path.clone();
+    assert!(vfs.register_uri_scheme(
+        "sftp",
+        Some(Box::new(move |_, uri| {
+            if uri == root_uri {
+                Some(gio::File::for_path(&dir))
+            } else if uri == file_uri {
+                Some(gio::File::for_path(&report))
+            } else {
+                None
+            }
+        })),
+        None,
+    ));
+    assert_eq!(
+        gio::File::for_uri(&remote.uri()).path().as_ref(),
+        Some(&path)
+    );
+    exercise_unified_locations(&remote, &isolated, &path);
+    assert!(vfs.unregister_uri_scheme("sftp"));
+}
+
+fn exercise_unified_locations(
+    remote: &RemoteLocation,
+    isolated: &std::path::Path,
+    path: &std::path::Path,
+) {
+    use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
+
     let local = isolated.join("local");
     fs::create_dir(&local).unwrap();
     let local_file = local.join("local-review.md");
@@ -272,6 +569,19 @@ fn native_unified_locations_preview_and_batch() {
         "new window verifies and renders the SSH file",
     );
     opened.close();
+    assert!(opened.transient_for().is_none());
+    let open_pending_preview = || {
+        separate.emit_clicked();
+        let pending = other_window().unwrap().downcast::<gtk::Window>().unwrap();
+        let text: gtk::TextView = named(pending.upcast_ref(), "jwm-knowledge-remote-preview-text");
+        let reading = text.ancestor(gtk::Stack::static_type()).unwrap();
+        assert_busy(&reading, true);
+        (pending, reading)
+    };
+    let (pending, reading) = open_pending_preview();
+    pending.destroy();
+    assert_busy(&reading, false);
+    assert!(pending.transient_for().is_none());
     let close: gtk::Button = named(root, "jwm-knowledge-unified-preview-close");
     close.emit_clicked();
     assert!(list.selected_row().is_none());
@@ -326,6 +636,7 @@ fn native_unified_locations_preview_and_batch() {
         "both authorized files are readable side by side",
     );
     comparison.close();
+    assert!(comparison.transient_for().is_none());
     assert_eq!(query.text(), "mixed needle");
 
     let marks: gtk::ComboBoxText = named(root, "jwm-knowledge-unified-marks");
@@ -383,18 +694,10 @@ fn native_unified_locations_preview_and_batch() {
     query.set_text("");
     assert!(mode.set_active_id(Some("filename")));
     wait(|| count(&list) == 1, "fresh remote filename inventory");
-    let RemoteLocation::Sftp { path, .. } = &remote else {
-        unreachable!();
-    };
-    assert_eq!(path.parent(), isolated.parent());
-    assert_eq!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some("source")
-    );
     let unavailable = path.with_file_name("offline-source");
     fs::rename(path, &unavailable).unwrap();
     let restore = RestoreFixture {
-        original: path.clone(),
+        original: path.to_owned(),
         moved: unavailable,
     };
     let submit: gtk::Button = named(root, "jwm-knowledge-unified-submit");
@@ -450,7 +753,19 @@ fn native_unified_locations_preview_and_batch() {
         "changed SSH content does not reuse an obsolete match location",
     );
     assert!(!matching_selection(root, "ÇASE 深处", "附近的行"));
+    query.set_text("shifted source");
+    submit.emit_clicked();
+    wait(|| count(&list) == 1, "finds the updated report");
+    list.select_row(Some(&row_with(&list, "★ report.md")));
+    wait(
+        || matching_selection(root, "shifted source", "未经筛选的前文"),
+        "a fresh search opens the changed file",
+    );
+    let (pending, reading) = open_pending_preview();
     window.close();
+    assert!(!pending.is_visible());
+    assert!(pending.transient_for().is_none());
+    assert_busy(&reading, false);
 }
 
 struct RestoreFixture {

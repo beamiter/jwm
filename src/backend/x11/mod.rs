@@ -13,4 +13,5 @@ pub(crate) mod gesture_input;
 pub(crate) mod native_loss;
 pub(crate) mod root_wallpaper;
 pub(crate) mod scheduling;
+pub(crate) mod text_layouts;
 pub mod wm;

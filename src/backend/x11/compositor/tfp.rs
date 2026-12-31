@@ -1275,7 +1275,14 @@ impl<C: CompositorConnection> Compositor<C> {
         } else {
             crate::backend::damage_diag::UNTRACKED
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            log::warn!("compositor: damage event for untracked window 0x{x11_win:x}");
+            // The server can already have queued DamageNotify when minimize
+            // moves the live texture into the Dock animation. There is no
+            // live damage handle to subtract until the window is imported again.
+            if self.minimized_windows.contains(&x11_win) {
+                log::debug!("compositor: late damage for minimized window 0x{x11_win:x}");
+            } else {
+                log::warn!("compositor: damage event for untracked window 0x{x11_win:x}");
+            }
         }
     }
 

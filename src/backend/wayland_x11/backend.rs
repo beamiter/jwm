@@ -59,7 +59,7 @@ pub struct WaylandX11Backend {
     // `eglUnbindWaylandDisplayWL`, which expects the Wayland `wl_display` to still be alive.
     // Keep `display`/`display_handle` *after* the EGL/GLES renderer so they outlive it.
     _display: Rc<RefCell<Display<JwmWaylandState>>>,
-    _display_handle: DisplayHandle,
+    display_handle: DisplayHandle,
 
     drag: Option<nested::Drag>,
     scene: nested::Scene,
@@ -74,6 +74,13 @@ pub struct WaylandX11Backend {
 }
 
 unsafe impl Send for WaylandX11Backend {}
+
+impl Drop for WaylandX11Backend {
+    fn drop(&mut self) {
+        self.state.get_mut().cancel_xwayland_transfers();
+        nested::disconnect_clients(&self.display_handle);
+    }
+}
 
 impl WaylandX11Backend {
     /// Wake an idle desktop as soon as the host delivers input. Some X11
@@ -206,10 +213,11 @@ impl WaylandX11Backend {
     }
 
     pub fn new() -> Result<Self, BackendError> {
+        let options = crate::application::NestedHostOptions::from_env();
         let host = Host::X11;
         let mut server = nested::Server::new(host)?;
         let shared = Arc::new(Mutex::new(SharedState::new()));
-        server.start_xwayland()?;
+        server.start_xwayland(options.xwayland)?;
 
         // Pinned Smithay drops Present serial/mode from PresentCompleted, so
         // neither submit success nor that event proves this locked frame was
@@ -389,7 +397,7 @@ Fallback: run the winit backend instead: `JWM_BACKEND=wayland-winit` (same binar
             state: server.state,
             flush_pending: server.flush_pending,
             _display: server.display,
-            _display_handle: server.display_handle,
+            display_handle: server.display_handle,
             shared,
             input_batch,
             exit_requested,
@@ -746,6 +754,8 @@ impl Backend for WaylandX11Backend {
     }
 
     fn run(&mut self, handler: &mut dyn EventHandler) -> Result<(), BackendError> {
+        let mut updates =
+            nested::PolicyUpdates::new(handler, &mut self.state.get_mut().clipboard_notifier);
         let frame_budget =
             nested::frame_interval(&self.output).unwrap_or(Duration::from_millis(16));
         let mut idle_wait = Duration::ZERO;
@@ -754,8 +764,10 @@ impl Backend for WaylandX11Backend {
             self.dispatch_host(idle_wait)?;
             let frame_start = std::time::Instant::now();
 
+            let mut handled = false;
             loop {
                 while let Some(ev) = pop_pending_event(&self.state.get_mut().pending_events) {
+                    handled = true;
                     handler.handle_event(self, ev)?;
                 }
                 if !nested::resume_input(
@@ -766,17 +778,12 @@ impl Backend for WaylandX11Backend {
                     break;
                 }
             }
-            // Policy has now seen every queued set/unset_maximized; answer the
-            // ones it dropped so no xdg client waits on a missing configure.
-            if self.state.get_mut().flush_owed_xdg_state_replies() {
-                self.state.get_mut().request_client_flush();
-            }
-            // Taskbar handles follow each window to the output it is on.
-            if self.state.get_mut().sync_foreign_toplevel_outputs() {
-                self.state.get_mut().request_client_flush();
-            }
-
-            handler.update(self)?;
+            let scene_active = nested::finish_dispatch(self.state.get_mut(), &self.scene);
+            let policy_active = handled
+                || self.needs_render
+                || scene_active
+                || self.flush_pending.load(Ordering::SeqCst);
+            updates.run_if_due(handler, self, policy_active, frame_start)?;
             let active = self.needs_render
                 || self.state.get_mut().needs_redraw
                 || self.scene.eva_overlay.needs_frame()

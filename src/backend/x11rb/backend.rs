@@ -92,6 +92,7 @@ pub struct X11rbLoopData<'a> {
 #[allow(dead_code)]
 pub struct X11rbBackend {
     conn: Arc<RustConnection>,
+    gesture_host: crate::application::X11GestureHost,
     screen: Screen,
     screen_num: usize,
     root: WindowId,
@@ -107,7 +108,7 @@ pub struct X11rbBackend {
     input_ops: Box<dyn InputOps>,
     property_ops: Box<dyn PropertyOps>,
     output_ops: Box<dyn OutputOps>,
-    key_ops: Box<dyn KeyOps>,
+    key_ops: Box<X11KeyOps<RustConnection>>,
     ewmh_facade: Option<Box<dyn EwmhFacade>>,
 
     cursor_provider: Box<dyn CursorProvider>,
@@ -578,6 +579,7 @@ impl X11rbBackend {
         ev
     }
     pub fn new() -> Result<Self, BackendError> {
+        let gesture_host = crate::application::X11GestureHost::from_env();
         // Before any worker thread exists: the compositor, clipboard and tray
         // threads started below must inherit a blocked SIGCHLD, or one of them
         // can swallow the signal `run`'s signalfd is waiting for.
@@ -633,7 +635,7 @@ impl X11rbBackend {
             screen.width_in_pixels as i32,
             screen.height_in_pixels as i32,
         ));
-        let key_ops: Box<dyn KeyOps> = Box::new(X11KeyOps::new(
+        let key_ops = Box::new(X11KeyOps::new(
             conn.clone(),
             numlock_mask.clone(),
             ids.clone(),
@@ -729,6 +731,7 @@ impl X11rbBackend {
 
         let mut backend = Self {
             conn,
+            gesture_host,
             screen,
             screen_num,
             root,
@@ -1720,7 +1723,7 @@ impl Backend for X11rbBackend {
     }
 
     fn on_focused_client_changed(&mut self, win: Option<WindowId>) -> Result<(), BackendError> {
-        if let Some(w) = win {
+        let focused = if let Some(w) = win {
             let native = self.ids.x11(w)?;
             let properties = super::focus::query(
                 &*self.conn,
@@ -1761,18 +1764,18 @@ impl Backend for X11rbBackend {
             if let Some(facade) = self.ewmh_facade.as_ref() {
                 facade.set_active_window(w)?;
             }
+            Some(native)
         } else {
             // 清除焦点到 Root
             self.window_ops.set_input_focus_root()?;
             if let Some(facade) = self.ewmh_facade.as_ref() {
                 facade.clear_active_window()?;
             }
-        }
+            None
+        };
 
         if let Some(compositor) = self.compositor.as_mut() {
-            // Focus affects active/inactive visuals and can invalidate more than
-            // the target window's last damage region, so redraw the full scene.
-            compositor.force_full_redraw();
+            compositor.redraw_for_focus(focused);
         }
 
         Ok(())
@@ -2089,7 +2092,7 @@ impl Backend for X11rbBackend {
 
         // Native XI2.4 gesture stream, independent of the WM transport.
         // Failure is nonfatal: ordinary pointer/keyboard handling stays intact.
-        match crate::backend::x11::gesture_input::GestureEventSource::new() {
+        match crate::backend::x11::gesture_input::GestureEventSource::new(&self.gesture_host) {
             Ok(source) => {
                 if let Err(error) = handle.insert_source(source, |event, _, data| {
                     data.compositor_frame_consumed_this_dispatch = false;
@@ -2108,7 +2111,7 @@ impl Backend for X11rbBackend {
         }
 
         // 1. 注册 X11 事件源
-        let x11_source = if let Some(src) = self._init_event_source.take() {
+        let mut x11_source = if let Some(src) = self._init_event_source.take() {
             src
         } else {
             X11EventSource::new(
@@ -2121,6 +2124,7 @@ impl Backend for X11rbBackend {
                 self.pointer_drain.clone(),
             )
         };
+        x11_source.xkb_keyboard = self.key_ops.text_layouts.keyboard;
 
         handle
             .insert_source(x11_source, |event, _, data| {
@@ -3810,6 +3814,7 @@ mod event_source {
 
     pub(super) struct X11EventSource {
         conn: Arc<RustConnection>,
+        pub(super) xkb_keyboard: Option<u8>,
         atoms: Atoms,
         root_x11: u32,
         overlay_x11: Arc<AtomicU32>,
@@ -3841,6 +3846,7 @@ mod event_source {
         ) -> Self {
             Self {
                 conn,
+                xkb_keyboard: None,
                 atoms,
                 root_x11,
                 overlay_x11,
@@ -4209,7 +4215,15 @@ mod event_source {
                         )),
                     }
                 }
-                XEvent::MappingNotify(_) => Some(BackendEvent::MappingNotify),
+                XEvent::MappingNotify(_) if self.xkb_keyboard.is_none() => {
+                    Some(BackendEvent::MappingNotify)
+                }
+                XEvent::XkbMapNotify(e) if self.xkb_keyboard == Some(e.device_id) => {
+                    Some(BackendEvent::MappingNotify)
+                }
+                XEvent::XkbNewKeyboardNotify(e) if self.xkb_keyboard == Some(e.device_id) => {
+                    Some(BackendEvent::MappingNotify)
+                }
                 XEvent::Expose(e) => Some(BackendEvent::Expose {
                     window: self.ids.intern(e.window),
                 }),
@@ -6040,6 +6054,7 @@ mod input_ops {
 }
 
 mod key_ops {
+    use crate::backend::x11::text_layouts::{TextLayouts, x11rb_text};
     use crate::sync_ext::MutexExt;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -6108,6 +6123,7 @@ mod key_ops {
 
     pub(super) struct X11KeyOps<C: Connection> {
         conn: Arc<C>,
+        pub(super) text_layouts: TextLayouts,
         cache: HashMap<u8, u32>,
         numlock_mask: Arc<Mutex<u16>>,
         ids: X11IdRegistry,
@@ -6121,6 +6137,7 @@ mod key_ops {
         pub(super) fn new(conn: Arc<C>, numlock_mask: Arc<Mutex<u16>>, ids: X11IdRegistry) -> Self {
             let mut ops = Self {
                 conn: conn.clone(),
+                text_layouts: x11rb_text::subscribe(conn.as_ref()).unwrap_or_default(),
                 cache: HashMap::new(),
                 numlock_mask,
                 ids,
@@ -6316,9 +6333,24 @@ mod key_ops {
             Ok(0)
         }
 
+        fn second_level_keysym(&self, keycode: u8) -> Option<KeySym> {
+            let (symbols, per, min) = self.full_keymap.as_ref()?;
+            if *per < 2 {
+                return None;
+            }
+            let start = usize::from(keycode.checked_sub(*min)?) * usize::from(*per);
+            symbols.get(start + 1).copied().filter(|&sym| sym != 0)
+        }
+
+        fn mapped_text_keysym(&mut self, keycode: u8, state: u16) -> Option<KeySym> {
+            self.text_layouts.symbol(keycode, state)
+        }
+
         fn clear_cache(&mut self) {
             self.cache.clear();
             self.full_keymap = None;
+            self.text_layouts
+                .refresh(|| x11rb_text::read(self.conn.as_ref()));
             // MappingNotify also covers modifier-map changes (for example
             // `xmodmap -e 'add mod2 = Num_Lock'`). The NumLock mask is shared
             // with button grabs and `clean_mods`, and the key grabs that follow
@@ -8499,6 +8531,23 @@ mod window_ops {
             Ok(())
         }
 
+        fn release_client_events(&self, win: WindowId) -> Result<bool, BackendError> {
+            let window = self.ids.x11(win)?;
+            let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT);
+            // Destruction also delivers UnmapNotify. Check the first cleanup
+            // request without adding a round trip to ordinary subscriptions.
+            match self.conn.change_window_attributes(window, &aux)?.check() {
+                Ok(()) => Ok(true),
+                Err(x11rb::errors::ReplyError::X11Error(error))
+                    if error.error_kind == x11rb::protocol::ErrorKind::Window
+                        && error.bad_value == window =>
+                {
+                    Ok(false)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+
         fn add_event_mask(&self, win: WindowId, mask: u32) -> Result<(), BackendError> {
             let window = self.ids.x11(win)?;
             let attributes = self.conn.get_window_attributes(window)?.reply()?;
@@ -8519,7 +8568,7 @@ mod window_ops {
         ) -> Result<(), BackendError> {
             let x_mask = event_mask_from_generic(event_mask_bits);
             let w = self.ids.x11(win)?;
-            log::info!(
+            log::debug!(
                 "[grab_button_any_anymod] WindowId={:?} -> X11 window=0x{:x}",
                 win,
                 w

@@ -81,6 +81,7 @@ pub(crate) fn motion(
     focus: Option<(WlSurface, Point<f64, Logical>)>,
     event: &MotionEvent,
 ) {
+    state.track_popup_click_motion(event.location);
     let local = if pointer.is_grabbed() {
         None
     } else {
@@ -104,6 +105,7 @@ pub(crate) fn set_mode(state: &mut JwmWaylandState, mode: ScrollMode) {
 
 #[cfg(feature = "backend-wayland-udev")]
 pub(crate) fn remove_device(state: &mut JwmWaylandState, device: &str) {
+    state.cancel_popup_click();
     if let Some(termination) = state.scroll_routes.remove(device) {
         send_stop(state, termination);
     }
@@ -208,6 +210,7 @@ pub(crate) fn route_frame(
     x: f64,
     y: f64,
 ) {
+    state.cancel_popup_click();
     set_mode(state, mode);
     let pointer = state.seat.get_pointer();
     // Input regions, menus or candidates can change under a stationary

@@ -20,8 +20,30 @@ fn clear_group(popup: &gtk::PopoverMenu, group: &str) {
     popup.insert_action_group(group, None::<&gio::SimpleActionGroup>);
 }
 
-fn popup_for(child: &gtk::Widget, current: &RefCell<Option<gtk::PopoverMenu>>) -> gtk::PopoverMenu {
-    context_popup(child, current, "jwm-files-row-menu", "row")
+fn popup_for(
+    child: &gtk::Widget,
+    current: &RefCell<Option<gtk::PopoverMenu>>,
+    model: &FileRowModel,
+) -> gtk::PopoverMenu {
+    if let Some(popup) = current.borrow().as_ref() {
+        return popup.clone();
+    }
+    let popup = context_popup(child, current, "jwm-files-row-menu", "row");
+    // A watched update can keep this row bound while retiring its scope.
+    // Install one listener per realized popup and detach it with the popup.
+    model.connect_closure(
+        "items-changed",
+        false,
+        glib::closure_local!(
+            #[watch]
+            popup,
+            move |_: FileRowModel, _: u32, _: u32, _: u32| {
+                popup.popdown();
+                clear(popup);
+            }
+        ),
+    );
+    popup
 }
 
 /// Keep one native surface parented until the owner is destroyed. GTK can
@@ -314,14 +336,6 @@ pub(super) fn keyboard_opener(
         let current = current.clone();
         move |_| dismiss(&current)
     });
-    model.connect_items_changed({
-        let current = Rc::downgrade(&current);
-        move |_, _, _, _| {
-            if let Some(current) = current.upgrade() {
-                dismiss(&current);
-            }
-        }
-    });
     selection.connect_selection_changed({
         let current = Rc::downgrade(&current);
         move |_, _, _| {
@@ -356,7 +370,7 @@ pub(super) fn keyboard_opener(
         {
             return;
         }
-        let popup = popup_for(&view, &current);
+        let popup = popup_for(&view, &current, &model);
         show_anchored(
             &view,
             &state,
@@ -414,7 +428,7 @@ pub(crate) fn install(
             }
             gesture.set_state(gtk::EventSequenceState::Claimed);
             primary.grab_focus();
-            let popup = popup_for(&child, &current);
+            let popup = popup_for(&child, &current, &model);
             show_anchored(
                 &primary,
                 &state,
@@ -1041,6 +1055,70 @@ mod tests {
             b"plain text"
         );
         assert_eq!(fs::read(source.join("普通.txt")).unwrap(), b"plain text");
+        window.close();
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires JWM_FILES_ROW_MENU_PRIVATE_DISPLAY on private X11 and xdotool"]
+    fn native_watched_splice_retires_a_retained_list_menu() {
+        assert_eq!(
+            std::env::var("JWM_FILES_ROW_MENU_PRIVATE_DISPLAY").expect("private display"),
+            std::env::var("DISPLAY").unwrap()
+        );
+        gtk::init().unwrap();
+        let fixture =
+            std::env::temp_dir().join(format!("jwm-retained-row-menu-{}", std::process::id()));
+        fs::create_dir(&fixture).unwrap();
+        let count = crate::row_model::MAX_COMBINED_CHANGE as u32 + 2;
+        fs::write(fixture.join("first.txt"), b"first").unwrap();
+        for index in 1..count {
+            fs::File::create_new(fixture.join(format!("middle-{index}"))).unwrap();
+        }
+        let app = gtk::Application::builder()
+            .application_id("org.jwm.Files.RetainedRowMenu")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let buffer = crate::copy_ui::CopyBuffer::default();
+        crate::open_window(&app, &fixture, &fixture, &[], &buffer);
+        let window = app.active_window().unwrap();
+        let list = descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == "jwm-files-list")
+            .unwrap()
+            .downcast::<gtk::ListView>()
+            .unwrap();
+        let rows = list
+            .model()
+            .and_downcast::<gtk::MultiSelection>()
+            .unwrap()
+            .model()
+            .and_downcast::<FileRowModel>()
+            .unwrap();
+        until(|| list.is_mapped() && rows.n_items() == count);
+        let retained = rows.item(0).unwrap();
+        let id = run(&[
+            "search",
+            "--onlyvisible",
+            "--pid",
+            &std::process::id().to_string(),
+            "--name",
+            "^JWM Files · ",
+        ]);
+        assert_eq!(id.lines().count(), 1);
+        click(&window, id.trim(), "first.txt");
+        let menu = mapped_menu(&window).unwrap();
+        fs::File::create_new(fixture.join("z-last")).unwrap();
+        until(|| rows.n_items() == count + 1);
+        assert_eq!(rows.item(0), Some(retained));
+        until(|| !menu.is_mapped() && menu.menu_model().is_none());
+        assert!(menu.activate_action("row.copy-file", None).is_err());
+        assert!(buffer.borrow().is_none());
+        click(&window, id.trim(), "first.txt");
+        let menu = mapped_menu(&window).unwrap();
+        menu.activate_action("row.copy-file", None).unwrap();
+        until(|| buffer.borrow().is_some());
         window.close();
         fs::remove_dir_all(fixture).unwrap();
     }

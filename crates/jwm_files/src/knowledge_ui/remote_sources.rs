@@ -21,7 +21,8 @@ use crate::{
     remote_ssh,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
-use jwm_file_core::{Cancellation, ImagePreview, PreviewFormat, PreviewSize};
+use jwm_content_ui::results::{connect_single_selection, current_row_index};
+use jwm_file_core::{ImagePreview, PreviewFormat, PreviewSize};
 use jwm_knowledge::{
     ssh_profile::Profile,
     store::{SpaceId, Store},
@@ -327,18 +328,17 @@ fn present(view: &Rc<View>) -> Option<Rc<Session>> {
         .and_downcast::<gtk::ApplicationWindow>()?;
     let window = gtk::Window::builder()
         .title("JWM Files · 远程知识资料")
-        .transient_for(&parent)
-        .destroy_with_parent(true)
         .default_width(1060)
         .default_height(720)
         .build();
+    jwm_content_ui::forms::bind_transient_window(&window, &parent);
     window.set_application(parent.application().as_ref());
     window.set_widget_name("jwm-knowledge-remote-window");
     crate::browser_chrome::style(&window);
     let session = create_session(Rc::downgrade(view), &parent, space, window.upcast_ref());
     window.set_child(Some(&session.page_widget));
     let shutdown = session.clone();
-    window.connect_destroy(move |_| shutdown.stop());
+    window.connect_unrealize(move |_| shutdown.stop());
     window.present();
     Some(session)
 }
@@ -395,11 +395,11 @@ fn create_session(
     refresh.set_sensitive(false);
     let cancel = gtk::Button::with_label("取消读取");
     cancel.set_sensitive(false);
+    cancel.set_valign(gtk::Align::Center);
     let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     navigation.append(&up);
     navigation.append(&refresh);
     navigation.append(&location);
-    navigation.append(&cancel);
     location.set_hexpand(true);
     page.append(&navigation);
     let filter = gtk::Entry::builder()
@@ -489,13 +489,19 @@ fn create_session(
         .build();
     page.append(&split);
     let status = gtk::Label::builder()
+        .accessible_role(gtk::AccessibleRole::Status)
         .xalign(0.0)
+        .hexpand(true)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .label("输入远程根目录地址后连接。认证由桌面 SSH / SFTP 服务处理。")
         .build();
     status.set_widget_name("jwm-knowledge-remote-status");
-    page.append(&status);
+    // The embedded result hides directory navigation, but still reads files.
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    footer.append(&status);
+    footer.append(&cancel);
+    page.append(&footer);
     let session = Rc::new(Session {
         window: owner.downgrade(),
         space,
@@ -602,30 +608,27 @@ impl Session {
         remember: bool,
         passage: Option<super::content_passage::Match>,
     ) {
-        if !within(&root, &target) {
-            return;
-        }
-        let (Some(parent), Some(directory)) = (self.parent.upgrade(), target.parent()) else {
-            return;
-        };
-        let RemoteLocation::Sftp { path, .. } = &target else {
-            return;
-        };
-        let Some(name) = path.file_name().map(|name| name.to_os_string()) else {
-            return;
-        };
         self.stop();
-        self.stale_listing.set(false);
-        self.listing_error.take();
+        self.clear_listing();
         self.saved_scope.set(true);
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        let Some(directory) = target
+            .parent()
+            .filter(|directory| within(&root, &target) && within(&root, directory))
+        else {
+            self.preview_error("远程文件不在当前来源中。");
+            return;
+        };
+        let Some(name) = target.path().file_name().map(|name| name.to_os_string()) else {
+            self.preview_error("远程文件地址无效。");
+            return;
+        };
         self.title
             .set_text(&jwm_file_core::display_native_name(&name));
         self.status.set_text("正在核对远程资料…");
-        self.document
-            .show("正在读取预览…", "正在读取预览…", reports::Format::Plain);
-        self.preview.set_visible_child_name("text");
-        let cancel = gio::Cancellable::new();
-        self.pending.replace(Some(cancel.clone()));
+        let cancel = self.begin_read("正在读取预览…");
         let epoch = self.epoch.get();
         let space = self.space;
         let weak = Rc::downgrade(self);
@@ -648,7 +651,7 @@ impl Session {
             else {
                 return;
             };
-            session.pending.take();
+            session.finish_read();
             match result {
                 Ok(Ok(entry)) => {
                     session.root.replace(Some(root));
@@ -660,14 +663,10 @@ impl Session {
                         session.remember_recent(0);
                     }
                 }
-                Ok(Err(error)) => session
-                    .status
-                    .set_text(&format!("无法打开远程资料。{error}")),
+                Ok(Err(error)) => session.preview_error(&format!("无法打开远程资料。{error}")),
                 Err(_) => {
                     cancel.cancel();
-                    session
-                        .status
-                        .set_text("读取远程资料超时。可重新选择后再试。");
+                    session.preview_error("读取远程资料超时。可重新选择后再试。");
                 }
             }
         });
@@ -764,10 +763,8 @@ impl Session {
                                     .is_some_and(|root| root.uri() == removed)
                                 {
                                     session.stop();
-                                    session.root.take();
-                                    session.current.take();
-                                    session.entries.borrow_mut().clear();
-                                    session.render();
+                                    session.clear_listing();
+                                    session.preview_error("此远程来源已从当前空间移除。");
                                 }
                                 session.load_saved(None);
                                 if let Some(view) = session.view.upgrade() {
@@ -826,9 +823,7 @@ impl Session {
         self.cancel.connect_clicked(move |_| {
             if let Some(session) = weak.upgrade() {
                 session.stop();
-                session
-                    .status
-                    .set_text("已取消读取。可重新连接或刷新目录。");
+                session.preview_error("已取消读取。可重新连接或刷新目录。");
             }
         });
         let weak = Rc::downgrade(self);
@@ -852,18 +847,26 @@ impl Session {
             }
         });
         let weak = Rc::downgrade(self);
-        self.list.connect_row_selected(move |_, row| {
-            if let Some(session) = weak.upgrade().filter(|session| !session.rendering.get())
-                && let Some(row) = row
-            {
-                session.select(row.index());
-                session.remember_recent(row.index());
+        connect_single_selection(&self.list, move |index| {
+            let Some(session) = weak.upgrade().filter(|session| !session.rendering.get()) else {
+                return;
+            };
+            if let Some(index) = index {
+                session.select(index);
+                session.remember_recent(index);
+            } else if session.selected.borrow().is_some() {
+                session.clear_selection();
+                session.stop();
+                session.title.set_text("");
+                session.preview_message("选择一个文件以预览内容。");
+                session.status.set_text("未选择远程资料。");
             }
         });
         let weak = Rc::downgrade(self);
-        self.list.connect_row_activated(move |_, row| {
+        self.list.connect_row_activated(move |list, row| {
             if let Some(session) = weak.upgrade()
-                && let Some(entry) = session.entry(row.index())
+                && let Some(index) = current_row_index(list, row)
+                && let Some(entry) = session.entry(index)
                 && entry.kind == RemoteEntryKind::Directory
                 && let Some(current) = session
                     .current
@@ -935,19 +938,8 @@ impl Session {
                         .is_none_or(|root| roots.contains(&root.uri()));
                     if session.saved_scope.get() && !attached {
                         session.stop();
-                        session.root.take();
-                        session.current.take();
-                        session.entries.borrow_mut().clear();
-                        session.visible.borrow_mut().clear();
-                        clear_rows(&session.list);
-                        session.title.set_text("");
-                        session.preview.set_visible_child_name("text");
-                        session.document.show(
-                            "此远程来源已从当前空间移除。",
-                            "此远程来源已从当前空间移除。",
-                            reports::Format::Plain,
-                        );
-                        session.status.set_text("此远程来源已从当前空间移除。");
+                        session.clear_listing();
+                        session.preview_error("此远程来源已从当前空间移除。");
                     }
                     session.rendering.set(true);
                     session.saved.remove_all();
@@ -1002,17 +994,71 @@ impl Session {
         });
     }
 
+    fn clear_selection(&self) {
+        self.selected.take();
+        self.open_file.set_sensitive(false);
+    }
+
+    fn clear_listing(&self) {
+        self.clear_selection();
+        self.stale_listing.set(false);
+        self.listing_error.take();
+        self.stale_tracked.borrow_mut().clear();
+        self.stale_git_partial.set(false);
+        self.root.take();
+        self.current.take();
+        self.entries.borrow_mut().clear();
+        self.visible.borrow_mut().clear();
+        clear_rows(&self.list);
+        self.offset.set(0);
+        self.previous.set_sensitive(false);
+        self.next.set_sensitive(false);
+        self.page.set_text("");
+        self.title.set_text("");
+        self.location.set_text("");
+        self.refresh.set_sensitive(false);
+        self.up.set_sensitive(false);
+        self.open_directory.set_sensitive(false);
+        self.batch.widget().set_sensitive(false);
+    }
+
+    fn preview_message(&self, message: &str) {
+        self.document.show_message(message);
+        self.preview.set_visible_child_name("text");
+    }
+
+    fn preview_error(&self, message: &str) {
+        self.preview_message(message);
+        self.status.set_text(message);
+    }
+
+    fn begin_read(&self, message: &str) -> gio::Cancellable {
+        let cancel = gio::Cancellable::new();
+        self.pending.replace(Some(cancel.clone()));
+        jwm_content_ui::accessibility::set_busy(&self.preview, true);
+        self.preview_message(message);
+        self.cancel.set_sensitive(true);
+        cancel
+    }
+
+    fn finish_read(&self) -> Option<gio::Cancellable> {
+        let cancel = self.pending.take()?;
+        self.cancel.set_sensitive(false);
+        jwm_content_ui::accessibility::set_busy(&self.preview, false);
+        Some(cancel)
+    }
+
     fn stop(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        if let Some(cancel) = self.finish_read() {
+            cancel.cancel();
+            self.preview_message("");
+        }
         self.image.clear();
         self.marks.clear();
         self.media.clear();
         self.pdf.clear();
         self.web.set_source(None);
-        if let Some(cancel) = self.pending.take() {
-            cancel.cancel();
-        }
-        self.epoch.set(self.epoch.get().wrapping_add(1));
-        self.cancel.set_sensitive(false);
     }
 
     fn submit(self: &Rc<Self>) {
@@ -1068,11 +1114,10 @@ impl Session {
             return;
         };
         self.stop();
-        self.selected.take();
+        self.clear_selection();
         self.stale_listing.set(true);
         self.listing_error.take();
         self.batch.widget().set_sensitive(false);
-        self.open_file.set_sensitive(false);
         self.open_directory.set_sensitive(false);
         if self.current.borrow().as_ref() != Some(&target) {
             clear_rows(&self.list);
@@ -1093,18 +1138,10 @@ impl Session {
             self.stale_tracked.replace(tracked);
             self.stale_git_partial.set(self.git.borrow().partial);
         }
-        self.image.clear();
-        self.preview.set_visible_child_name("text");
-        self.document.show(
-            "正在读取远程目录…",
-            "正在读取远程目录…",
-            reports::Format::Plain,
-        );
+        self.title.set_text("");
         self.status.set_text("正在连接并读取远程目录…");
-        self.cancel.set_sensitive(true);
         let epoch = self.epoch.get();
-        let cancel = gio::Cancellable::new();
-        self.pending.replace(Some(cancel.clone()));
+        let cancel = self.begin_read("正在读取远程目录…");
         let weak = Rc::downgrade(self);
         let space = self.space;
         let saved_scope = self.saved_scope.get();
@@ -1143,8 +1180,7 @@ impl Session {
             else {
                 return;
             };
-            session.pending.take();
-            session.cancel.set_sensitive(false);
+            session.finish_read();
             match result {
                 Ok((mut entries, git)) => {
                     session.git.replace(git);
@@ -1221,9 +1257,7 @@ impl Session {
                     if let Some(root) = requested_root.or_else(|| session.root.borrow().clone()) {
                         session.restore_cached_directory(root, target, error);
                     } else {
-                        session
-                            .status
-                            .set_text(&format!("无法读取远程目录。{error}"));
+                        session.preview_error(&format!("无法读取远程目录。{error}"));
                     }
                 }
             }
@@ -1252,11 +1286,7 @@ impl Session {
             self.visible.borrow_mut().clear();
             clear_rows(&self.list);
             self.status.set_text(&format!("无法读取远程目录。{error}"));
-            self.document.show(
-                "当前目录未读取成功。",
-                "当前目录未读取成功。",
-                reports::Format::Plain,
-            );
+            self.preview_message("当前目录未读取成功。");
             return;
         };
         let epoch = self.epoch.get();
@@ -1274,10 +1304,7 @@ impl Session {
                 session.entries.borrow_mut().clear();
                 session.visible.borrow_mut().clear();
                 clear_rows(&session.list);
-                session.status.set_text(&reason);
-                session
-                    .document
-                    .show(&reason, &reason, reports::Format::Plain);
+                session.preview_error(&reason);
                 return;
             }
             session.stop();
@@ -1300,14 +1327,8 @@ impl Session {
                 .location
                 .set_text(&format!("{} · 缓存目录", cached.directory.uri()));
             session.browser_controls.location(&cached.directory);
-            session.preview.set_visible_child_name("text");
-            session.image.clear();
             session.title.set_text("");
-            session.document.show(
-                "目录来自上次成功读取。恢复连接并刷新后可预览文件。",
-                "目录来自上次成功读取。恢复连接并刷新后可预览文件。",
-                reports::Format::Plain,
-            );
+            session.preview_message("目录来自上次成功读取。恢复连接并刷新后可预览文件。");
             session.refresh.set_sensitive(true);
             session.render_select(None);
         });
@@ -1320,8 +1341,7 @@ impl Session {
     fn render_select(self: &Rc<Self>, target: Option<&std::ffi::OsStr>) {
         self.rendering.set(true);
         clear_rows(&self.list);
-        self.selected.take();
-        self.open_file.set_sensitive(false);
+        self.clear_selection();
         let needle = self.filter.text().trim().to_lowercase();
         let entries = self.entries.borrow();
         let now = std::time::SystemTime::now();
@@ -1482,13 +1502,7 @@ impl Session {
         } else {
             self.stop();
             self.title.set_text("");
-            self.preview.set_visible_child_name("text");
-            self.image.clear();
-            self.document.show(
-                "当前目录没有匹配的文件。",
-                "当前目录没有匹配的文件。",
-                reports::Format::Plain,
-            );
+            self.preview_message("当前目录没有匹配的文件。");
         }
     }
 
@@ -1536,41 +1550,39 @@ impl Session {
             return;
         }
         self.stop();
-        self.selected.replace(Some(entry.clone()));
-        if let Some((root, target)) = self.root.borrow().clone().zip(
-            self.current
-                .borrow()
-                .as_ref()
-                .and_then(|current| current.child(&entry.name)),
-        ) {
-            self.marks.select(self.space, root, target, entry.kind);
-        }
+        let replacing_file = self.open_file.is_sensitive();
+        self.clear_selection();
         self.title
             .set_text(&jwm_file_core::display_native_name(&entry.name));
-        self.image.clear();
-        self.preview.set_visible_child_name("text");
-        if entry.kind == RemoteEntryKind::Directory {
-            self.document.show(
-                "双击此文件夹以浏览其中的资料。",
-                "双击此文件夹以浏览其中的资料。",
-                reports::Format::Plain,
-            );
-            return;
-        }
-        self.open_file.set_sensitive(true);
         let Some(target) = self
             .current
             .borrow()
             .as_ref()
             .and_then(|current| current.child(&entry.name))
         else {
+            self.preview_error("远程文件地址无效。");
             return;
         };
+        self.selected.replace(Some(entry.clone()));
+        if let Some(root) = self.root.borrow().clone() {
+            self.marks
+                .select(self.space, root, target.clone(), entry.kind);
+        }
+        if entry.kind == RemoteEntryKind::Directory {
+            if replacing_file {
+                self.status.set_text("已选择远程文件夹。");
+            }
+            self.preview_message("双击此文件夹以浏览其中的资料。");
+            return;
+        }
+        self.open_file.set_sensitive(true);
         let format = crate::preview_ui::image_format(Path::new(&entry.name));
         if is_media(Path::new(&entry.name)) {
             let Some(root) = self.root.borrow().clone() else {
+                self.preview_error("请重新选择远程来源。");
                 return;
             };
+            self.document.show_message("");
             self.preview.set_visible_child_name("media");
             self.media
                 .open(self.space, root, target, is_video(Path::new(&entry.name)));
@@ -1581,8 +1593,10 @@ impl Session {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
         {
             let Some(root) = self.root.borrow().clone() else {
+                self.preview_error("请重新选择远程来源。");
                 return;
             };
+            self.document.show_message("");
             self.preview.set_visible_child_name("pdf");
             self.pdf.open(root, target);
             return;
@@ -1593,19 +1607,12 @@ impl Session {
             jwm_file_core::TEXT_PREVIEW_LIMIT
         };
         if format.is_some() && entry.size.is_some_and(|bytes| bytes > limit as u64) {
-            self.status
-                .set_text("图片超过远程预览大小上限，可使用系统应用打开。");
+            self.preview_error("图片超过远程预览大小上限，可使用系统应用打开。");
             return;
         }
-        self.document.show(
-            "正在读取远程预览…",
-            "正在读取远程预览…",
-            reports::Format::Plain,
-        );
         let epoch = self.epoch.get();
-        let cancel = gio::Cancellable::new();
-        self.pending.replace(Some(cancel.clone()));
-        self.cancel.set_sensitive(true);
+        self.status.set_text("正在读取远程预览…");
+        let cancel = self.begin_read("正在读取远程预览…");
         let saved_root = self
             .root
             .borrow()
@@ -1635,27 +1642,21 @@ impl Session {
             else {
                 return;
             };
-            session.pending.take();
-            session.cancel.set_sensitive(false);
+            session.finish_read();
             match result {
                 Ok((Content::Image(image), _)) => {
                     session.image.show(image);
                     session.preview.set_visible_child_name("image");
                     session.status.set_text("远程图片预览已就绪。");
                 }
-                Ok((Content::Text(text), passage)) => {
-                    let extension = Path::new(&entry.name)
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let format = match extension.as_str() {
-                        "md" | "markdown" => reports::Format::Markdown,
-                        "htm" | "html" => reports::Format::Html,
-                        "txt" => reports::Format::Plain,
-                        _ => reports::Format::Code,
-                    };
-                    session.document.show(&text.text, &text.text, format);
+                Ok((
+                    Content::Text {
+                        document,
+                        truncated,
+                    },
+                    passage,
+                )) => {
+                    session.document.show_document(document);
                     session.preview.set_visible_child_name("text");
                     if let Some(passage) = passage {
                         session.document.reveal_passage(passage);
@@ -1666,15 +1667,13 @@ impl Session {
                         .clone()
                         .and_then(|root| web::Source::from_remote(root, target));
                     session.web.set_source(source);
-                    session.status.set_text(if text.truncated {
+                    session.status.set_text(if truncated {
                         "远程预览已就绪 · 前 128 KiB"
                     } else {
                         "远程全文预览已就绪。"
                     });
                 }
-                Err(error) => session
-                    .status
-                    .set_text(&format!("无法预览远程文件。{error}")),
+                Err(error) => session.preview_error(&format!("无法预览远程文件。{error}")),
             }
         });
     }
@@ -1792,7 +1791,10 @@ fn is_video(path: &Path) -> bool {
 }
 
 enum Content {
-    Text(jwm_file_core::TextPreview),
+    Text {
+        document: reports::Document,
+        truncated: bool,
+    },
     Image(ImagePreview),
 }
 
@@ -1864,32 +1866,223 @@ async fn read_with_passage(
     };
     let bytes = remote_ssh::read_preview(&target.uri(), limit + 1, cancel).await?;
     verify_route(&parent, cancel).await?;
-    gio::spawn_blocking(move || match format {
-        Some(format) => jwm_file_core::decode_preview_image(
-            &bytes,
-            format,
-            PreviewSize::Fit {
-                width: 1200,
-                height: 1200,
-            },
-            &Cancellation::default(),
-        )
-        .map(|image| (Content::Image(image.image), None))
-        .map_err(|error| error.to_string()),
-        None => {
-            let passage = passage.map(|hit| hit.preview(&bytes));
-            jwm_file_core::decode_preview_text(bytes)
-                .map(|text| (Content::Text(text), passage))
-                .map_err(|error| error.to_string())
-        }
+    let extension = target
+        .path()
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let report_format = reports::Format::for_extension(extension);
+    let cancellation = crate::local_cancellation::LocalCancellation::new(cancel);
+    let local = cancellation.token();
+    gio::spawn_blocking(move || {
+        local.check().map_err(|error| error.to_string())?;
+        let result = match format {
+            Some(format) => jwm_file_core::decode_preview_image(
+                &bytes,
+                format,
+                PreviewSize::Fit {
+                    width: 1200,
+                    height: 1200,
+                },
+                &local,
+            )
+            .map(|image| (Content::Image(image.image), None))
+            .map_err(|error| error.to_string()),
+            None => prepare_text(bytes, report_format, passage),
+        };
+        local.check().map_err(|error| error.to_string())?;
+        result
     })
     .await
     .map_err(|_| "无法解码远程预览。".to_owned())?
 }
 
+fn prepare_text(
+    bytes: Vec<u8>,
+    format: reports::Format,
+    passage: Option<super::content_passage::Match>,
+) -> Result<(Content, Option<super::content_passage::Preview>), String> {
+    // Validate the hit in the entire permitted search prefix before clipping
+    // the regular preview to its smaller display limit.
+    let passage = passage.map(|hit| hit.preview(&bytes));
+    let text = jwm_file_core::decode_preview_text(bytes).map_err(|error| error.to_string())?;
+    let document = reports::Document::prepare(text.text, None, format);
+    Ok((
+        Content::Text {
+            document,
+            truncated: text.truncated,
+        },
+        passage,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_remote_text_verifies_passages_before_clipping_utf8() {
+        use crate::knowledge_ui::content_passage::{Match, Preview};
+        let prefix = "x".repeat(jwm_file_core::TEXT_PREVIEW_LIMIT - 1);
+        let text = format!("{prefix}文\n目标位置");
+        let hit = Match::find(&text, "目标", true).unwrap();
+        let (content, passage) =
+            prepare_text(text.into_bytes(), reports::Format::Plain, Some(hit.clone())).unwrap();
+        let Content::Text {
+            document,
+            truncated,
+        } = content
+        else {
+            panic!("text expected")
+        };
+        assert!(truncated);
+        assert_eq!(document.source.as_ref(), prefix);
+        let Some(Preview::Verified(excerpt)) = passage else {
+            panic!("verified hit expected")
+        };
+        assert_eq!(excerpt.line, 2);
+        assert!(excerpt.context.contains("目标位置"));
+        let (_, changed) =
+            prepare_text(b"replaced".to_vec(), reports::Format::Code, Some(hit)).unwrap();
+        assert!(matches!(changed, Some(Preview::Changed)));
+        assert!(prepare_text(vec![0], reports::Format::Code, None).is_err());
+    }
+
+    #[test]
+    #[ignore = "isolated XDG and GTK display"]
+    fn native_remote_preview_retires_stale_content_before_reading() {
+        use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
+
+        gtk::init().unwrap();
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG data"));
+        assert!(data.starts_with(std::env::temp_dir()));
+        let store = Store::from_environment().unwrap();
+        let space = store.create_space("Offline preview").unwrap();
+        let owner = gtk::ApplicationWindow::builder().build();
+        let session = create_session(Weak::new(), &owner, space, owner.upcast_ref());
+        owner.set_child(Some(&session.page_widget));
+        let text = find_named::<gtk::TextView>(
+            session.page_widget.upcast_ref(),
+            "jwm-knowledge-remote-preview-text",
+        )
+        .unwrap();
+        let copy = find_named::<gtk::Button>(
+            session.document.widget().upcast_ref(),
+            "jwm-knowledge-source-preview-copy",
+        )
+        .unwrap();
+        let contents = || {
+            let buffer = text.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true)
+        };
+        // Both synthetic rows stop before any I/O. The root is deliberately
+        // absent from this space, so result verification below is local too.
+        let root = parse_root("sftp://example.invalid/fixtures").unwrap();
+        session.current.replace(Some(root.clone()));
+        session.entries.replace(vec![
+            RemoteEntry {
+                name: "large.png".into(),
+                kind: RemoteEntryKind::File,
+                size: Some(jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT as u64 + 1),
+                modified: None,
+            },
+            RemoteEntry {
+                name: "folder".into(),
+                kind: RemoteEntryKind::Directory,
+                size: None,
+                modified: None,
+            },
+        ]);
+        session.visible.replace(vec![0, 1]);
+        let html = b"<h1>old</h1><script>hidden()</script>";
+        let (Content::Text { document, .. }, _) =
+            prepare_text(html.to_vec(), reports::Format::for_extension("HtML"), None).unwrap()
+        else {
+            panic!("HTML report expected")
+        };
+        session.document.show_document(document);
+        assert!(contents().contains("old"));
+        assert!(!contents().contains("hidden"));
+        assert_eq!(session.document.comparison_text().unwrap().as_bytes(), html);
+        assert!(copy.is_sensitive());
+        session.select(0);
+        assert!(contents().contains("上限"), "{}", contents());
+        assert!(session.open_file.is_sensitive());
+        assert!(session.document.comparison_text().is_none());
+        assert!(!copy.is_sensitive());
+        session.select(1);
+        assert!(contents().contains("文件夹"));
+        assert!(!session.open_file.is_sensitive());
+        assert!(session.document.comparison_text().is_none());
+
+        let row = gtk::ListBoxRow::new();
+        session.list.append(&row);
+        session.list.select_row(Some(&row));
+        assert!(session.open_file.is_sensitive());
+        let reading = session.begin_read("正在读取预览…");
+        assert_busy(&session.preview, true);
+        session.list.unselect_all();
+        assert!(session.list.selected_row().is_none());
+        assert!(session.selected.borrow().is_none());
+        assert!(!session.open_file.is_sensitive());
+        assert!(reading.is_cancelled());
+        assert_busy(&session.preview, false);
+        assert!(session.title.text().is_empty());
+        assert!(session.document.comparison_text().is_none());
+        // A delayed signal can still refer to a live but unselected row.
+        session.list.emit_by_name::<()>("row-selected", &[&row]);
+        assert!(!session.open_file.is_sensitive());
+        session.list.select_row(Some(&row));
+        assert!(session.open_file.is_sensitive());
+        session.set_browser_visible(false);
+        assert!(!session.cancel.is_ancestor(&session.navigation_bar));
+        let target = root.child(std::ffi::OsStr::new("second.md")).unwrap();
+        session.preview_result(root.clone(), target.clone(), false, None);
+        assert!(session.selected.borrow().is_none());
+        assert!(!session.open_file.is_sensitive());
+        assert_busy(&session.preview, true);
+        assert!(session.cancel.is_sensitive());
+        let stale = session.pending.borrow().clone().unwrap();
+        session.cancel.emit_clicked();
+        assert!(stale.is_cancelled());
+        assert_busy(&session.preview, false);
+        assert!(contents().contains("取消"));
+        assert!(session.document.comparison_text().is_none());
+        session.preview_result(root, target, false, None);
+        wait_embedded(
+            || session.pending.borrow().is_none(),
+            "unattached source must fail local verification",
+        );
+        assert!(contents().contains("移除"), "{}", contents());
+        assert_busy(&session.preview, false);
+        assert!(!session.cancel.is_sensitive());
+        assert!(!copy.is_sensitive());
+        assert!(session.document.comparison_text().is_none());
+        session.document.show("new", "new", reports::Format::Plain);
+        assert!(copy.is_sensitive());
+        assert_eq!(session.document.comparison_text().as_deref(), Some("new"));
+        session
+            .root
+            .replace(Some(parse_root("sftp://example.invalid/fixtures").unwrap()));
+        session.open_file.set_sensitive(true);
+        session.load_saved(None);
+        wait_embedded(
+            || session.root.borrow().is_none(),
+            "removed source should detach",
+        );
+        assert!(!session.open_file.is_sensitive());
+        assert!(session.document.comparison_text().is_none());
+        assert!(!copy.is_sensitive());
+        assert!(!session.previous.is_sensitive());
+        assert!(!session.next.is_sensitive());
+        session.document.show("old", "old", reports::Format::Plain);
+        let root = parse_root("sftp://example.invalid/fixtures").unwrap();
+        session.preview_result(root.clone(), root, false, None);
+        assert!(contents().contains("不在当前来源"));
+        assert!(session.document.comparison_text().is_none());
+        assert!(!copy.is_sensitive());
+        owner.destroy();
+    }
 
     #[test]
     #[ignore = "requires private SFTP browser-controls fixture with disconnect/reconnect signals"]
@@ -2370,22 +2563,23 @@ mod tests {
                 )
             );
             let markdown = root.child(std::ffi::OsStr::new("report.md")).unwrap();
-            let Content::Text(text) =
+            let Content::Text { document, .. } =
                 read(&markdown, jwm_file_core::TEXT_PREVIEW_LIMIT, None, &cancel)
                     .await
                     .unwrap()
             else {
                 panic!("Markdown expected")
             };
-            assert!(text.text.contains("Loopback knowledge report"));
+            assert!(document.source.contains("Loopback knowledge report"));
             let html = root.child(std::ffi::OsStr::new("report.html")).unwrap();
-            let Content::Text(text) = read(&html, jwm_file_core::TEXT_PREVIEW_LIMIT, None, &cancel)
-                .await
-                .unwrap()
+            let Content::Text { document, .. } =
+                read(&html, jwm_file_core::TEXT_PREVIEW_LIMIT, None, &cancel)
+                    .await
+                    .unwrap()
             else {
                 panic!("HTML source expected")
             };
-            assert!(text.text.contains("<h1>Remote report</h1>"));
+            assert!(document.source.contains("<h1>Remote report</h1>"));
             let image = root.child(std::ffi::OsStr::new("image.png")).unwrap();
             let Content::Image(image) = read(
                 &image,

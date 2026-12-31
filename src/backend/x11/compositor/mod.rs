@@ -309,6 +309,13 @@ pub(crate) struct ToastTextureSet {
     pub(crate) buttons: Vec<Option<(glow::Texture, u32, u32)>>,
 }
 
+struct FilteredPanelProgram<U> {
+    program: glow::Program,
+    uniforms: U,
+    filters: Option<glow::UniformLocation>,
+    correction: Option<glow::UniformLocation>,
+}
+
 pub(crate) struct Compositor<C>
 where
     C: CompositorConnection,
@@ -363,6 +370,8 @@ where
     context_current: bool,
     /// Hash of the last rendered scene for skip-unchanged-frame optimization.
     last_scene_hash: u64,
+    /// Focus in the last successful swap, independent of highlight animation.
+    last_swapped_focus: Option<u32>,
     // Compositor visual settings (read from config once at init)
     corner_radius: f32,
     shadow_enabled: bool,
@@ -489,6 +498,9 @@ where
     hud_uniforms: HudUniforms,
     hud_text_program: glow::Program,
     hud_text_uniforms: HudTextUniforms,
+    panel_colors_active: bool,
+    filtered_preview: std::cell::OnceCell<Option<FilteredPanelProgram<WindowUniforms>>>,
+    filtered_text: std::cell::OnceCell<Option<FilteredPanelProgram<HudTextUniforms>>>,
     annotation_line_program: glow::Program,
     annotation_line_uniforms: LineUniforms,
     /// Material HUD text sections: title, state chip, stat labels, stat values.
@@ -1216,6 +1228,12 @@ impl<C: CompositorConnection> Drop for Compositor<C> {
         self.waterlily.release(&self.gl);
         unsafe {
             self.gl.delete_program(self.program);
+            if let Some(Some(preview)) = self.filtered_preview.get() {
+                self.gl.delete_program(preview.program);
+            }
+            if let Some(Some(text)) = self.filtered_text.get() {
+                self.gl.delete_program(text.program);
+            }
             self.gl.delete_program(self.thumbnail_downsample_program);
             self.gl.delete_program(self.shadow_program);
             self.gl.delete_program(self.blur_down_program);

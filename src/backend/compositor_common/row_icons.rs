@@ -56,8 +56,8 @@ pub(crate) const CLIPBOARD_PNG_GLYPH: &str = "\u{f1c5} ";
 /// limit.
 const MAX_TEXTURES: usize = 64;
 
-/// Decodes in flight at once. Beyond this a new row simply waits for a later
-/// sync to ask again — by then a slot has usually drained.
+/// Bound receivers and their decoded pixels independently of the visible
+/// band's waiting paths. A completed worker can still occupy a receiver.
 const MAX_PENDING: usize = 32;
 
 /// Misses remembered per panel. The launcher list can be long; this keeps the
@@ -109,11 +109,15 @@ impl Drop for DecodePermit {
     }
 }
 
+type DecodeRequest<T> = std::io::Result<Option<mpsc::Receiver<T>>>;
+
 fn spawn_decode<T: Send + 'static>(
     gate: &'static Mutex<usize>,
     work: impl FnOnce() -> Option<T> + Send + 'static,
-) -> Option<mpsc::Receiver<T>> {
-    let permit = DecodePermit::try_acquire(gate)?;
+) -> DecodeRequest<T> {
+    let Some(permit) = DecodePermit::try_acquire(gate) else {
+        return Ok(None);
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("jwm-row-icon".into())
@@ -122,9 +126,8 @@ fn spawn_decode<T: Send + 'static>(
             if let Some(data) = work() {
                 let _ = tx.send(data);
             }
-        })
-        .ok()?;
-    Some(rx)
+        })?;
+    Ok(Some(rx))
 }
 
 /// Include track identity so a player reusing a cover filename cannot
@@ -137,11 +140,11 @@ pub(crate) fn cover_key(path: &str, player: &str, title: &str, artist: &str) -> 
 
 /// Decode one icon on a background thread. Same worker pattern as the
 /// wallpaper picker's side preview — decode gate, bounded thumbnail, channel
-/// back. Saturated admission returns None for a later poll to retry; an actual
-/// decode failure closes its receiver, the same quiet failure: an unreadable file sends nothing, which
-/// the cache records as a miss instead of retrying. `jwm-mem:` keys load
+/// back. Busy workers return Ok(None) for the next poll. Failure to start a
+/// worker returns Err. An unreadable file closes its receiver without sending,
+/// so the cache records a miss. `jwm-mem:` keys load
 /// registered PNG bytes instead of touching the filesystem.
-pub(crate) fn decode_async(path: &str) -> Option<mpsc::Receiver<RowIconData>> {
+fn decode_async(path: &str) -> DecodeRequest<RowIconData> {
     let path = path.to_string();
     spawn_decode(decode_gate(), move || {
         let memory = path.starts_with(MEMORY_ICON_PREFIX);
@@ -330,6 +333,11 @@ pub(crate) fn icons_for(items: &[String]) -> Option<Arc<[Option<String>]>> {
 /// ([`items_text`]), so the glyph and the icon never show side by side.
 pub(crate) const WINDOW_ROW_GLYPH: &str = "\u{f2d0}  ";
 
+pub(super) fn strip_icon_placeholder(text: &str) -> Option<&str> {
+    text.strip_prefix(WINDOW_ROW_GLYPH)
+        .or_else(|| text.strip_prefix(CLIPBOARD_PNG_GLYPH))
+}
+
 /// The items block as it should be rasterized: the plain newline join, except
 /// that a row whose real icon is on the GPU this frame — its resolved path
 /// has an uploaded texture, per `uploaded` — loses its [`WINDOW_ROW_GLYPH`]
@@ -350,15 +358,54 @@ pub(crate) fn items_text(
         .enumerate()
         .map(
             |(row, text)| match icons.get(row).and_then(Option::as_deref) {
-                Some(path) if uploaded(path) => text
-                    .strip_prefix(WINDOW_ROW_GLYPH)
-                    .or_else(|| text.strip_prefix(CLIPBOARD_PNG_GLYPH))
-                    .unwrap_or(text),
+                Some(path) if uploaded(path) => strip_icon_placeholder(text).unwrap_or(text),
                 _ => text.as_str(),
             },
         )
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A busy pool will free slots as its workers finish. When the OS cannot
+/// create a thread there is no such wakeup. Stop that batch, but allow a
+/// later panel refresh to retry without treating the images as broken.
+enum DecodeBatch {
+    Ready,
+    Busy,
+    Unavailable,
+}
+
+impl DecodeBatch {
+    /// Whether the next frame should retry this path. At most one failed
+    /// admission per batch, even if a large page shares the same limit.
+    fn defer(
+        &mut self,
+        path: &str,
+        pending: &mut HashMap<String, mpsc::Receiver<RowIconData>>,
+        start: &mut impl FnMut(&str) -> DecodeRequest<RowIconData>,
+    ) -> bool {
+        match self {
+            Self::Busy => return true,
+            Self::Unavailable => return false,
+            Self::Ready => {}
+        }
+        if pending.len() < MAX_PENDING {
+            match start(path) {
+                Ok(Some(receiver)) => {
+                    pending.insert(path.to_string(), receiver);
+                    return false;
+                }
+                Err(error) => {
+                    log::debug!("could not start row icon worker: {error}");
+                    *self = Self::Unavailable;
+                    return false;
+                }
+                Ok(None) => {}
+            }
+        }
+        *self = Self::Busy;
+        true
+    }
 }
 
 /// Decoded row-icon textures plus the in-flight decodes and the remembered
@@ -373,7 +420,7 @@ pub(crate) struct RowIconCache<T> {
     /// In-flight decodes. A dropped receiver turns a superseded worker's send
     /// into a no-op, so clearing or capping never waits on a thread.
     pending: HashMap<String, mpsc::Receiver<RowIconData>>,
-    /// Bounded requests awaiting admission; no OS thread exists for these.
+    /// Only the current band's paths wait for admission, without threads or pixels.
     deferred: HashSet<String>,
     /// Paths whose decode already failed. Remembered for the life of the
     /// panel: a miss must not be re-decoded on every sync.
@@ -413,6 +460,34 @@ impl<T> RowIconCache<T> {
     /// remembered miss is left alone. Wanted rows are touched so a row on
     /// screen is never the eviction candidate.
     pub(crate) fn sync(&mut self, icons: &[Option<String>]) {
+        self.sync_with(icons, decode_async);
+    }
+
+    fn sync_with(
+        &mut self,
+        icons: &[Option<String>],
+        mut start: impl FnMut(&str) -> DecodeRequest<RowIconData>,
+    ) {
+        let icons = &icons[..icons.len().min(MAX_BAND_ROWS)];
+        // An old page must not consume all admission slots. Its admitted
+        // decodes can still warm the cache, but only up to the space left
+        // after reserving a texture for each currently visible icon.
+        self.deferred
+            .retain(|path| icons.iter().flatten().any(|icon| icon == path));
+        if self.pending.len() + icons.len() > MAX_TEXTURES {
+            let visible: HashSet<_> = icons.iter().flatten().collect();
+            let mut spare = MAX_TEXTURES.saturating_sub(visible.len());
+            self.pending.retain(|path, _| {
+                if visible.contains(path) {
+                    return true;
+                }
+                let keep = spare > 0;
+                spare = spare.saturating_sub(1);
+                keep
+            });
+        }
+
+        let mut batch = DecodeBatch::Ready;
         for path in icons.iter().flatten() {
             let path = path.as_str();
             if self.textures.contains_key(path) {
@@ -425,14 +500,7 @@ impl<T> RowIconCache<T> {
             {
                 continue;
             }
-            // A full pipe asks again on a later sync rather than queueing
-            // unboundedly; decodes drain in milliseconds.
-            if self.pending.len() + self.deferred.len() >= MAX_PENDING {
-                continue;
-            }
-            if let Some(receiver) = decode_async(path) {
-                self.pending.insert(path.to_string(), receiver);
-            } else {
+            if batch.defer(path, &mut self.pending, &mut start) {
                 self.deferred.insert(path.to_string());
             }
         }
@@ -464,18 +532,10 @@ impl<T> RowIconCache<T> {
         completed
     }
 
-    fn retry_deferred(
-        &mut self,
-        mut start: impl FnMut(&str) -> Option<mpsc::Receiver<RowIconData>>,
-    ) {
-        self.deferred.retain(|path| {
-            if let Some(receiver) = start(path) {
-                self.pending.insert(path.clone(), receiver);
-                false
-            } else {
-                true
-            }
-        });
+    fn retry_deferred(&mut self, mut start: impl FnMut(&str) -> DecodeRequest<RowIconData>) {
+        let mut batch = DecodeBatch::Ready;
+        self.deferred
+            .retain(|path| batch.defer(path, &mut self.pending, &mut start));
     }
 
     /// Remember that `path` never decoded. For the failures only the renderer
@@ -576,10 +636,11 @@ mod tests {
             finished.send(()).unwrap();
             Some(1_u32)
         })
+        .unwrap()
         .unwrap();
         drop(receiver); // Closing a panel does not release a running decode.
         for _ in 0..100 {
-            assert!(spawn_decode(gate, || Some(2_u32)).is_none());
+            assert!(spawn_decode(gate, || Some(2_u32)).unwrap().is_none());
         }
         release.send(()).unwrap();
         done.recv_timeout(std::time::Duration::from_secs(2))
@@ -589,7 +650,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        let next = spawn_decode(gate, || Some(3_u32)).unwrap();
+        let next = spawn_decode(gate, || Some(3_u32)).unwrap().unwrap();
         assert_eq!(
             next.recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap(),
@@ -602,13 +663,13 @@ mod tests {
         let mut cache = RowIconCache::<u32>::new();
         cache.deferred.insert("/icons/later.png".into());
         assert!(cache.has_pending());
-        cache.retry_deferred(|_| None);
+        cache.retry_deferred(|_| Ok(None));
         assert_eq!(cache.deferred.len(), 1);
         let mut senders = Vec::new();
         cache.retry_deferred(|_| {
             let (tx, rx) = mpsc::channel();
             senders.push(tx);
-            Some(rx)
+            Ok(Some(rx))
         });
         assert!(cache.deferred.is_empty());
         assert_eq!(cache.pending.len(), 1);
@@ -726,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_decode_over_cap_waits_for_a_later_sync() {
+    fn a_full_decode_queue_drains_without_another_overlay_update() {
         let mut cache = RowIconCache::<u32>::new();
         let mut senders = Vec::new();
         for index in 0..MAX_PENDING {
@@ -736,16 +797,141 @@ mod tests {
         }
         cache.sync(&[Some("/icons/overflow.png".to_string())]);
         assert!(!cache.pending.contains_key("/icons/overflow.png"));
-        // Once a slot drains, the same sync asks again.
+        assert!(cache.deferred.contains("/icons/overflow.png"));
+        cache.retry_deferred(|_| panic!("no receiver slot available"));
         cache.pending.remove("/icons/p0.png");
-        cache.sync(&[Some("/icons/overflow.png".to_string())]);
+        cache.retry_deferred(|_| {
+            let (tx, rx) = mpsc::channel();
+            senders.push(tx);
+            Ok(Some(rx))
+        });
+        assert!(cache.pending.contains_key("/icons/overflow.png"));
+        assert_eq!(cache.pending.len(), MAX_PENDING);
+        assert!(cache.deferred.is_empty());
+    }
+
+    fn page(index: usize, rows: usize) -> Vec<Option<String>> {
+        (0..rows)
+            .map(|row| Some(format!("/icons/{index}/{row}")))
+            .collect()
+    }
+
+    fn decoded() -> mpsc::Receiver<RowIconData> {
+        let (tx, rx) = mpsc::channel();
+        tx.send(data()).unwrap();
+        rx
+    }
+
+    #[test]
+    fn rapid_page_changes_keep_admitted_work_and_load_every_final_row() {
+        // Seven Page Downs in the twelve-row launcher used to leave all
+        // twelve visible icons missing until another keyboard event.
+        for (rows, pages) in [(8, 5), (12, 7), (28, 16)] {
+            let mut cache = RowIconCache::new();
+            let first = page(0, rows);
+            let mut slots = 4usize;
+            cache.sync_with(&first, |_| {
+                let Some(left) = slots.checked_sub(1) else {
+                    return Ok(None);
+                };
+                slots = left;
+                Ok(Some(decoded()))
+            });
+            assert_eq!((cache.pending.len(), cache.deferred.len()), (4, rows - 4));
+            for index in 1..=pages {
+                let visible = page(index, rows);
+                let mut attempts = 0;
+                cache.sync_with(&visible, |_| {
+                    attempts += 1;
+                    Ok(None)
+                });
+                assert_eq!(attempts, 1);
+                assert_eq!(cache.deferred.len(), rows);
+                assert!(
+                    visible
+                        .iter()
+                        .flatten()
+                        .all(|path| cache.deferred.contains(path))
+                );
+            }
+
+            cache.retry_deferred(|_| Ok(Some(decoded())));
+            for (path, _) in cache.drain_completed() {
+                cache.insert_texture(path, ());
+            }
+            assert!(!cache.has_pending());
+            assert_eq!(cache.textures.len(), rows + 4);
+            let last = page(pages, rows);
+            for path in first[..4].iter().chain(&last).flatten() {
+                assert!(cache.get(path).is_some(), "missing {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_icon_worker_creation_stops_polling_and_can_retry_on_refresh() {
+        let mut cache = RowIconCache::<u32>::new();
+        let icons = page(0, 12);
+        for deferred in [false, true] {
+            let mut failed = 0;
+            let unavailable = |_: &str| {
+                failed += 1;
+                Err(std::io::ErrorKind::WouldBlock.into())
+            };
+            if deferred {
+                cache.sync_with(&icons, |_| Ok(None));
+                assert!(cache.has_pending());
+                cache.retry_deferred(unavailable);
+            } else {
+                cache.sync_with(&icons, unavailable);
+            }
+            assert_eq!(failed, 1);
+            assert!(!cache.has_pending());
+            assert!(cache.missed.is_empty());
+            cache.sync_with(&icons, |_| Ok(Some(decoded())));
+            assert_eq!(cache.drain_completed().len(), icons.len());
+        }
+    }
+
+    #[test]
+    fn an_empty_band_leaves_only_admitted_work() {
+        let mut cache = RowIconCache::<u32>::new();
+        let mut slot = Some(decoded());
+        cache.sync_with(&page(0, 12), |_| Ok(slot.take()));
+        assert_eq!(cache.deferred.len(), 11);
+
+        cache.sync(&[]);
+        assert!(cache.deferred.is_empty());
+        assert_eq!(cache.drain_completed().len(), 1);
+        assert!(!cache.has_pending());
+    }
+
+    #[test]
+    fn previous_page_results_never_evict_a_visible_texture() {
+        let mut cache = RowIconCache::new();
+        let visible = page(1, MAX_TEXTURES - 16);
+        for path in visible.iter().take(MAX_TEXTURES - 32).flatten() {
+            cache.insert_texture(path.clone(), ());
+        }
+        cache.sync_with(&page(0, MAX_PENDING), |_| Ok(Some(decoded())));
+        // Empty and duplicated rows don't require their own textures.
+        let mut repeated = vec![visible[0].clone(); MAX_BAND_ROWS];
+        repeated[1] = None;
+        cache.sync_with(&repeated, |_| panic!("already cached"));
+        assert_eq!(cache.pending.len(), MAX_PENDING);
+
+        cache.sync_with(&visible, |_| Ok(Some(decoded())));
+        assert_eq!(cache.pending.len(), MAX_PENDING);
+        for (path, _) in cache.drain_completed() {
+            cache.insert_texture(path, ());
+        }
+        assert_eq!(cache.textures.len(), MAX_TEXTURES);
         assert!(
-            cache.pending.contains_key("/icons/overflow.png")
-                || cache.deferred.contains("/icons/overflow.png")
+            visible
+                .iter()
+                .flatten()
+                .all(|path| cache.get(path).is_some())
         );
-        // Keep the workers' sends deliverable so nothing here logs.
-        drop(senders);
-        cache.pending.clear();
     }
 
     #[test]

@@ -9,6 +9,35 @@ import shutil
 import tempfile
 import time
 
+
+def gtk46_subtitle_focus(owned, atspi, popup):
+    """GTK 4.6 exposes a combo's internal GtkToggleButton as a push button."""
+    for node in owned:
+        state = node.getState()
+        if not all(state.contains(flag) for flag in (
+                atspi.STATE_FOCUSED, atspi.STATE_VISIBLE, atspi.STATE_SENSITIVE)):
+            continue
+        if not popup and (node.getRole() != atspi.ROLE_PUSH_BUTTON or node.name != "GtkToggleButton"):
+            continue
+        app = node.getApplication()
+        if (app is None or app.get_toolkit_name() != "GTK"
+                or not (app.get_toolkit_version() or "").startswith("4.6.")):
+            continue
+        parent = node.parent
+        in_popup = False
+        for _ in range(16):
+            if parent is None:
+                break
+            if parent.getRole() == atspi.ROLE_COMBO_BOX:
+                if (parent.name == "Subtitle track" and in_popup == popup
+                        and parent.getState().contains(atspi.STATE_SENSITIVE)):
+                    return True
+                break
+            in_popup |= parent.name == "GtkTreePopover"
+            parent = parent.parent
+    return False
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
 parser.add_argument("--private-bus-child", action="store_true", help=argparse.SUPPRESS)
@@ -68,10 +97,15 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-palette-") as temporary:
             node=pending.pop();found.append(node)
             try:pending.extend(node[i] for i in range(min(node.childCount,100)))
             except Exception:pass
-        return [node for node in found if node.get_process_id()==process.pid]
+        return [node for node in found if node is not None and node.get_process_id()==process.pid]
     def key(*keys):subprocess.run(["xdotool","key","--clearmodifiers",*keys],check=True)
     def focused(role):
         return any(n.getRole()==role and n.getState().contains(pyatspi.STATE_FOCUSED) for n in nodes())
+    def subtitle_focus():
+        if focused(pyatspi.ROLE_TOGGLE_BUTTON):
+            return "toggle"
+        if gtk46_subtitle_focus(nodes(), pyatspi, False):
+            return "gtk46"
     def focus(title):
         window=wait(lambda:windows(title))[0]
         subprocess.run(["xdotool","windowfocus","--sync",window],check=True)
@@ -106,11 +140,20 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-palette-") as temporary:
         key("ctrl+p");wait(lambda:value("PlaybackStatus")=="Playing")
         key("ctrl+p");wait(lambda:value("PlaybackStatus")=="Paused")
         # Move from subtitle delay through Load subtitles to the track selector.
+        wait(lambda: {"Audio track", "Subtitle track"}.issubset(
+            {n.name for n in nodes() if n.getRole() == pyatspi.ROLE_COMBO_BOX}))
         key("alt+d","shift+Tab","shift+Tab")
-        wait(lambda:focused(pyatspi.ROLE_TOGGLE_BUTTON))
-        key("alt+Down");wait(lambda:not focused(pyatspi.ROLE_TOGGLE_BUTTON))
-        key("ctrl+p","ctrl+o","ctrl+l","Escape")
-        wait(lambda:focused(pyatspi.ROLE_TOGGLE_BUTTON))
+        selector = wait(subtitle_focus)
+        key("alt+Down")
+        if selector == "toggle":
+            wait(lambda: not focused(pyatspi.ROLE_TOGGLE_BUTTON))
+        else:
+            wait(lambda: gtk46_subtitle_focus(nodes(), pyatspi, True))
+        key("ctrl+p","ctrl+o","ctrl+l")
+        if selector == "gtk46":
+            wait(lambda: gtk46_subtitle_focus(nodes(), pyatspi, True))
+        key("Escape")
+        wait(lambda: subtitle_focus() == selector)
         assert not windows("^Open (network )?video$") and value("PlaybackStatus")=="Paused"
         key("ctrl+l");focus("^Open network video$");key("ctrl+p","Escape")
         wait(lambda:not windows("^Open network video$"));assert value("PlaybackStatus")=="Paused"

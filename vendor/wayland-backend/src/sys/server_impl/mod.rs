@@ -1036,18 +1036,21 @@ impl<D: 'static> ErasedState for State<D> {
     }
 
     fn with_all_clients(&self, f: &mut dyn FnMut(ClientId)) {
-        let mut client_list = unsafe {
-            ffi_dispatch!(wayland_server_handle(), wl_display_get_client_list, self.display)
-        };
+        // SAFETY: The backend lock keeps this circular list stable. Start
+        // after the sentinel and convert only client links, once each.
         unsafe {
-            while (*client_list).next != client_list {
-                let client =
-                    ffi_dispatch!(wayland_server_handle(), wl_client_from_link, client_list);
+            let head = ffi_dispatch!(
+                wayland_server_handle(),
+                wl_display_get_client_list,
+                self.display
+            );
+            let mut link = (*head).next;
+            while link != head {
+                let client = ffi_dispatch!(wayland_server_handle(), wl_client_from_link, link);
                 if let Some(id) = client_id_from_ptr(client) {
                     f(ClientId { id })
                 }
-
-                client_list = (*client_list).next;
+                link = (*link).next;
             }
         }
     }

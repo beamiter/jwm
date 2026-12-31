@@ -18,6 +18,7 @@ import tempfile
 import time
 
 from fixtures.daemon_native_log import NativeLogEvidence
+from fixtures.xvfb import desktop_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -118,14 +119,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="jwm-daemon-case-") as directory:
         work = Path(directory)
         result["private_directory"] = str(work)
-        env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11", NO_AT_BRIDGE="1")
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "JWM_SOCKET", "JWM_DAEMON_PID",
-                    "JWM_RESTARTING", "JWM_RESTART_STATE", "JWM_DESKTOP_SHELL", "JWM_DESKTOP_SHELL_BACKEND", "JWM_BAR_LAYOUT"):
-            env.pop(key, None)
-        for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
-                          ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"), ("XDG_RUNTIME_DIR", "runtime"), ("XDG_PICTURES_DIR", "pictures")):
-            (work / name).mkdir(mode=0o700)
-            env[key] = str(work / name)
+        env = dict(desktop_environment(work, file_logs=True),
+                   LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11", NO_AT_BRIDGE="1")
         env["JWM_BACKEND"] = "x11rb"
         env["JWM_BINARY"] = str(binaries["jwm"])
         env["JWM_SHELL_BIN"] = str(binaries["host"])
@@ -263,7 +258,8 @@ def main():
             result["managed_child_stderr_fd"] = os.readlink(f"/proc/{wm_pid}/fd/2")
             assert digest(f"/proc/{wm_pid}/exe") == result["binaries"]["jwm"]["sha256"]
             assert digest(f'/proc/{before["host"]["pid"]}/exe') == result["binaries"]["host"]["sha256"]
-            native_logs = NativeLogEvidence(wm_pid, wm_identity, binaries["jwm"], identity, started_at)
+            native_logs = NativeLogEvidence(wm_pid, wm_identity, binaries["jwm"], identity, started_at,
+                                            directories={Path(env["JWM_LOG_DIR"])})
             native_logs.discover()
             record("final daemon owns final JWM; backend comes only from environment, no CLI backend")
 

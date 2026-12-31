@@ -6,6 +6,28 @@ License: MIT, preserved in LICENSE.txt. Package version is unchanged. This tree 
 
 `JWM_BACKPORT.patch` is the complete difference from the base revision (`git diff d33a9c98..` of the vendored tree, excluding these two notes). Applying it to a pristine checkout of the base reproduces this directory.
 
+## Applying sub-surface geometry with the parent
+
+The local compositor changes keep pending positions and stacking order on
+the parent. A parent commit captures the requested layout. The transaction
+applies it before post-commit hooks and hit testing, including when the
+child commits buffers independently. Repeated requests for the same layout
+leave the scene idle. A queued layout holds weak references to both the
+surface and its role so a destroyed role cannot move its replacement.
+
+`SurfaceData::subsurface_layout_changed` lets JWM request a frame when the
+parent applied a layout change without new buffers or damage. Releasing the
+role or destroying its surface detaches the child immediately. The default
+`CompositorHandler::subsurface_removed` hook lets a compositor repaint that
+removal without waiting for another commit.
+
+`under_from_surface_tree` stops at the first input hit, including when the
+parent sits above some children. A lower child remains eligible through a
+hole in the parent's input region.
+
+See JWM's `src/backend/wayland_udev/subsurface_tests.rs` for protocol tests
+of input routing, repaint timing, blocked commits and role reuse.
+
 ## Synchronizing imported primary planes
 
 The renderer exposes a Wayland buffer's acquire point so JWM can check
@@ -179,6 +201,18 @@ Wayland callback or the history picker outside X11 event dispatch.
 The isolated X server regression is
 `xwm_history_reads_external_copies_without_taking_the_selection` in
 `src/backend/wayland_udev/lifecycle_tests.rs` in the root repository.
+
+During an incremental X11-to-Wayland selection transfer, reading a data
+chunk leaves the property in place. The writable source deletes it once
+the receiving pipe has consumed the chunk, then flushes that acknowledgment
+without waiting for an unrelated X event. The initial INCR marker and
+the empty terminator are acknowledged on receipt. A disabled source
+holds no strong loop handle. When retiring an idle INCR source, restore
+its poll registration immediately before removal because calloop 0.14
+always unregisters on removal. JWM calls `X11Wm::cancel_selection_transfers`
+on disconnect, replacement and shutdown so an interrupted transfer cannot
+keep the display lock and socket alive. Transfer diagnostics report the
+buffered byte count without printing clipboard contents.
 
 XWayland display allocation lets bind reject occupied filesystem sockets.
 X servers using `-displayfd` can be live without a traditional lockfile.

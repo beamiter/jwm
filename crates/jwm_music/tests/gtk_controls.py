@@ -4,13 +4,20 @@ import subprocess
 
 import pyatspi
 from gi.repository import GLib
+from gtk_music_visibility import gtk46_target
 
 
 BUTTON_ROLES = ("push button", "toggle button", "radio button", "check box", "menu button")
 
 
-def _showing_button(node):
-    return node.getRoleName() in BUTTON_ROLES and node.getState().contains(pyatspi.STATE_SHOWING)
+def _showing_button(node, pid):
+    if node.getRoleName() not in BUTTON_ROLES:
+        return False
+    state = node.getState()
+    return state.contains(pyatspi.STATE_SHOWING) or (
+        state.contains(pyatspi.STATE_FOCUSABLE)
+        and gtk46_target(node, pid, pyatspi, allow_popover=True) is not None
+    )
 
 
 def _children(node):
@@ -27,15 +34,17 @@ def _invoke(node):
 
 def activate_button(name, nodes, wait, pid):
     node = wait(
-        lambda: next((node for node in nodes() if node.name == name and _showing_button(node)), None)
+        lambda: next((node for node in nodes() if node.name == name and _showing_button(node, pid)), None)
     )
     if _invoke(node):
         return
     # GTK can expose the GtkMenuButton wrapper and its actionable toggle separately.
     for child in _children(node):
-        if _showing_button(child) and _invoke(child):
+        if _showing_button(child, pid) and _invoke(child):
             return
 
+    if not node.getState().contains(pyatspi.STATE_SHOWING):
+        raise AssertionError(f"{name} must acknowledge a real AT-SPI button action on GTK 4.6")
     bounds = node.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
     assert bounds.x >= 0 and bounds.y >= 0 and bounds.width > 0 and bounds.height > 0, (name, bounds)
     window = subprocess.check_output(

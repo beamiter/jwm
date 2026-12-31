@@ -1,6 +1,7 @@
 // render_frame and rendering helpers for the Wayland udev compositor
 use super::expose::window_shader_opacity;
 use super::minimized_thumbnail::MinimizedRenderSource;
+use super::postprocess::PostprocessPass;
 #[allow(unused_imports)]
 use super::*;
 use crate::backend::compositor_common::attention::{
@@ -1434,37 +1435,45 @@ mod tests {
 
     #[test]
     fn final_brightness_runs_after_system_ui_and_before_recording_chrome() {
-        // Needles are assembled at runtime so this cannot match its own text.
-        // Avoid `body_of(render_frame)`: the signature's type path contains `{`.
-        let source = include_str!("render.rs");
-        let system_ui = format!(
-            "self.{}(gl, &projection, tail_draws_linear);",
-            "render_system_ui"
-        );
-        let final_brightness = format!("self.{}(gl, &projection);", "apply_final_brightness");
-        let screenshot = format!("// 19. {} capture", "Screenshot");
-        let recording = format!("// 21. {} capture", "Recording");
-        let mid = format!(
-            "// Idle dim / user brightness is applied after toast/OSD/{}.",
-            "system UI"
+        let frame = body_of(
+            include_str!("render.rs"),
+            &format!("pub(crate) fn render_{}(", "frame"),
         );
         let at = |needle: &str| {
-            source
+            frame
                 .find(needle)
-                .unwrap_or_else(|| panic!("render.rs must contain `{needle}`"))
+                .unwrap_or_else(|| panic!("render_frame must contain `{needle}`"))
         };
-        let system_ui_at = at(&system_ui);
-        let final_at = at(&final_brightness);
-        let screenshot_at = at(&screenshot);
-        let recording_at = at(&recording);
+        let system_ui = at("self.render_system_ui(gl, &projection, tail_draws_linear);");
+        let linear_dim = at("self.apply_final_brightness_linear(gl, &projection);");
+        let encoded_dim = at("self.apply_final_brightness(gl, &projection);");
+        let screenshot = at("self.capture_pending_screenshots(gl);");
+        let recording = at("self.recording.capture_frame(");
+        let indicator = at("self.render_recording_indicator(gl, &projection, tail_draws_linear);");
         assert!(
-            system_ui_at < final_at && final_at < screenshot_at && screenshot_at < recording_at,
-            "idle dim must cover system UI; screenshots must read after dim and before REC chrome"
+            system_ui < linear_dim
+                && linear_dim < encoded_dim
+                && encoded_dim < screenshot
+                && screenshot < recording
+                && recording < indicator,
+            "idle dim must cover system UI and precede screenshot and recording readbacks and REC chrome"
         );
-        assert!(
-            at(&mid) < final_at,
-            "mid-frame brightness=1.0 comment must precede the final multiply"
+
+        // Every mid-frame pass, including colors applied over the UI,
+        // shares this shader setup. Only the final multiply may dim it.
+        let last_filter = frame
+            .rfind("self.render_postprocess(")
+            .expect("filter pass");
+        assert!(system_ui < last_filter && last_filter < linear_dim);
+        let pass = compact(body_of(
+            include_str!("postprocess.rs"),
+            "fn render_postprocess(",
+        ));
+        assert_eq!(
+            pass.matches("self.postprocess_uniforms.brightness").count(),
+            1
         );
+        assert!(pass.contains("gl.Uniform1f(self.postprocess_uniforms.brightness,1.0);"));
     }
 
     #[test]
@@ -3027,7 +3036,7 @@ impl WaylandCompositor {
     // delivery tone-map plan applied between the gamut matrix and the OETF;
     // `OutputToneMapPlan::IDENTITY` reproduces the legacy encode bit for bit.
     // Blending is disabled.
-    fn dispatch_scene_linear_encode_pass(
+    pub(super) fn dispatch_scene_linear_encode_pass(
         &self,
         gl: &ffi::Gles2,
         projection: &[f32; 16],
@@ -5595,114 +5604,33 @@ impl WaylandCompositor {
         // =================================================================
         // 18. Post-processing
         // =================================================================
-        // Common-linear-aware: the filters are authored on encoded sRGB, so
-        // the source copy is always encoded. On deferred routes the linear
-        // target is encoded into the (8-bit) postprocess copy — a raw blit
-        // would store linear light in 8 bits, which bands in the shadows —
-        // and the result is decoded back into the linear target, which stays
-        // bound for later passes.
-        if self.postprocess_active {
-            debug_assert_eq!(
-                tail_domain::TailOverlayClass::Postprocess.domain(),
-                tail_domain::TailOverlayDomain::CommonLinearAware
+        let filter_after_chrome = self.postprocess_active && self.filter_after_chrome();
+        if self.postprocess_active && !filter_after_chrome {
+            self.render_postprocess(
+                gl,
+                &projection,
+                tail_draws_linear,
+                PostprocessPass::Combined,
             );
-            let postprocess_target = if tail_draws_linear {
-                use crate::backend::wayland_udev::color_pipeline::{IDENTITY_CTM, TransferKind};
-                let srgb = TransferKind::Srgb;
-                self.dispatch_scene_linear_encode_pass(
+        } else if filter_after_chrome && self.magnifier_enabled {
+            // Keep the lens behind clickable chrome. Only its bounding box
+            // needs a separate copy and draw. Include the two-pixel rim and a
+            // sampling margin. Zoom is always >= 1, so the same box contains
+            // both source and destination texels.
+            let radius = self.magnifier_radius.ceil() as i32 + 4;
+            let edge = 2 * radius as u32 + 1;
+            let left = (self.mouse_x.floor() as i32).saturating_sub(radius);
+            let top = (self.mouse_y.floor() as i32).saturating_sub(radius);
+            if let Some(bounds) =
+                overview_monitor_scissor((left, top, edge, edge), self.screen_w, self.screen_h)
+            {
+                let _clip = WindowClip::enter(gl, bounds, None);
+                self.render_postprocess(
                     gl,
                     &projection,
-                    self.postprocess_fbo,
-                    srgb.shader_id(),
-                    srgb.gamma_for_shader(),
-                    IDENTITY_CTM,
-                    crate::backend::wayland_udev::color_pipeline::OutputToneMapPlan::IDENTITY,
-                    None,
+                    tail_draws_linear,
+                    PostprocessPass::LensOnly,
                 );
-                self.linear_fbo
-            } else {
-                self.blit_fbo(
-                    gl,
-                    self.output_fbo,
-                    self.postprocess_fbo,
-                    self.screen_w,
-                    self.screen_h,
-                );
-                self.output_fbo
-            };
-
-            unsafe {
-                // Bind the frame's current target for the post-processed result
-                gl.BindFramebuffer(ffi::FRAMEBUFFER, postprocess_target);
-                gl.Viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
-                gl.Clear(ffi::COLOR_BUFFER_BIT);
-
-                gl.UseProgram(self.postprocess_program);
-                self.set_projection_uniform(gl, self.postprocess_uniforms.projection, &projection);
-                self.set_rect_uniform(
-                    gl,
-                    self.postprocess_uniforms.rect,
-                    0.0,
-                    0.0,
-                    self.screen_w as f32,
-                    self.screen_h as f32,
-                );
-                gl.Uniform1i(self.postprocess_uniforms.texture, 0);
-                gl.Uniform1f(self.postprocess_uniforms.color_temp, self.color_temperature);
-                gl.Uniform1f(self.postprocess_uniforms.saturation, self.saturation);
-                // Idle dim / user brightness is applied after toast/OSD/system UI.
-                gl.Uniform1f(self.postprocess_uniforms.brightness, 1.0);
-                gl.Uniform1f(self.postprocess_uniforms.contrast, self.contrast);
-                gl.Uniform1i(
-                    self.postprocess_uniforms.invert,
-                    if self.invert_colors { 1 } else { 0 },
-                );
-                gl.Uniform1i(
-                    self.postprocess_uniforms.grayscale,
-                    if self.grayscale { 1 } else { 0 },
-                );
-                gl.Uniform1i(
-                    self.postprocess_uniforms.magnifier_enabled,
-                    if self.magnifier_enabled { 1 } else { 0 },
-                );
-                if self.magnifier_enabled {
-                    let cx = self.mouse_x / self.screen_w as f32;
-                    let cy = self.mouse_y / self.screen_h as f32;
-                    gl.Uniform2f(self.postprocess_uniforms.magnifier_center, cx, 1.0 - cy);
-                    gl.Uniform1f(
-                        self.postprocess_uniforms.magnifier_radius,
-                        self.magnifier_radius,
-                    );
-                    gl.Uniform1f(
-                        self.postprocess_uniforms.magnifier_zoom,
-                        self.magnifier_zoom,
-                    );
-                }
-                gl.Uniform1i(
-                    self.postprocess_uniforms.colorblind_mode,
-                    self.colorblind_mode,
-                );
-                gl.Uniform1i(
-                    self.postprocess_uniforms.hdr_enabled,
-                    if self.hdr_enabled { 1 } else { 0 },
-                );
-                gl.Uniform1f(self.postprocess_uniforms.hdr_peak_nits, self.hdr_peak_nits);
-                gl.Uniform1i(
-                    self.postprocess_uniforms.tone_mapping_method,
-                    self.tone_mapping_method,
-                );
-                gl.Uniform1i(
-                    self.postprocess_uniforms.scene_linear,
-                    i32::from(tail_draws_linear),
-                );
-
-                gl.ActiveTexture(ffi::TEXTURE0);
-                gl.BindTexture(ffi::TEXTURE_2D, self.postprocess_texture);
-                gl.BindVertexArray(self.quad_vao);
-                self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
-
-                gl.BindVertexArray(0);
-                gl.UseProgram(0);
             }
         }
 
@@ -5711,7 +5639,7 @@ impl WaylandCompositor {
         // =================================================================
         // 18a. Debug HUD, toasts, OSD and system UI (common-linear-aware)
         // =================================================================
-        // Toast cards sit above clients and the postprocess filters but under
+        // Toast cards sit above clients and the magnifier but under
         // the cursor and the modal system UI (its scrim dims them; the lock
         // screen hides them). They draw into the frame's current target, so a
         // volume key or a notification no longer drops an HDR frame onto the
@@ -5791,6 +5719,17 @@ impl WaylandCompositor {
             }
         }
 
+        if filter_after_chrome {
+            // On the linear route, transform the fully blended panel in
+            // encoded sRGB once. Keep external elements and output transforms
+            // in their existing stages on both delivery routes.
+            self.render_postprocess(
+                gl,
+                &projection,
+                tail_draws_linear,
+                PostprocessPass::ColorsOnly,
+            );
+        }
         self.frame_profiler.zone_end();
 
         // =================================================================
@@ -8121,7 +8060,6 @@ impl WaylandCompositor {
                 unsafe { gl.DeleteTextures(1, &texture) };
             }
         }
-        let mut landed = false;
         for (path, data) in self.system_ui_row_icon_cache.drain_completed() {
             let uploaded = if data.rgba.is_empty() || data.width == 0 || data.height == 0 {
                 None
@@ -8157,15 +8095,14 @@ impl WaylandCompositor {
             };
             match uploaded {
                 Some(texture) => {
-                    // An insert past the cache cap evicts the coldest
-                    // texture. When that was a visible row's icon, the row's
-                    // generic glyph belongs in its text again — re-rasterize.
-                    if let Some(evicted) = self.system_ui_row_icon_cache.eviction_candidate(&path)
-                        && let Some(icons) = self.system_ui_row_icons.as_deref()
-                        && icons.iter().flatten().any(|band| band.as_str() == evicted)
-                    {
-                        self.sysui_text_dirty = true;
-                    }
+                    let change = panel_text::icon_change(
+                        self.system_ui.as_deref(),
+                        self.system_ui_row_icons.as_deref(),
+                        &path,
+                        self.system_ui_row_icon_cache.eviction_candidate(&path),
+                    );
+                    self.needs_render |= change.redraw;
+                    self.sysui_text_dirty |= change.text;
                     if let Some((evicted, _, _)) = self
                         .system_ui_row_icon_cache
                         .insert_texture(path, (texture, data.width, data.height))
@@ -8173,17 +8110,9 @@ impl WaylandCompositor {
                     {
                         unsafe { gl.DeleteTextures(1, &evicted) };
                     }
-                    landed = true;
                 }
                 None => self.system_ui_row_icon_cache.mark_missed(&path),
             }
-        }
-        // A landed icon changes the frame twice over: the icon itself, and
-        // its row's text, which now drops the generic glyph the slot no
-        // longer needs — hence the re-rasterization alongside the redraw.
-        if landed {
-            self.needs_render = true;
-            self.sysui_text_dirty = true;
         }
     }
 

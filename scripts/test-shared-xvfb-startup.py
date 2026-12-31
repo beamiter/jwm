@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fixtures.xvfb import start_xvfb
+from fixtures.xvfb import desktop_environment, start_xvfb
 
 spec = importlib.util.spec_from_file_location(
     "shared_shell_x11", Path(__file__).with_name("test-shared-sidebar-shell-x11.py")
@@ -36,6 +36,28 @@ sys.stdin.buffer.read()
 
 
 class DisplayfdEvidenceTests(unittest.TestCase):
+    def test_nested_desktop_paths_and_input_are_private(self):
+        host = {"HOME": "/login", "XDG_CURRENT_DESKTOP": "jwm", "DISPLAY": ":81",
+                "WAYLAND_DISPLAY": "wayland-7", "WAYLAND_SOCKET": "7",
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/login/bus",
+                "XDG_RUNTIME_DIR": "/login/runtime", "JWM_SOCKET": "/login/ipc",
+                "JWM_X11_GESTURE_FALLBACK": "1", "JWM_LOG_DIR": "/login/log",
+                "LD_LIBRARY_PATH": "/private/mesa", "PATH": "/usr/bin"}
+        with patch.dict(os.environ, host, clear=True):
+            env = desktop_environment(self.evidence)
+            self.assertEqual(dict(os.environ), host)
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_CURRENT_DESKTOP",
+                    "DBUS_SESSION_BUS_ADDRESS", "JWM_SOCKET"):
+            self.assertNotIn(key, env)
+        self.assertEqual(env["JWM_X11_GESTURE_FALLBACK"], "0")
+        self.assertEqual(env["JWM_LOG_DIR"], "")
+        self.assertEqual(env["LD_LIBRARY_PATH"], host["LD_LIBRARY_PATH"])
+        for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                    "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_PICTURES_DIR"):
+            path = Path(env[key])
+            self.assertEqual(path.parent, self.evidence)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
     def test_nested_display_waits_for_the_newline_and_preserves_screen_size(self):
         original_read = os.read
         for size, expected in [((), "1280x800x24"), ((1600, 900), "1600x900x24")]:

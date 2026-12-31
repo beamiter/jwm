@@ -9,7 +9,7 @@ use crate::backend::api::{
     CalculatorVisual, ClockAnswer, LauncherScope, MeetingAction, MoveDirection, PickerDetail,
     PinMove,
 };
-use crate::jwm::features::launcher::{AgentEntry, CalculationDetails, window_heading};
+use crate::jwm::features::launcher::{CalculationDetails, window_heading};
 use crate::jwm::features::launcher::{QueryMode, format_conversion, format_result};
 use crate::jwm::features::search_terms::{directional_control, pop_grapheme};
 use crate::jwm::features::window_query::WindowFlags;
@@ -291,12 +291,12 @@ fn command(
     Some(LauncherInline::Command(argv))
 }
 
-/// The old provider remains alive during the refresh so the selected
-/// identity can be compared without formatting a command for every row.
+/// Preserve the highlighted identity across background updates. The catalog
+/// has a compound key, while the session registry has a single stable ID.
 pub(super) enum RefreshSource<'a> {
     Edit,
     Catalog(&'a [LaunchEntry]),
-    Sessions(&'a [AgentEntry]),
+    Sessions(Option<&'a str>),
     // Existing row indices remain stable when an entry changes in place.
     Windows,
     Controls,
@@ -1134,9 +1134,9 @@ impl SystemUiState {
                     }
                     (
                         RefreshSource::Sessions(old),
-                        Some(LauncherRow::Session(before)),
+                        Some(LauncherRow::Session(_)),
                         LauncherRow::Session(after),
-                    ) => old[before].session_id == sessions[after].session_id,
+                    ) => *old == Some(sessions[after].session_id.as_str()),
                     _ => previous == Some(*row),
                 })
                 .unwrap_or(usize::MAX);

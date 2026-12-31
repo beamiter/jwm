@@ -9,7 +9,9 @@
 //! the ordering, and the "which directory" decision are unit tested without
 //! touching the user's pictures.
 
+use super::search_terms::{Term, TextTerm, lowercase_key};
 use crate::backend::compositor_common::sky_catalog;
+use smallvec::SmallVec;
 use std::path::{Path, PathBuf};
 
 pub use crate::backend::compositor_common::wallpaper::expand_home;
@@ -1052,46 +1054,59 @@ fn select_wallpapers_counted(
     (files.into_iter().map(|(_, path)| path).collect(), images)
 }
 
-/// Search both the filename/path and the human-readable effect name. Tokens
-/// are normalized once per query; a multiword search can match in any order.
-pub(crate) fn matches_query(key: &str, label: &str, words: &[&str]) -> bool {
-    use super::search_terms::lowercase_key;
-    if let Some(id) = key.strip_prefix(sky_catalog::PREFIX) {
-        if words.is_empty() {
-            return false;
+/// Classify the normalized words once per edit across the wallpaper,
+/// music and video catalogs. All words are literal and can match in any order.
+pub(super) struct LibraryQuery<'a> {
+    words: SmallVec<[TextTerm<'a, ()>; 3]>,
+}
+
+impl<'a> LibraryQuery<'a> {
+    pub(super) fn new(words: impl IntoIterator<Item = &'a str>) -> Self {
+        let words = words
+            .into_iter()
+            .map(|value| {
+                TextTerm::new(Term {
+                    field: None,
+                    value,
+                    excluded: false,
+                    quoted: false,
+                })
+            })
+            .collect();
+        Self { words }
+    }
+
+    pub(super) fn matches(&self, key: &str, label: &str) -> bool {
+        if let Some(id) = key.strip_prefix(sky_catalog::PREFIX) {
+            if self.words.is_empty() {
+                return false;
+            }
+            let folded = lowercase_key(label);
+            let compact = folded.replace(' ', "");
+            return self.words.iter().all(|term| {
+                let word = term.value();
+                id.get(..word.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
+                    || folded.contains(word)
+                    || compact.contains(word)
+                    || ("星座".contains(word) && folded.contains("constellation"))
+            });
         }
-        let folded = lowercase_key(label);
-        let compact = folded.replace(' ', "");
-        return words.iter().all(|word| {
-            id.get(..word.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
-                || folded.contains(word)
-                || compact.contains(word)
-                || ("星座".contains(word) && folded.contains("constellation"))
-        });
+        let aliases = match key {
+            "jwm-effect:galaxy" => "银河系",
+            "jwm-wallpaper:guide" => "星图 引导",
+            _ => "",
+        };
+        // A raw byte hit such as "cafe" in "cafe" + acute can disappear
+        // after composition. Apply the same rules to paths and labels.
+        let mut folded_key = None;
+        let mut folded_label = None;
+        self.words.iter().all(|term| {
+            term.contains(key, &mut folded_key)
+                || aliases.contains(term.value())
+                || term.contains(label, &mut folded_label)
+        })
     }
-    // Lowercase and non-cased paths often match directly. Only normalize
-    // the display label when the path cannot satisfy a token on its own.
-    let aliases = match key {
-        "jwm-effect:galaxy" => "银河系",
-        "jwm-wallpaper:guide" => "星图 引导",
-        _ => "",
-    };
-    if words
-        .iter()
-        .all(|word| key.contains(word) || aliases.contains(word))
-    {
-        return true;
-    }
-    let key = lowercase_key(key);
-    let mut folded_label = None;
-    words.iter().all(|word| {
-        key.contains(word)
-            || aliases.contains(word)
-            || folded_label
-                .get_or_insert_with(|| lowercase_key(label))
-                .contains(word)
-    })
 }
 
 /// Case-insensitive name a wallpaper is ordered by.
@@ -1145,6 +1160,29 @@ pub fn picker_row(path: &Path, current: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches_query(key: &str, label: &str, words: &[&str]) -> bool {
+        LibraryQuery::new(words.iter().copied()).matches(key, label)
+    }
+
+    #[test]
+    fn library_queries_use_canonical_spelling_across_paths_and_labels() {
+        for key in ["/music/café/intro.flac", "/music/cafe\u{301}/intro.flac"] {
+            for label in ["曲目 Live", "曲目 LIVE"] {
+                assert!(!matches_query(key, label, &["cafe"]));
+                assert!(!matches_query(key, label, &["cafe", "live"]));
+                assert!(matches_query(
+                    key,
+                    label,
+                    &["café", "曲目", "live", "intro"]
+                ));
+                assert!(!matches_query(key, label, &["café", "demo"]));
+            }
+        }
+        // Punctuation remains part of the filename, including a leading
+        // minus and field-like text understood by other shell pickers.
+        assert!(matches_query("/music/-app:Test.flac", "", &["-app:test"]));
+    }
 
     #[test]
     fn library_rows_disambiguate_only_duplicate_names_without_changing_identity() {

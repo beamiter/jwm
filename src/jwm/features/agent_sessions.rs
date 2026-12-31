@@ -4,7 +4,7 @@ use crate::{Jwm, backend::api::Backend, jwm::types::WMArgEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     time::{Duration, Instant},
 };
 
@@ -91,6 +91,13 @@ struct Reveal {
     #[serde(skip)]
     started: Instant,
 }
+/// Live placement for a managed application window, keyed by its WM lifetime.
+pub(crate) struct AgentWindow {
+    pub monitor_token: Option<String>,
+    pub monitor: Option<i32>,
+    pub tag_mask: u32,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct AgentSessions {
     entries: BTreeMap<String, Entry>,
@@ -379,25 +386,36 @@ impl AgentSessions {
         }
         json!({"protocol_version":1,"revision":self.revision,"running":running,"waiting":waiting,"unknown":unknown,"total":running+waiting+unknown+completed+failed,"completed":completed,"failed":failed,"disconnected":disconnected,"available":true})
     }
-    pub(crate) fn snapshot(&self, context: &Value) -> Value {
+    pub(crate) fn snapshot(
+        &self,
+        wm_instance_id: &str,
+        windows: impl Iterator<Item = (String, AgentWindow)>,
+    ) -> Value {
+        // An empty registry is common when opening the application launcher.
+        // Keep the window iterator lazy in that case. Multiple panes may
+        // share a window, so lookups never consume a location.
+        let windows: HashMap<_, _> = if self.entries.is_empty() {
+            HashMap::new()
+        } else {
+            windows.collect()
+        };
         let now = Instant::now();
         let sessions = self
             .entries
             .values()
             .map(|entry| {
                 let mut value = json!(entry.session);
-                let digest=jwm_eva_core::protocol::digest(&json!({"session_id":entry.session.session_id,"host_incarnation":entry.session.host_incarnation}));
-                value["session_ref"]=json!(format!("s{}",&digest[..31]));
+                let digest = jwm_eva_core::protocol::digest(&json!({
+                    "session_id": entry.session.session_id,
+                    "host_incarnation": entry.session.host_incarnation
+                }));
+                value["session_ref"] = json!(format!("s{}", &digest[..31]));
                 value["association_token"] = json!(entry.session.association_token());
-                let window = context["windows"].as_array().and_then(|windows| {
-                    windows
-                        .iter()
-                        .find(|w| w["target_token"] == entry.session.window_token)
-                });
+                let window = windows.get(&entry.session.window_token);
                 if let Some(window) = window {
-                    value["monitor_token"] = window["monitor_token"].clone();
-                    value["tag_mask"] = window["tag_mask"].clone();
-                    value["monitor"]=context["monitors"].as_array().and_then(|monitors|monitors.iter().find(|m|m["monitor_token"]==window["monitor_token"])).map(|m|m["num"].clone()).unwrap_or(Value::Null);
+                    value["monitor_token"] = json!(window.monitor_token);
+                    value["tag_mask"] = json!(window.tag_mask);
+                    value["monitor"] = json!(window.monitor);
                 }
                 if window.is_none() || now.saturating_duration_since(entry.seen) > LEASE {
                     value["status"] = json!("disconnected");
@@ -406,7 +424,14 @@ impl AgentSessions {
                 value
             })
             .collect::<Vec<_>>();
-        json!({"protocol_version":1,"wm_instance_id":context["wm_instance_id"],"revision":self.revision,"sessions":sessions,"provider_owns_lifecycle":true})
+        let mut snapshot = json!({
+            "protocol_version": 1,
+            "wm_instance_id": wm_instance_id,
+            "revision": self.revision,
+            "provider_owns_lifecycle": true
+        });
+        snapshot["sessions"] = Value::Array(sessions);
+        snapshot
     }
 }
 impl Jwm {
@@ -434,9 +459,11 @@ impl Jwm {
         if !self.features.system_ui.is_launcher() {
             self.app_launcher(backend, &WMArgEnum::Int(0))
                 .map_err(|error| error.to_string())?;
+        } else {
+            // A newly opened launcher already took the current snapshot.
+            let snapshot = self.agent_sessions_snapshot();
+            self.features.system_ui.set_agent_sessions(&snapshot);
         }
-        let snapshot = self.agent_sessions_snapshot();
-        self.features.system_ui.set_agent_sessions(&snapshot);
         self.features.system_ui.show_agent_sessions();
         self.mark_system_ui_dirty();
         Ok(())
@@ -578,10 +605,6 @@ impl Jwm {
             }
         }
         true
-    }
-    pub(crate) fn agent_sessions_snapshot(&mut self) -> Value {
-        let context = self.eva_execution_context();
-        self.features.agent_sessions.snapshot(&context)
     }
     fn publish_agent_sessions(&mut self) -> Value {
         let snapshot = self.agent_sessions_snapshot();
@@ -807,6 +830,75 @@ mod tests {
         }
     }
     #[test]
+    fn an_empty_snapshot_never_walks_the_desktop() {
+        let registry = AgentSessions::default();
+        let snapshot = registry.snapshot("wm", std::iter::from_fn(|| panic!("enumerated windows")));
+        assert_eq!(
+            snapshot,
+            json!({
+                "protocol_version": 1, "wm_instance_id": "wm", "revision": 0,
+                "provider_owns_lifecycle": true, "sessions": []
+            })
+        );
+    }
+
+    #[test]
+    fn shared_panes_follow_live_placement_but_never_a_recycled_window() {
+        use crate::{
+            backend::common_define::WindowId,
+            core::models::WMClient,
+            jwm::monitor::test_support::{DisplaySpyBackend, output},
+        };
+        let mut backend = DisplaySpyBackend::new(vec![output(1, 0, 0, 1920, 1080)]);
+        let mut wm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let mon = wm.state.sel_mon.unwrap();
+        let mut client = WMClient::new(WindowId::from_raw(121));
+        client.mon = Some(mon);
+        client.state.tags = 5;
+        let key = wm.insert_client(client.clone());
+        let token = wm.eva_window_token(key);
+        for pane in ["two", "one"] {
+            let mut row = session();
+            row.pane_id = pane.into();
+            row.session_id = format!("session-{pane}");
+            row.window_token.clone_from(&token);
+            wm.features
+                .agent_sessions
+                .register(row, Instant::now())
+                .unwrap();
+        }
+        let context = wm.eva_execution_context();
+        let current = wm.agent_sessions_snapshot();
+        assert_eq!(current["wm_instance_id"], context["wm_instance_id"]);
+        assert_eq!(current["sessions"], context["agent_sessions"]);
+        let sessions = current["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["pane_id"], "one");
+        for row in sessions {
+            assert_eq!(row["monitor_token"], context["windows"][0]["monitor_token"]);
+            assert_eq!(row["monitor"], context["monitors"][0]["num"]);
+            assert_eq!(row["tag_mask"], 5);
+            assert_eq!(row["status"], "waiting");
+        }
+        wm.state.clients[key].mon = None;
+        wm.state.clients[key].state.tags = 2;
+        let detached = wm.agent_sessions_snapshot();
+        assert_eq!(detached["sessions"][0]["tag_mask"], 2);
+        assert_eq!(detached["sessions"][0]["can_reveal"], true);
+        assert!(detached["sessions"][0]["monitor"].is_null());
+        assert!(detached["sessions"][0]["monitor_token"].is_null());
+        wm.state.clients.remove(key);
+        let replacement = wm.insert_client(client);
+        assert_ne!(wm.eva_window_token(replacement), token);
+        let stale = wm.agent_sessions_snapshot();
+        for row in stale["sessions"].as_array().unwrap() {
+            assert_eq!(row["status"], "disconnected");
+            assert_eq!(row["can_reveal"], false);
+            assert!(row.get("tag_mask").is_none());
+        }
+    }
+
+    #[test]
     fn live_owner_revision_and_lease_prevent_reused_targets() {
         let now = Instant::now();
         let mut registry = AgentSessions::default();
@@ -842,9 +934,17 @@ mod tests {
         let mut registry = AgentSessions::default();
         registry.register(original.clone(), now).unwrap();
         let old = original.association_token();
-        let advertised = registry.snapshot(&json!({
-            "windows": [{"target_token": original.window_token}],
-        }));
+        let advertised = registry.snapshot(
+            "wm",
+            std::iter::once((
+                original.window_token.clone(),
+                AgentWindow {
+                    monitor_token: None,
+                    monitor: None,
+                    tag_mask: 1,
+                },
+            )),
+        );
         let preview = super::super::launcher::AgentEntry::from_snapshot(&advertised);
         assert_eq!(preview[0].association_token.as_deref(), Some(old.as_str()));
         assert!(preview[0].can_reveal);

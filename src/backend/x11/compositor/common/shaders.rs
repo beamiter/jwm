@@ -14,8 +14,54 @@ void main() {
 }
 "#;
 
-pub const FRAGMENT_SHADER: &str = r#"#version 330 core
+// Sampled modal surfaces need the desktop filters after postprocessing.
+// GL starts the foreground mask at false. All outputs are premultiplied.
+macro_rules! panel_fragment {
+    ($body:expr) => {
+        panel_fragment!("", "", $body)
+    };
+    (projected, $body:expr) => {
+        panel_fragment!(
+            "uniform vec3 u_panel_projection;\n",
+            r#"    if (u_panel_projection.x > 0.0) {
+        float d = u_panel_projection.x == 3.0 ? c.g - c.b : c.r - c.g;
+        c.gb = clamp(c.gb + d * u_panel_projection.yz, vec2(0.0), vec2(c.a));
+    }
+"#,
+            $body
+        )
+    };
+    ($uniform:literal, $projection:literal, $body:expr) => {
+        concat!(
+            r#"#version 330 core
+uniform bvec2 u_panel_filters; // invert, grayscale
+"#,
+            $uniform,
+            r#"
+vec4 panel_color(vec4 c) {
+"#,
+            $projection,
+            r#"    if (u_panel_filters.x) {
+        c.rgb = vec3(c.a) - c.rgb;
+    }
+    if (u_panel_filters.y) {
+        c.rgb = vec3(dot(c.rgb, vec3(0.2126, 0.7152, 0.0722)));
+    }
+    return c;
+}
+"#,
+            $body
+        )
+    };
+}
 
+// Use the same rounded, cropped sample in the modal preview and the
+// desktop. Keep the ordinary full-screen window shader byte-for-byte free
+// of per-fragment accessibility checks.
+macro_rules! window_fragment {
+    ($output:literal) => {
+        concat!(
+            r#"
 uniform sampler2D u_texture;
 uniform float u_opacity; // 1.0 for RGB windows (force opaque), negative to use texture alpha
 uniform float u_radius;  // corner radius in pixels (0 = sharp)
@@ -92,9 +138,22 @@ void main() {
 
     // The compositor uses premultiplied-alpha blending. Layer opacity must
     // therefore scale RGB and alpha together for both opaque and RGBA clients.
-    frag_color = vec4(texel.rgb * u_dim, a);
+"#,
+            $output,
+            "\n}\n"
+        )
+    };
 }
-"#;
+
+pub const FRAGMENT_SHADER: &str = concat!(
+    "#version 330 core\n",
+    window_fragment!("    frag_color = vec4(texel.rgb * u_dim, a);")
+);
+
+pub const FILTERED_PREVIEW_FRAGMENT_SHADER: &str = panel_fragment!(
+    projected,
+    window_fragment!("    frag_color = panel_color(vec4(texel.rgb * u_dim, a));")
+);
 
 /// Shadow quad: draws a soft rectangular shadow using SDF + gaussian falloff.
 pub const SHADOW_VERTEX_SHADER: &str = concat!(
@@ -387,7 +446,8 @@ void main() {
 ///
 /// A little hash grain keeps the wide, smooth gradients from banding on 8-bit
 /// outputs. Output is premultiplied, matching every other overlay program.
-pub const GLASS_FRAGMENT_SHADER: &str = r#"#version 330 core
+pub const GLASS_FRAGMENT_SHADER: &str = panel_fragment!(
+    r#"
 
 uniform sampler2D u_backdrop;      // blurred scene, full screen, GL-oriented
 uniform vec2  u_screen_size;       // framebuffer size in pixels
@@ -481,6 +541,11 @@ void main() {
     vec2 tap = normal * 0.6 * inv_screen;
     vec3 backdrop = 0.5 * (texture(u_backdrop, clamp(backdrop_uv + tap, 0.0, 1.0)).rgb
                          + texture(u_backdrop, clamp(backdrop_uv - tap, 0.0, 1.0)).rgb);
+    // The blurred backdrop already went through the desktop filters. Undo
+    // its inversion before mixing the tint and highlights. Gray is idempotent.
+    if (u_panel_filters.x) {
+        backdrop = vec3(1.0) - backdrop;
+    }
     float luma = dot(backdrop, vec3(0.2126, 0.7152, 0.0722));
     backdrop = clamp(mix(vec3(luma), backdrop, u_saturation) * u_luminance, 0.0, 1.0);
 
@@ -533,9 +598,10 @@ void main() {
     color += vec3((noise - 0.5) * u_grain);
 
     float a = clamp(u_alpha, 0.0, 1.0) * mask;
-    frag_color = vec4(clamp(color, 0.0, 1.0) * a, a);
+    frag_color = panel_color(vec4(clamp(color, 0.0, 1.0) * a, a));
 }
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Feature 9 & 10: Post-processing shader (color temperature, invert, filters)
@@ -651,7 +717,9 @@ void main() {
 // Feature 11b: HUD text overlay (pre-rasterized bitmap font texture)
 // ---------------------------------------------------------------------------
 
-pub const HUD_TEXT_FRAGMENT_SHADER: &str = r#"#version 330 core
+macro_rules! hud_text_fragment {
+    () => {
+        r#"
 
 uniform sampler2D u_texture;
 uniform float u_opacity; // layer opacity for fading text (set 1.0 for static)
@@ -662,9 +730,15 @@ void main() {
     vec4 texel = texture(u_texture, v_uv);
     float a = texel.a * clamp(u_opacity, 0.0, 1.0);
     // Output premultiplied alpha for GL_ONE, GL_ONE_MINUS_SRC_ALPHA blending
-    frag_color = vec4(texel.rgb * a, a);
+    frag_color = panel_color(vec4(texel.rgb * a, a));
 }
-"#;
+"#
+    };
+}
+
+pub const HUD_TEXT_FRAGMENT_SHADER: &str = panel_fragment!(hud_text_fragment!());
+pub const FILTERED_HUD_TEXT_FRAGMENT_SHADER: &str =
+    panel_fragment!(projected, hud_text_fragment!());
 
 // ---------------------------------------------------------------------------
 // Tag-switch transition shader
@@ -845,12 +919,16 @@ void main() {
         vec3 lms = rgb_to_lms * c.rgb;
         vec3 sim_lms = lms;
 
+        // Project in this matrix's own LMS coordinates. For L and M,
+        // n = cross(LMS(white), LMS(blue)); for S use LMS(red) in
+        // place of blue. Solving dot(n, projected) = 0 for the missing
+        // channel preserves the neutral axis, including middle gray.
         if (u_colorblind_mode == 1) { // Deuteranopia
-            sim_lms.y = 0.494207 * lms.x + 1.24827 * lms.z;
+            sim_lms.y = 0.95130920 * lms.x + 0.04866992 * lms.z;
         } else if (u_colorblind_mode == 2) { // Protanopia
-            sim_lms.x = 2.02344 * lms.y - 2.52581 * lms.z;
+            sim_lms.x = 1.05118294 * lms.y - 0.05116099 * lms.z;
         } else if (u_colorblind_mode == 3) { // Tritanopia
-            sim_lms.z = -0.395913 * lms.x + 0.801109 * lms.y;
+            sim_lms.z = -0.86744736 * lms.x + 1.86727089 * lms.y;
         }
 
         vec3 sim_rgb = lms_to_rgb * sim_lms;

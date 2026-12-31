@@ -1,3 +1,4 @@
+mod comparison;
 mod live_filter_bench;
 mod metadata;
 mod tabs;
@@ -43,7 +44,7 @@ fn descendants(widget: &gtk::Widget) -> Vec<gtk::Widget> {
     found
 }
 
-fn until(mut ready: impl FnMut() -> bool, reason: &str) {
+pub(crate) fn until(mut ready: impl FnMut() -> bool, reason: &str) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !ready() {
         assert!(
@@ -59,7 +60,7 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
     }
 }
 
-fn named<T: IsA<gtk::Widget>>(window: &gtk::Window, name: &str) -> T {
+pub(crate) fn named<T: IsA<gtk::Widget>>(window: &gtk::Window, name: &str) -> T {
     descendants(window.upcast_ref())
         .into_iter()
         .find(|widget| widget.widget_name() == name)
@@ -92,20 +93,58 @@ fn action(window: &gtk::Window, name: &str) {
     gtk::prelude::WidgetExt::activate_action(window, name, None).unwrap();
 }
 
+pub(crate) fn assert_filter_busy(view: &impl IsA<gtk::Widget>, busy: bool) {
+    if std::env::var("GTK_A11Y").as_deref() != Ok("test") {
+        return;
+    }
+    #[link(name = "gtk-4")]
+    unsafe extern "C" {
+        fn gtk_test_accessible_check_state(
+            accessible: *mut gtk::ffi::GtkAccessible,
+            state: gtk::ffi::GtkAccessibleState,
+            ...
+        ) -> *mut std::ffi::c_char;
+    }
+    // SAFETY: Busy takes one promoted gboolean. A diagnostic, if present,
+    // is an owned string returned by GTK.
+    let failure: Option<glib::GString> = unsafe {
+        glib::translate::from_glib_full(gtk_test_accessible_check_state(
+            view.as_ref().as_ptr().cast(),
+            gtk::ffi::GTK_ACCESSIBLE_STATE_BUSY,
+            i32::from(busy),
+        ))
+    };
+    assert!(failure.is_none(), "filter Busy={busy}: {failure:?}");
+}
+
 fn find_shortcut(entry: &gtk::SearchEntry, key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) {
+    entry.grab_focus();
+    assert!(send_shortcut(
+        entry,
+        "jwm-files-folder-find-shortcuts",
+        key,
+        modifiers
+    ));
+}
+
+pub(crate) fn send_shortcut(
+    widget: &impl IsA<gtk::Widget>,
+    name: &str,
+    key: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+) -> bool {
     use glib::translate::IntoGlib;
 
-    entry.grab_focus();
-    let controllers = entry.observe_controllers();
+    let controllers = widget.observe_controllers();
     let shortcuts = (0..controllers.n_items())
         .find_map(|index| {
             let keys = controllers
                 .item(index)
                 .and_downcast::<gtk::EventControllerKey>()?;
-            (keys.name().as_deref() == Some("jwm-files-folder-find-shortcuts")).then_some(keys)
+            (keys.name().as_deref() == Some(name)).then_some(keys)
         })
-        .unwrap();
-    assert!(shortcuts.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &modifiers]));
+        .unwrap_or_else(|| panic!("missing key controller {name}"));
+    shortcuts.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &modifiers])
 }
 
 #[test]
@@ -208,6 +247,58 @@ fn native_find_selects_all_exact_matches_and_rejects_stale_intent() {
         "a narrower completed query selected the same native row",
     );
     assert_eq!(find_in_folder::take_refinement_witness(), Some(3));
+
+    // The visible projection is not the complete set of name matches. A
+    // narrower query can remove the last visible document and still have
+    // recoverable matches of other kinds in the same directory snapshot.
+    let live: gtk::ToggleButton = named(&window, "jwm-files-folder-find-filter-mode");
+    let docs: gtk::ToggleButton = named(&window, "jwm-files-filter-kind-documents");
+    let names_only: gtk::Button = named(&window, "jwm-files-empty-name-only");
+    let clear: gtk::Button = named(&window, "jwm-files-filter-clear");
+    live.set_active(true);
+    entry.set_text("needle");
+    entry.emit_by_name::<()>("search-changed", &[]);
+    until(
+        || all.is_sensitive() && model.n_items() == 3,
+        "a sparse live filter matched all three names",
+    );
+    docs.set_active(true);
+    until(
+        || {
+            all.is_sensitive()
+                && model.n_items() == 1
+                && model.native_name_at(0).as_deref() == Some(ordinary)
+        },
+        "only the document remained visible",
+    );
+    assert_eq!(find_in_folder::take_refinement_witness(), Some(3));
+    insertion = 6;
+    entry.insert_text("%", &mut insertion);
+    entry.emit_by_name::<()>("search-changed", &[]);
+    until(
+        || model.n_items() == 0 && names_only.is_mapped(),
+        "both hidden name matches are available for recovery",
+    );
+    assert_eq!(find_in_folder::take_refinement_witness(), Some(3));
+    assert_eq!(names_only.label().as_deref(), Some("仅按名称显示 2 项"));
+    names_only.emit_clicked();
+    until(
+        || all.is_sensitive() && model.n_items() == 2,
+        "removing metadata conditions recovered both native names",
+    );
+    assert_eq!(find_in_folder::take_refinement_witness(), Some(2));
+    entry.insert_text(r"\x80", &mut insertion);
+    action(&window, "win.select-find-matches");
+    until(
+        || model.n_items() == 1 && selected(&selection, &model) == [raw.to_owned()],
+        "the exact native byte match retained its original row",
+    );
+    assert_eq!(find_in_folder::take_refinement_witness(), Some(2));
+    clear.emit_clicked();
+    until(
+        || model.n_items() as usize == many + 4 && selected(&selection, &model) == [raw.to_owned()],
+        "clearing remapped the native name to its original directory row",
+    );
 
     let row_label = |name: &OsStr| {
         model
@@ -401,7 +492,8 @@ fn native_live_filter_keeps_exact_selection_and_rejects_stale_results() {
         &copy_ui::CopyBuffer::default(),
     );
     let window = app.active_window().unwrap();
-    let (_, selection, model) = primary(&window);
+    let (list, selection, model) = primary(&window);
+    let results = list.ancestor(gtk::Stack::static_type()).unwrap();
     until(
         || model.n_items() == 5 && crate::reveal_windows::find(&app, &source).is_some(),
         "initial directory committed",
@@ -437,7 +529,9 @@ fn native_live_filter_keeps_exact_selection_and_rejects_stale_results() {
     entry.set_text(".txt");
     select_matches();
     assert!(!all.is_sensitive());
+    assert_filter_busy(&results, true);
     entry.set_text(".rs");
+    assert_filter_busy(&results, false);
     until(
         filtered,
         "only Rust matches shown before the old query finished",
@@ -454,7 +548,24 @@ fn native_live_filter_keeps_exact_selection_and_rejects_stale_results() {
         "late completion dispatched on the GTK context",
     );
     assert!(filtered());
+    assert_filter_busy(&results, false);
     assert!(selection.selection().is_empty());
+
+    // A replacement passes through an empty SearchEntry internally. Keep
+    // nonmatching rows hidden while the new query is being processed.
+    entry.set_text("b-");
+    assert_eq!(names(), matching);
+    until(
+        || names() == matching[..2],
+        "replacement applied without showing all rows",
+    );
+    entry.set_text("");
+    until(
+        || model.n_items() == 5,
+        "an actual clear still restored all rows",
+    );
+    entry.set_text(".rs");
+    until(filtered, "restored the Rust filter after clearing");
 
     entry.emit_by_name::<()>("activate", &[]);
     until(

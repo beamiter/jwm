@@ -13,6 +13,7 @@ use super::{
 };
 use crate::remote_location::RemoteLocation;
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::results::connect_single_selection;
 use jwm_file_core::Cancellation;
 use jwm_knowledge::store::{AssetLabel, Root, SpaceId};
 use std::{
@@ -134,7 +135,7 @@ pub(super) struct Pane {
     next: gtk::Button,
     page_number: gtk::Label,
     batch: Rc<batch::Batch>,
-    preview_tools: gtk::Box,
+    preview_tools: gtk::FlowBox,
     earlier: gtk::Button,
     later: gtk::Button,
     expand: gtk::ToggleButton,
@@ -195,8 +196,22 @@ impl Pane {
         search_row.append(&cancel);
         header.append(&search_row);
 
+        // GtkFlowBox can report one row per control when its parent
+        // measures a minimum height without a width. Bound the options,
+        // keeping search and cancellation visible above a long inventory.
+        let options = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let options_scroll = super::scroll(&options);
+        options_scroll.set_widget_name("jwm-knowledge-unified-options");
+        crate::browser_chrome::accessible_text(&options_scroll, "全部位置筛选与批量管理", None);
+        options_scroll.set_vexpand(false);
+        options_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+        options_scroll.set_min_content_height(72);
+        options_scroll.set_max_content_height(360);
+        options_scroll.set_propagate_natural_height(true);
+        header.append(&options_scroll);
         let filters = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(3)
             .column_spacing(6)
             .row_spacing(4)
             .max_children_per_line(4)
@@ -260,7 +275,7 @@ impl Pane {
         tracked.set_widget_name("jwm-knowledge-unified-tracked");
         filters.insert(&exact_case, -1);
         filters.insert(&tracked, -1);
-        header.append(&filters);
+        options.append(&filters);
 
         let summary = caption("jwm-knowledge-unified-summary");
         summary.set_hexpand(true);
@@ -270,14 +285,15 @@ impl Pane {
         export_current.set_sensitive(false);
         summary_bar.append(&summary);
         summary_bar.append(&export_current);
-        header.append(&summary_bar);
+        options.append(&summary_bar);
         let scope_details = gtk::Expander::builder()
             .label("来源覆盖与状态")
             .child(&coverage)
             .build();
-        header.append(&scope_details);
+        scope_details.set_widget_name("jwm-knowledge-unified-scope-details");
+        options.append(&scope_details);
         let batch = batch::Batch::new();
-        header.append(batch.widget());
+        options.append(batch.widget());
 
         let rows = gtk::ListBox::new();
         rows.set_widget_name("jwm-knowledge-unified-list");
@@ -322,8 +338,18 @@ impl Pane {
         local_page.append(local_marks.widget());
         local_page.append(local.widget());
         details.add_named(&local_page, Some("local"));
-        let preview_tools = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        // Measure at most two rows of actions even when GTK asks for a
+        // height before the split has been allocated. Keep the buttons
+        // at the user's font size and let the options scroll above them.
+        let preview_tools = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(3)
+            .max_children_per_line(6)
+            .column_spacing(5)
+            .row_spacing(4)
+            .build();
         preview_tools.set_widget_name("jwm-knowledge-unified-preview-tools");
+        crate::browser_chrome::accessible_text(&preview_tools, "全部位置预览操作", None);
         let earlier = button("上一项", "preview-previous");
         let later = button("下一项", "preview-next");
         let expand = gtk::ToggleButton::with_label("全屏阅读");
@@ -331,12 +357,12 @@ impl Pane {
         let preview_link = button("复制引用", "preview-reference");
         let actions = actions::Actions::new();
         let dismiss = button("关闭预览", "preview-close");
-        preview_tools.append(&earlier);
-        preview_tools.append(&later);
-        preview_tools.append(&expand);
-        preview_tools.append(&preview_link);
-        preview_tools.append(actions.widget());
-        preview_tools.append(&dismiss);
+        preview_tools.insert(&earlier, -1);
+        preview_tools.insert(&later, -1);
+        preview_tools.insert(&expand, -1);
+        preview_tools.insert(&preview_link, -1);
+        preview_tools.insert(actions.widget(), -1);
+        preview_tools.insert(&dismiss, -1);
         preview_tools.set_visible(false);
         let reading = gtk::Box::new(gtk::Orientation::Vertical, 6);
         reading.append(&preview_tools);
@@ -347,7 +373,7 @@ impl Pane {
             .end_child(&reading)
             .position(310)
             .resize_start_child(false)
-            .shrink_end_child(true)
+            .shrink_end_child(false)
             .vexpand(true)
             .build();
         page.append(&split);
@@ -560,11 +586,14 @@ impl Pane {
             });
         }
         let weak = Rc::downgrade(self);
-        self.rows.connect_row_selected(move |_, row| {
-            if let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get())
-                && let Some(row) = row
-            {
-                pane.select(row.index() as usize, true);
+        connect_single_selection(&self.rows, move |index| {
+            let Some(pane) = weak.upgrade().filter(|pane| !pane.rebuilding.get()) else {
+                return;
+            };
+            if let Some(index) = index {
+                pane.select(index as usize, true);
+            } else if pane.selected.borrow().is_some() {
+                pane.dismiss_preview();
             }
         });
         let weak = Rc::downgrade(self);
@@ -574,9 +603,9 @@ impl Pane {
             }
         });
         let weak = Rc::downgrade(self);
-        self.local_marks.connect_changed(move |_| {
+        self.local_marks.connect_changed(move |space, _, _| {
             if let Some(pane) = weak.upgrade() {
-                pane.marks_changed(pane.space());
+                pane.marks_changed(Some(space));
             }
         });
     }
@@ -1116,11 +1145,16 @@ impl Pane {
         }
     }
 
+    fn set_scanning(&self, scanning: bool) {
+        self.cancel.set_visible(scanning);
+        jwm_content_ui::accessibility::set_busy(&self.results, scanning);
+    }
+
     fn cancel_scan(&self) {
         if let Some(cancel) = self.scan.take() {
             cancel.cancel();
         }
-        self.cancel.set_visible(false);
+        self.set_scanning(false);
     }
 
     fn clear_preview(&self) {
@@ -1175,12 +1209,8 @@ impl Pane {
         let preserve_selection =
             preserve_selection && self.requested.borrow().as_ref() == Some(&settings);
         self.invalidate_scan_results(preserve_selection);
-        let cancel = gio::Cancellable::new();
-        self.scan.replace(Some(cancel.clone()));
-        self.requested.replace(Some(settings.clone()));
-        self.cancel.set_visible(true);
-        self.summary.set_text("正在读取已保存的资料位置…");
         self.coverage.set_text("");
+        let requested = settings.clone();
         let search_content = settings.content && !settings.query.is_empty();
         let request = model::Request {
             scope: settings.scope,
@@ -1201,6 +1231,17 @@ impl Pane {
             mark: settings.mark,
             browse: settings.browse,
         };
+        // A typo must not discard the explicit batch selection.
+        if let Err(message) = request.validate_input() {
+            self.requested.take();
+            self.summary.set_text(message);
+            return;
+        }
+        let cancel = gio::Cancellable::new();
+        self.scan.replace(Some(cancel.clone()));
+        self.requested.replace(Some(requested));
+        self.set_scanning(true);
+        self.summary.set_text("正在读取已保存的资料位置…");
         let weak = Rc::downgrade(self);
         let cache = self.cache.borrow().clone();
         glib::spawn_future_local(async move {
@@ -1225,11 +1266,18 @@ impl Pane {
                 return;
             };
             pane.scan.take();
-            pane.cancel.set_visible(false);
             match result {
-                Ok(outcome) => pane.show_outcome(outcome, 0),
+                Ok(outcome) => {
+                    pane.show_outcome(outcome, 0);
+                    if pane.scan.borrow().is_none() {
+                        pane.set_scanning(false);
+                    }
+                }
                 Err(message) => {
-                    pane.requested.take();
+                    // Per-source failures are represented in a valid outcome.
+                    // A failed inventory check cannot authorize the old rows.
+                    pane.invalidate();
+                    pane.coverage.set_text("");
                     pane.summary.set_text(&message);
                     pane.render_hits(false);
                 }

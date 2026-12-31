@@ -32,7 +32,7 @@ use winit::{
 
 enum UserEvent {
     NotesSearchReady(WindowId),
-    ImageRegionReady(WindowId),
+    PreviewReady(WindowId),
     ExcerptLaunchFailed(WindowId),
     #[cfg(feature = "accessibility")]
     Accessibility(accesskit_winit::Event),
@@ -55,7 +55,9 @@ struct NativeWindow {
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     _context: softbuffer::Context<Rc<Window>>,
     window: Rc<Window>,
+    published_title: String,
     app: App,
+    preview_wake: crate::worker_wake::Wake,
     mods: ModifiersState,
     canvas: Option<cairo::ImageSurface>,
     last_click: Option<Instant>,
@@ -398,8 +400,7 @@ impl Host {
             self.windows.remove(&id);
         } else {
             native.sync_ime_target(ime_target);
-            native.window.set_title(&native.app.title());
-            native.window.request_redraw();
+            native.refresh_title_and_redraw();
         }
     }
 
@@ -419,8 +420,7 @@ impl Host {
             reserved.contains(&recovery_owner_path(path))
         });
         native.sync_ime_target(ime_target);
-        native.window.set_title(&native.app.title());
-        native.window.request_redraw();
+        native.refresh_title_and_redraw();
     }
 
     fn open(
@@ -496,8 +496,9 @@ impl Host {
         } else {
             "org.jwm.ImageViewer"
         };
+        let published_title = app.title();
         let attrs = Window::default_attributes()
-            .with_title(app.title())
+            .with_title(&published_title)
             .with_inner_size(LogicalSize::new(960., 680.))
             .with_min_inner_size(LogicalSize::new(540., 360.))
             .with_decorations(false);
@@ -511,11 +512,12 @@ impl Host {
         app.set_search_wake(std::sync::Arc::new(move || {
             let _ = proxy.send_event(UserEvent::NotesSearchReady(id));
         }));
+        let proxy = self.proxy.clone();
+        let preview_wake: crate::worker_wake::Wake = std::sync::Arc::new(move || {
+            let _ = proxy.send_event(UserEvent::PreviewReady(id));
+        });
         if let crate::app::Document::Image(viewer) = &mut app.document {
-            let proxy = self.proxy.clone();
-            viewer.set_region_wake(std::sync::Arc::new(move || {
-                let _ = proxy.send_event(UserEvent::ImageRegionReady(id));
-            }));
+            viewer.install_image_wake(preview_wake.clone());
         }
         #[cfg(feature = "accessibility")]
         let accessibility = Some({
@@ -539,7 +541,9 @@ impl Host {
                 surface,
                 _context: context,
                 window,
+                published_title,
                 app,
+                preview_wake,
                 mods: ModifiersState::empty(),
                 canvas: None,
                 last_click: None,
@@ -647,8 +651,7 @@ impl Host {
                     return;
                 }
                 native.sync_ime_target(ime_target);
-                native.window.set_title(&native.app.title());
-                native.window.request_redraw();
+                native.refresh_title_and_redraw();
             }
         }
         self.effects(event_loop, id);
@@ -662,14 +665,13 @@ impl ApplicationHandler<UserEvent> for Host {
                     && native.app.poll_search()
                 {
                     native.app.apply_knowledge_clipboard(&mut self.clipboard);
-                    native.window.set_title(&native.app.title());
-                    native.window.request_redraw();
+                    native.refresh_title_and_redraw();
                 }
             }
-            UserEvent::ImageRegionReady(id) => {
-                if let Some(native) = self.windows.get_mut(&id)
-                    && matches!(&native.app.document, crate::app::Document::Image(_))
-                {
+            UserEvent::PreviewReady(id) => {
+                // Only the current view owns a result receiver. Old events
+                // carry no pixels and cannot replace a newer preview.
+                if let Some(native) = self.windows.get_mut(&id) {
                     native.poll_app(&mut self.clipboard);
                 }
             }
@@ -736,13 +738,22 @@ impl ApplicationHandler<UserEvent> for Host {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => (),
             WindowEvent::CursorMoved { position, .. } => {
                 let position = position.to_logical::<f64>(native.window.scale_factor());
-                native.app.motion(position.x, position.y);
+                let redraw = native.app.motion(position.x, position.y);
                 native.window.set_cursor(
                     native
                         .resize_direction()
                         .map(CursorIcon::from)
                         .unwrap_or_else(|| native.app.cursor_icon()),
                 );
+                if !redraw {
+                    return;
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if native.app.pointer_left() {
+                    native.window.request_redraw();
+                }
+                return;
             }
             WindowEvent::MouseInput {
                 state,
@@ -810,8 +821,7 @@ impl ApplicationHandler<UserEvent> for Host {
             _ => return,
         }
         native.sync_ime_target(ime_target);
-        native.window.set_title(&native.app.title());
-        native.window.request_redraw();
+        native.refresh_title_and_redraw();
         self.effects(event_loop, id);
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -879,16 +889,35 @@ impl ApplicationHandler<UserEvent> for Host {
         ));
     }
 }
+// Winit forwards even identical titles to the display server. A hover
+// change or a cursor blink can redraw without renaming the window.
+fn changed_title(published: &mut String, next: String) -> Option<&str> {
+    if *published == next {
+        return None;
+    }
+    *published = next;
+    Some(published)
+}
+
 impl NativeWindow {
+    fn refresh_title_and_redraw(&mut self) {
+        if let Some(title) = changed_title(&mut self.published_title, self.app.title()) {
+            self.window.set_title(title);
+        }
+        self.window.request_redraw();
+    }
+
     fn poll_app(&mut self, clipboard: &mut Option<arboard::Clipboard>) {
+        // A new note or attachment may replace both preview workers.
+        // Register before polling to cover completion during this tick.
+        self.app.install_preview_wake(&self.preview_wake);
         let ime_target = self.app.ime_target();
         if self.app.tick() {
             // The timer may consume a copy result before its wake event.
             // Publish the staged link on either polling path.
             self.app.apply_knowledge_clipboard(clipboard);
             self.sync_ime_target(ime_target);
-            self.window.set_title(&self.app.title());
-            self.window.request_redraw();
+            self.refresh_title_and_redraw();
         }
     }
 
@@ -912,9 +941,6 @@ impl NativeWindow {
     }
 
     fn resize_direction(&self) -> Option<ResizeDirection> {
-        if self.window.is_maximized() || self.window.fullscreen().is_some() {
-            return None;
-        }
         let (x, y) = self.app.pointer;
         let (w, h) = self.app.size;
         match (x < 5., x >= w - 5., y < 5., y >= h - 5.) {
@@ -928,6 +954,9 @@ impl NativeWindow {
             (_, _, _, true) => Some(ResizeDirection::South),
             _ => None,
         }
+        // is_maximized reads a window property synchronously on X11. Only
+        // a pointer on a resize edge needs the current window state.
+        .filter(|_| self.window.fullscreen().is_none() && !self.window.is_maximized())
     }
     fn draw(&mut self) -> Result<(), Error> {
         let size = self.window.inner_size();
@@ -984,6 +1013,22 @@ impl NativeWindow {
             .set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(2., 20.));
         Ok(())
     }
+}
+
+#[test]
+fn title_updates_are_local_to_each_window_and_include_save_state() {
+    let saved = "文稿.txt — JWM 备忘录";
+    let dirty = "• 文稿.txt — JWM 备忘录";
+    let mut first = saved.to_owned();
+    let mut second = saved.to_owned();
+    for _ in 0..120 {
+        assert_eq!(changed_title(&mut first, saved.into()), None);
+    }
+    assert_eq!(changed_title(&mut first, dirty.into()), Some(dirty));
+    assert_eq!(changed_title(&mut first, dirty.into()), None);
+    assert_eq!(changed_title(&mut second, dirty.into()), Some(dirty));
+    assert_eq!(changed_title(&mut first, saved.into()), Some(saved));
+    assert_eq!(changed_title(&mut second, dirty.into()), None);
 }
 
 #[cfg(test)]

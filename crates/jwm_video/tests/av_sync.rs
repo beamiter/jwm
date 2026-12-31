@@ -162,6 +162,39 @@ fn frequency(chunks: &[Chunk]) -> f64 {
         .count();
     crossings as f64 / (pcm.len() as f64 / 48000.)
 }
+
+// Keep startup delays separate from late position queries that can
+// briefly stop advancing while the sink clock continues to run.
+fn clock_tail_summary(samples: &[(u64, f64)]) -> String {
+    let Some(&(_, first)) = samples.first() else {
+        return "no clock samples".into();
+    };
+    let (min, max) = samples.iter().fold((first, first), |(min, max), &(_, ms)| {
+        (min.min(ms), max.max(ms))
+    });
+    let repeats = samples
+        .windows(2)
+        .filter(|pair| pair[0].0 == pair[1].0)
+        .count();
+    format!(
+        "samples={}, position minus clock {min:.3}..{max:.3}ms, repeated positions={repeats}",
+        samples.len()
+    )
+}
+
+#[test]
+fn clock_tail_reports_signed_bounds_and_consecutive_repeats() {
+    assert_eq!(clock_tail_summary(&[]), "no clock samples");
+    assert_eq!(
+        clock_tail_summary(&[(0, -5.)]),
+        "samples=1, position minus clock -5.000..-5.000ms, repeated positions=0"
+    );
+    assert_eq!(
+        clock_tail_summary(&[(0, 2.), (0, -5.), (0, -10.), (1, 0.), (0, 1.)]),
+        "samples=5, position minus clock -10.000..2.000ms, repeated positions=2"
+    );
+}
+
 #[test]
 #[ignore = "requires private PulseAudio ALSA sink and owned native display"]
 fn measured_pitch_and_native_audio_video_clock_witness() {
@@ -178,6 +211,9 @@ fn measured_pitch_and_native_audio_video_clock_witness() {
     std::fs::create_dir(&root).unwrap();
     let path = fixture(&root);
     let engine = Engine::new_native(false).unwrap();
+    if std::env::var("JWM_VIDEO_PRESENTATION").as_deref() == Ok("system") {
+        engine.use_system_memory_presentation().unwrap();
+    }
     let sink = gst::ElementFactory::make("pulsesink")
         .property("server", &server)
         .property("device", &device)
@@ -281,32 +317,56 @@ fn measured_pitch_and_native_audio_video_clock_witness() {
         capture.set_state(gst::State::Playing).unwrap();
         let warm = Instant::now();
         let mut stable = None;
+        let mut longest_stable = Duration::ZERO;
+        let mut clock_samples = 0;
         let mut startup_max_clock_error_ms = 0f64;
-        while warm.elapsed() < Duration::from_secs(4) {
+        let startup_window = Duration::from_secs(4);
+        let tail_start = startup_window - Duration::from_millis(500);
+        let mut tail = Vec::with_capacity(250);
+        loop {
+            let elapsed = warm.elapsed();
+            if elapsed >= startup_window {
+                break;
+            }
             pump(&engine);
-            if let Some(witness) = engine.av_clock_witness() {
+            if let Some(witness) = engine.av_clock_witness()
+                && witness.clock_time_ns >= witness.base_time_ns
+            {
+                clock_samples += 1;
                 let running = (witness.clock_time_ns - witness.base_time_ns) as f64 / 1e9;
-                let error = (witness.audio_position_ns as f64 / 1e9 / rate - running).abs() * 1000.;
+                let offset = (witness.audio_position_ns as f64 / 1e9 / rate - running) * 1000.;
+                let error = offset.abs();
                 startup_max_clock_error_ms = startup_max_clock_error_ms.max(error);
                 if error <= 5.
                     && running > 0.1
                     && witness.audio_position_ns as f64 / 1e9 > rate * 0.1
                 {
-                    let since = stable.get_or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_millis(250) {
+                    let elapsed = stable.get_or_insert_with(Instant::now).elapsed();
+                    longest_stable = longest_stable.max(elapsed);
+                    if elapsed > Duration::from_millis(250) {
                         break;
                     }
                 } else {
                     stable = None;
                 }
+                if elapsed >= tail_start {
+                    tail.push((witness.audio_position_ns, offset));
+                }
+            } else {
+                stable = None;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         let warmup_seconds = warm.elapsed().as_secs_f64();
-        assert!(
-            stable.is_some_and(|since| since.elapsed() >= Duration::from_millis(250)),
-            "native output clock did not settle"
-        );
+        if stable.is_none_or(|since| since.elapsed() < Duration::from_millis(250)) {
+            capture.set_state(gst::State::Null).unwrap();
+            panic!(
+                "native output clock did not settle at {rate}× after {warmup_seconds:.3}s \
+                 ({clock_samples} samples), longest interval within 5ms {longest_stable:?}, \
+                 peak startup error {startup_max_clock_error_ms:.3}ms, final 500ms ({})",
+                clock_tail_summary(&tail),
+            );
+        }
         chunks.lock().unwrap().clear();
         let began = Instant::now();
         let mut witnesses = Vec::new();
@@ -332,6 +392,16 @@ fn measured_pitch_and_native_audio_video_clock_witness() {
             std::thread::sleep(Duration::from_micros(250));
         }
         let recorded = chunks.lock().unwrap().clone();
+        capture.set_state(gst::State::Null).unwrap();
+        assert!(
+            witnesses.len() >= 2,
+            "cannot measure A/V rate at {rate}× with {} paired clock and video marker observations, \
+             {} decoded frames, {} monitor chunks, {}",
+            witnesses.len(),
+            engine.decoded_frames(),
+            recorded.len(),
+            engine.presentation_description(),
+        );
         let hz = frequency(&recorded);
         let samples: usize = recorded.iter().map(|chunk| chunk.pcm.len()).sum();
         let mut pulses = Vec::new();
@@ -388,7 +458,6 @@ fn measured_pitch_and_native_audio_video_clock_witness() {
                 }
             }
         }
-        capture.set_state(gst::State::Null).unwrap();
         skews.sort_by(f64::total_cmp);
         let p95 = skews
             .get((skews.len() * 95).div_ceil(100).saturating_sub(1))
@@ -404,7 +473,9 @@ fn measured_pitch_and_native_audio_video_clock_witness() {
             skews.last()
         );
     }
-    let report = serde_json::json!({"pitch_filter":engine.pitch_filter(),"decoder":engine.capabilities().active_video_decoders,"sink_caps":engine.native_caps().map(|caps|caps.to_string()),"rates":reports,"physical_display_verified":false,"physical_acoustic_sync_verified":false,"audio_output":"owned PulseAudio ALSA digital sink; monitor after sink-rate handling"});
+    // The owning harness verifies the backend. A sink monitor by itself
+    // does not establish that a physical ALSA device was opened.
+    let report = serde_json::json!({"pitch_filter":engine.pitch_filter(),"decoder":engine.capabilities().active_video_decoders,"sink_caps":engine.native_caps().map(|caps|caps.to_string()),"rates":reports,"physical_display_verified":false,"physical_acoustic_sync_verified":false,"audio_output":"owned PulseAudio sink monitor after sink-rate handling"});
     if let Some(path) = std::env::var_os("JWM_VIDEO_AV_REPORT") {
         std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }

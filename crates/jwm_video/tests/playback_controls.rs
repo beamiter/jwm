@@ -37,10 +37,12 @@ fn wait(engine: &Engine, mut ready: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(2));
     }
     panic!(
-        "controlled playback timeout; position={} rate={} repeats={:?}",
+        "controlled playback timeout; position={} rate={} repeats={:?} sink={:?} presentation={}",
         engine.position(),
         engine.playback_speed(),
-        engine.repeat_markers()
+        engine.repeat_markers(),
+        engine.last_sink_frame(),
+        engine.presentation_description()
     );
 }
 fn marker(engine: &Engine, window: &gtk::Window) -> Option<u32> {
@@ -185,17 +187,26 @@ fn native_speed_ab_and_exact_rendered_frame_seek() {
     }
     drop(generator.stdin.take());
     assert!(generator.wait().unwrap().success());
-    let engine = Engine::new_native(true).unwrap();
-    if std::env::var("JWM_VIDEO_PRESENTATION").as_deref() == Ok("system") {
-        engine.use_system_memory_presentation().unwrap();
-    }
-    let picture = gtk::Picture::for_paintable(&engine.paintable().unwrap());
     let window = gtk::Window::builder()
         .title("Owned indexed-frame playback controls gate")
         .default_width(320)
         .default_height(180)
-        .child(&picture)
         .build();
+    // Use the renderer GTK actually chose for this surface, as in the app.
+    // An explicit device gate must still exercise the requested path.
+    gtk::prelude::WidgetExt::realize(&window);
+    let presentation = std::env::var_os("JWM_VIDEO_PRESENTATION");
+    let engine = if presentation.is_some() || std::env::var_os("JWM_VIDEO_REQUIRE_GL").is_some() {
+        Engine::new_native(true)
+    } else {
+        Engine::new_native_for_renderer(true, window.renderer().as_ref())
+    }
+    .unwrap();
+    if presentation.as_deref() == Some("system".as_ref()) {
+        engine.use_system_memory_presentation().unwrap();
+    }
+    let picture = gtk::Picture::for_paintable(&engine.paintable().unwrap());
+    window.set_child(Some(&picture));
     {
         let engine = engine.clone();
         picture.add_tick_callback(move |picture, _| {

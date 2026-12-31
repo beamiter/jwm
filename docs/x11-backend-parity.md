@@ -162,6 +162,20 @@ done
 The test wrapper supplies `--locked` itself. A sandbox must permit private Unix
 sockets and child-process cleanup for Xvfb and the process-boundary tests.
 
+To compare accessibility effects on both backends, build JWM with X11RB
+and XCB enabled. This check needs Xvfb with GLX, a C compiler, X11 and Xext
+headers, xmessage, xdotool, dbus-run-session and Pillow with XCB support.
+
+```sh
+python3 scripts/test-accessibility-startup-x11.py --jwm target/debug/jwm
+```
+
+Each case starts a fresh private display. It checks the three color vision
+corrections and the magnifier individually, then disables and reenables
+each effect. A separate case enables the magnifier for the first time on
+reload. Testing one effect at a time catches startup errors that a buffer
+allocated for a second effect can hide.
+
 For [directional focus](keyboard-shortcuts.md#directional-window-focus),
 use xterm and xdotool with a private two-monitor Xvfb desktop. The test
 checks the server's actual keyboard focus after Super+arrow and IPC actions

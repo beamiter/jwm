@@ -2841,6 +2841,7 @@ dependencies = [
  "rcgen",
  "ring",
  "roxmltree",
+ "rustc-hash",
  "rustls",
  "rustybuzz",
  "serde",

@@ -677,40 +677,32 @@ impl Batch {
             .build();
         dialog.set_current_name("remote-assets.md");
         let weak = Rc::downgrade(self);
-        dialog.connect_response(move |dialog, response| {
-            let file = dialog.file();
-            dialog.destroy();
-            if response != gtk::ResponseType::Accept {
-                return;
+        crate::knowledge_ui::present_export(&dialog, move |file| async move {
+            let report = gio::spawn_blocking(move || summary(space, &selected)).await;
+            let result = match report {
+                Ok(Ok(report)) => file
+                    .replace_contents_future(
+                        report.into_bytes(),
+                        None,
+                        false,
+                        gio::FileCreateFlags::REPLACE_DESTINATION,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|(_, error)| error.to_string()),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err("无法生成所选摘要。".into()),
+            };
+            if let Some(batch) = weak
+                .upgrade()
+                .filter(|batch| batch.space.get() == Some(space))
+            {
+                batch.status.set_text(&match result {
+                    Ok(()) => "已导出所选资料摘要。".into(),
+                    Err(error) => error,
+                });
             }
-            let Some(file) = file else { return };
-            let selected = selected.clone();
-            let weak = weak.clone();
-            glib::spawn_future_local(async move {
-                let report = gio::spawn_blocking(move || summary(space, &selected)).await;
-                let result = match report {
-                    Ok(Ok(report)) => file
-                        .replace_contents_future(
-                            report.into_bytes(),
-                            None,
-                            false,
-                            gio::FileCreateFlags::REPLACE_DESTINATION,
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|(_, error)| error.to_string()),
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err("无法生成所选摘要。".into()),
-                };
-                if let Some(batch) = weak.upgrade() {
-                    batch.status.set_text(&match result {
-                        Ok(()) => "已导出所选资料摘要。".into(),
-                        Err(error) => error,
-                    });
-                }
-            });
         });
-        dialog.show();
     }
 }
 fn labels(name: &str) -> gtk::ComboBoxText {

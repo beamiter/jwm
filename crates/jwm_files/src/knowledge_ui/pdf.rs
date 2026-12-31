@@ -1,9 +1,10 @@
 //! Read-only PDF page rendering with page-local text and versioned excerpts.
 
 use super::{
-    Job, QUOTE_TAG, SavedExcerpt, View, add_quote_tag, display_path, error_text, selected_range,
-    unavailable,
+    Job, Pending, QUOTE_TAG, SavedExcerpt, View, add_quote_tag, display_path, error_text,
+    selected_range, unavailable,
 };
+use crate::text_find::byte_ranges as find_all_case_insensitive;
 use gtk4::{self as gtk, gdk, gdk_pixbuf, glib, prelude::*};
 use jwm_knowledge::{
     anchors::{AnchorUnavailable, SourceUnavailable},
@@ -46,9 +47,47 @@ pub(super) struct Pane {
     find: gtk::Entry,
     find_prev: gtk::Button,
     find_next: gtk::Button,
-    find_from: Cell<usize>,
+    find_index: Cell<Option<usize>>,
     shown: Rc<RefCell<Option<Arc<OpenPdfPage>>>>,
     panel: gtk::Box,
+}
+
+// Keep the hit ordinal, not the previous direction's byte boundary. A new
+// direction must never repeat a hit or skip an immediately adjacent one.
+struct PageHit {
+    range: Range<usize>,
+    index: usize,
+    total: usize,
+}
+
+impl PageHit {
+    fn at(matches: &[Range<usize>], index: usize) -> Option<Self> {
+        Some(Self {
+            range: matches.get(index)?.clone(),
+            index,
+            total: matches.len(),
+        })
+    }
+
+    fn adjacent(matches: &[Range<usize>], current: Option<usize>, backwards: bool) -> Option<Self> {
+        let index = if backwards {
+            current?.checked_sub(1)?
+        } else {
+            current.map_or(0, |index| index + 1)
+        };
+        Self::at(matches, index)
+    }
+
+    fn edge(matches: &[Range<usize>], backwards: bool) -> Option<Self> {
+        Self::at(
+            matches,
+            if backwards {
+                matches.len().checked_sub(1)?
+            } else {
+                0
+            },
+        )
+    }
 }
 
 struct Highlight {
@@ -160,13 +199,17 @@ impl Pane {
             .width_chars(10)
             .build();
         find.set_widget_name("jwm-knowledge-pdf-find");
+        crate::browser_chrome::accessible_text(
+            &find,
+            "在 PDF 中查找",
+            Some("Ctrl+F，Enter 查找下一处，Esc 取消跨页查找"),
+        );
         let find_prev = gtk::Button::from_icon_name("go-up-symbolic");
         find_prev.set_widget_name("jwm-knowledge-pdf-find-prev");
         find_prev.set_tooltip_text(Some("上一处匹配（支持跨页）"));
         crate::browser_chrome::accessible_text(&find_prev, "上一处 PDF 匹配", None);
-        let find_next = gtk::Button::with_label("查找下一处");
+        let find_next = gtk::Button::new();
         find_next.set_widget_name("jwm-knowledge-pdf-find-next");
-        find_next.set_tooltip_text(Some("下一处匹配（本页无更多匹配时自动跨页查找）"));
         let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         find_bar.add_css_class("linked");
         find_bar.append(&find);
@@ -227,7 +270,7 @@ impl Pane {
             find,
             find_prev,
             find_next,
-            find_from: Cell::new(0),
+            find_index: Cell::new(None),
             shown: shown_for_draw,
             panel,
         }
@@ -273,6 +316,7 @@ impl Pane {
             }
         });
         let keys = gtk::EventControllerKey::new();
+        keys.set_name(Some("jwm-knowledge-pdf-shortcuts"));
         let weak = Rc::downgrade(view);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             let Some(view) = weak.upgrade().filter(|v| v.is_pdf()) else {
@@ -282,9 +326,13 @@ impl Pane {
                 && matches!(key, gdk::Key::f | gdk::Key::F)
             {
                 view.pdf.find.grab_focus();
+                view.pdf.find.select_region(0, -1);
                 return glib::Propagation::Stop;
             }
             if modifiers.is_empty() {
+                if key == gdk::Key::Escape && view.cancel_pdf_find() {
+                    return glib::Propagation::Stop;
+                }
                 if key == gdk::Key::Page_Down {
                     view.turn_pdf_page(true);
                     return glib::Propagation::Stop;
@@ -297,6 +345,12 @@ impl Pane {
             glib::Propagation::Proceed
         });
         self.panel.add_controller(keys);
+        let weak = Rc::downgrade(view);
+        self.panel.connect_unmap(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.cancel_pdf_find();
+            }
+        });
         let weak = Rc::downgrade(view);
         self.reload.connect_clicked(move |_| {
             if let Some(view) = weak
@@ -316,7 +370,15 @@ impl Pane {
         let weak = Rc::downgrade(view);
         self.find.connect_changed(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.pdf.find_from.set(0);
+                if view.cancel_pdf_find() {
+                    view.status.set_text("");
+                }
+                if view.pdf.find_index.take().is_some() {
+                    let buffer = view.pdf.text.buffer();
+                    buffer.remove_tag_by_name(QUOTE_TAG, &buffer.start_iter(), &buffer.end_iter());
+                    view.pdf.highlight_boxes.take();
+                    view.pdf.overlay.queue_draw();
+                }
                 view.sync_controls();
             }
         });
@@ -334,13 +396,30 @@ impl Pane {
         });
         let weak = Rc::downgrade(view);
         self.find_next.connect_clicked(move |_| {
-            if let Some(view) = weak.upgrade() {
+            if let Some(view) = weak.upgrade()
+                && !view.cancel_pdf_find()
+            {
                 view.find_in_pdf(false);
             }
         });
     }
 
-    pub(super) fn sync_controls(&self, ready: bool) {
+    pub(super) fn set_finding(&self, finding: bool) {
+        let (label, help) = if finding {
+            ("取消查找", "停止跨页查找（Esc）")
+        } else {
+            ("查找下一处", "下一处匹配（本页无更多匹配时自动跨页查找）")
+        };
+        if self.find_next.label().as_deref() != Some(label) {
+            self.find_next.set_label(label);
+            self.find_next.set_tooltip_text(Some(help));
+            crate::browser_chrome::accessible_text(&self.find_next, label, Some(help));
+            jwm_content_ui::accessibility::set_busy(&self.text, finding);
+        }
+    }
+
+    pub(super) fn sync_controls(&self, ready: bool, finding: bool) {
+        self.set_finding(finding);
         let shown = self.shown.borrow();
         self.previous
             .set_sensitive(ready && shown.as_ref().is_some_and(|page| page.page_number() > 1));
@@ -369,9 +448,9 @@ impl Pane {
                 .as_ref()
                 .is_some_and(|page| !page.text().trim().is_empty());
         let has_query = has_text && !self.find.text().trim().is_empty();
-        self.find.set_sensitive(has_text);
+        self.find.set_sensitive(has_text || finding);
         self.find_prev.set_sensitive(has_query);
-        self.find_next.set_sensitive(has_query);
+        self.find_next.set_sensitive(has_query || finding);
     }
 
     pub(super) fn has_selection(&self) -> bool {
@@ -437,7 +516,7 @@ impl Pane {
         self.page_label.set_text("");
         self.page_label.set_tooltip_text(None);
         self.no_text.set_visible(false);
-        self.find_from.set(0);
+        self.find_index.set(None);
         self.highlight_boxes.take();
         self.saved_page_boxes.borrow_mut().clear();
         self.overlay.queue_draw();
@@ -479,6 +558,8 @@ impl Pane {
         let (Some(before), Some(selection)) = (text.get(..range.start), text.get(range)) else {
             return;
         };
+        // An excerpt or another source of evidence can replace a find hit.
+        self.find_index.set(None);
         let start = before.chars().count() as i32;
         let end = start + selection.chars().count() as i32;
         let buffer = self.text.buffer();
@@ -848,12 +929,21 @@ impl View {
         );
     }
 
+    fn cancel_pdf_find(&self) -> bool {
+        if !matches!(*self.pending.borrow(), Some(Pending::PdfFind(_))) {
+            return false;
+        }
+        self.cancel();
+        self.status.set_text("已取消 PDF 查找。");
+        self.sync_controls();
+        true
+    }
+
     fn find_in_pdf(self: &Rc<Self>, backwards: bool) {
         if self.pending.borrow().is_some() || !self.is_pdf() || self.current().is_none() {
             return;
         }
-        let query = self.pdf.find.text();
-        let query = query.trim().to_owned();
+        let query = self.pdf.find.text().trim().to_owned();
         let Some(page) = self
             .pdf
             .shown
@@ -863,130 +953,83 @@ impl View {
         else {
             return;
         };
-        let text = page.text();
-        let matches = find_all_case_insensitive(text, &query);
-        if !matches.is_empty() {
-            let cursor = self.pdf.find_from.get();
-            let chosen = if backwards {
-                matches
-                    .iter()
-                    .rposition(|r| r.end < cursor)
-                    .map(|idx| (idx, matches[idx].clone()))
+        let matches = find_all_case_insensitive(page.text(), &query);
+        if let Some(hit) = PageHit::adjacent(&matches, self.pdf.find_index.get(), backwards) {
+            let message = if hit.total == 1 {
+                "已定位本页匹配文本。".to_owned()
             } else {
-                matches
-                    .iter()
-                    .position(|r| r.start >= cursor)
-                    .map(|idx| (idx, matches[idx].clone()))
+                format!("已定位本页匹配文本（{}/{}）。", hit.index + 1, hit.total)
             };
-            if let Some((idx, range)) = chosen {
-                self.pdf
-                    .find_from
-                    .set(if backwards { range.start } else { range.end });
-                let boxes = page
-                    .words()
-                    .iter()
-                    .filter(|word| word.range.start < range.end && word.range.end > range.start)
-                    .map(|word| word.bounds)
-                    .collect();
-                self.pdf.highlight(&page, range, boxes);
-                if matches.len() == 1 {
-                    self.status.set_text("已定位本页匹配文本。");
-                } else {
-                    self.status.set_text(&format!(
-                        "已定位本页匹配文本（{}/{}）。",
-                        idx + 1,
-                        matches.len()
-                    ));
-                }
-                return;
-            }
-        }
-        // Cross-page whole-PDF search when no further match on current page
-        let opened = page.document().clone();
-        let total_pages = opened.page_count();
-        let current_page = page.page_number();
-        if total_pages <= 1 {
-            if let Some(first) = matches.first() {
-                self.pdf.find_from.set(first.end);
-                let boxes = page
-                    .words()
-                    .iter()
-                    .filter(|word| word.range.start < first.end && word.range.end > first.start)
-                    .map(|word| word.bounds)
-                    .collect();
-                self.pdf.highlight(&page, first.clone(), boxes);
-                self.status
-                    .set_text(&format!("已回到本页第 1/{} 处匹配。", matches.len()));
-            } else {
-                self.status.set_text("整本 PDF 未找到所查文本。");
-            }
+            self.show_pdf_match(hit, &message);
             return;
         }
-        let Some(hold) = self.hold(opened.path()) else {
+
+        // Once all other pages have been checked, wrap to this page if
+        // possible. Keep only that one range while the worker is running.
+        let wrapped = PageHit::edge(&matches, backwards);
+        if page.document().page_count() <= 1 {
+            self.wrap_pdf_find(wrapped);
+            return;
+        }
+        let Some(hold) = self.hold(page.document().path()) else {
             return;
         };
         let render_dim = self.pdf.rendered_dimension.get().max(RENDER_DIMENSION);
         let needle = query.clone();
+        let source = Arc::clone(&page);
         self.status.set_text("正在整本 PDF 中跨页查找…");
         self.run(
-            Job::Read,
+            Job::PdfFind,
             Some(hold),
             move |mut store, cancel| {
-                let order: Vec<u32> = if backwards {
-                    (1..current_page)
-                        .rev()
-                        .chain((current_page + 1..=total_pages).rev())
-                        .collect()
-                } else {
-                    (current_page + 1..=total_pages)
-                        .chain(1..current_page)
-                        .collect()
-                };
-                let is_cancelled = || cancel.check().is_err();
-                let Ok(file) = std::fs::File::open(opened.path()) else {
-                    return Ok(None);
-                };
-                let Ok(pdf_doc) = jwm_pdf::PdfDocument::open(file, &is_cancelled) else {
-                    return Ok(None);
-                };
-                for target_page in order {
-                    if cancel.check().is_err() {
-                        return Ok(None);
-                    }
-                    let Ok(extracted) = pdf_doc.extract_page(target_page, &is_cancelled) else {
-                        continue;
-                    };
-                    let hits = find_all_case_insensitive(&extracted.text, &needle);
-                    if let Some(chosen) = if backwards { hits.last() } else { hits.first() } {
-                        let loaded = pdf_workspace::read_page(
-                            &mut store,
-                            &opened,
-                            target_page,
-                            render_dim,
-                            &cancel,
-                        )
-                        .map_err(error)?;
-                        return Ok(Some((loaded, chosen.clone(), hits.len())));
-                    }
-                }
-                Ok(None)
+                pdf_workspace::find_other_page(
+                    &mut store,
+                    &source,
+                    backwards,
+                    render_dim,
+                    &cancel,
+                    |text| PageHit::edge(&find_all_case_insensitive(text, &needle), backwards),
+                )
+                .map_err(error)
             },
             move |view, found| {
-                if let Some((loaded, range, count)) = found {
+                if view.pdf.find.text().trim() != query
+                    || !view
+                        .pdf
+                        .shown
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|shown| Arc::ptr_eq(shown, &page))
+                {
+                    return;
+                }
+                if let Some((loaded, hit)) = found {
                     let page_no = loaded.page_number();
                     view.display_pdf_page(loaded);
-                    view.pdf
-                        .find_from
-                        .set(if backwards { range.start } else { range.end });
-                    view.highlight_pdf_evidence(range);
-                    view.status.set_text(&format!(
-                        "已跳转至第 {page_no} 页（该页共 {count} 处匹配）。"
-                    ));
+                    let message =
+                        format!("已跳转至第 {page_no} 页（该页共 {} 处匹配）。", hit.total);
+                    view.show_pdf_match(hit, &message);
                 } else {
-                    view.status.set_text("整本 PDF 未找到所查文本。");
+                    view.wrap_pdf_find(wrapped);
                 }
             },
         );
+    }
+
+    fn wrap_pdf_find(&self, wrapped: Option<PageHit>) {
+        if let Some(hit) = wrapped {
+            let message = format!("已回到本页第 {}/{} 处匹配。", hit.index + 1, hit.total);
+            self.show_pdf_match(hit, &message);
+        } else {
+            self.status.set_text("整本 PDF 未找到所查文本。");
+        }
+    }
+
+    fn show_pdf_match(&self, hit: PageHit, message: &str) {
+        if self.highlight_pdf_evidence(hit.range) {
+            self.pdf.find_index.set(Some(hit.index));
+            self.status.set_text(message);
+        }
     }
 
     pub(super) fn highlight_pdf_evidence(&self, range: Range<usize>) -> bool {
@@ -1010,45 +1053,6 @@ impl View {
 pub(super) fn supports(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-}
-
-fn find_all_case_insensitive(haystack: &str, needle: &str) -> Vec<Range<usize>> {
-    if needle.is_empty() || haystack.is_empty() {
-        return Vec::new();
-    }
-    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle_chars.is_empty() {
-        return Vec::new();
-    }
-    let hay_indexed: Vec<(usize, char)> = haystack
-        .char_indices()
-        .flat_map(|(byte_idx, ch)| ch.to_lowercase().map(move |lower| (byte_idx, lower)))
-        .collect();
-    if hay_indexed.len() < needle_chars.len() {
-        return Vec::new();
-    }
-    let mut matches = Vec::new();
-    let mut i = 0usize;
-    let limit = hay_indexed.len() - needle_chars.len();
-    while i <= limit {
-        let matched = needle_chars
-            .iter()
-            .enumerate()
-            .all(|(j, &want)| hay_indexed[i + j].1 == want);
-        if matched {
-            let start = hay_indexed[i].0;
-            let last_byte = hay_indexed[i + needle_chars.len() - 1].0;
-            let end = haystack[last_byte..]
-                .chars()
-                .next()
-                .map_or(haystack.len(), |ch| last_byte + ch.len_utf8());
-            matches.push(start..end);
-            i += needle_chars.len();
-        } else {
-            i += 1;
-        }
-    }
-    matches
 }
 
 pub(super) fn error(failure: PdfWorkspaceError) -> String {
@@ -1075,6 +1079,30 @@ fn pdf_unavailable(reason: PdfAnchorUnavailable) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_pdf_matches_reverse_without_repeating_and_wrap_in_both_directions() {
+        let matches = find_all_case_insensitive("éÉé", "é");
+        assert_eq!(matches, [0..2, 2..4, 4..6]);
+        assert_eq!(
+            PageHit::adjacent(&matches, None, false).unwrap().range,
+            0..2
+        );
+        assert_eq!(
+            PageHit::adjacent(&matches, Some(2), true).unwrap().range,
+            2..4
+        );
+        assert_eq!(
+            PageHit::adjacent(&matches, Some(1), false).unwrap().range,
+            4..6
+        );
+        assert!(PageHit::adjacent(&matches, Some(2), false).is_none());
+        assert!(PageHit::adjacent(&matches, Some(0), true).is_none());
+        assert_eq!(PageHit::edge(&matches, true).unwrap().range, 4..6);
+        assert_eq!(PageHit::edge(&matches, false).unwrap().range, 0..2);
+        assert!(PageHit::edge(&[], true).is_none());
+        assert!(PageHit::edge(&[], false).is_none());
+    }
 
     #[test]
     fn overlay_paints_the_cropped_rotated_page_at_its_fitted_origin() {

@@ -38,6 +38,18 @@ fn until(mut ready: impl FnMut() -> bool, why: &str) {
     }
 }
 
+fn completion_keys(entry: &gtk::Entry) -> gtk::EventControllerKey {
+    let controllers = entry.observe_controllers();
+    (0..controllers.n_items())
+        .find_map(|index| {
+            let keys = controllers
+                .item(index)
+                .and_downcast::<gtk::EventControllerKey>()?;
+            (keys.name().as_deref() == Some("jwm-files-location-completion-keys")).then_some(keys)
+        })
+        .unwrap()
+}
+
 #[test]
 #[ignore = "requires a private X11 or Wayland display (X11 uses xdotool); run in its own process"]
 fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits() {
@@ -104,15 +116,7 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
         .clone()
         .downcast::<gtk::Label>()
         .unwrap();
-    let controllers = entry.observe_controllers();
-    let keys = (0..controllers.n_items())
-        .find_map(|index| {
-            let keys = controllers
-                .item(index)
-                .and_downcast::<gtk::EventControllerKey>()?;
-            (keys.name().as_deref() == Some("jwm-files-location-completion-keys")).then_some(keys)
-        })
-        .unwrap();
+    let keys = completion_keys(&entry);
     let action =
         |name: &str| gtk::prelude::WidgetExt::activate_action(&browser, name, None).unwrap();
     let at = |path: &Path, count| {
@@ -257,13 +261,15 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
     );
     visit_base();
 
-    edit("~/hom");
-    tab();
-    matched(&home_choice);
-    assert_eq!(entry.text(), "~/home-choice/");
-    entry.emit_activate();
-    at(&home_choice, 1);
-    visit_base();
+    for prefix in ["~/", "~//"] {
+        edit(&format!("{prefix}hom"));
+        tab();
+        matched(&home_choice);
+        assert_eq!(entry.text().as_str(), format!("{prefix}home-choice/"));
+        entry.emit_activate();
+        at(&home_choice, 1);
+        visit_base();
+    }
 
     fs::write(raw.join(".hidden"), b"hidden refresh marker").unwrap();
     let raw_uri = gio::File::for_path(&raw).uri().to_string();
@@ -378,6 +384,126 @@ fn native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits
         crate::native_path::resolve_location(entry.text().as_str(), &base, &home).unwrap(),
         home_choice
     );
+
+    // The second editor must use the comparison directory, not the main
+    // window's working directory or the process working directory.
+    let literal = base.join("quote' and \\ and space ");
+    fs::create_dir(&literal).unwrap();
+    fs::write(literal.join("literal-marker"), b"literal").unwrap();
+    action("win.comparison-pane");
+    let comparison = |name: &str| {
+        descendants(browser.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == name)
+            .unwrap()
+    };
+    let right = comparison("jwm-files-comparison-list")
+        .downcast::<gtk::ListView>()
+        .unwrap();
+    let right_model = right
+        .model()
+        .and_downcast::<gtk::MultiSelection>()
+        .unwrap()
+        .model()
+        .and_downcast::<FileRowModel>()
+        .unwrap();
+    let right_entry = comparison("jwm-files-comparison-path-entry")
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    let right_status = comparison("jwm-files-comparison-status")
+        .downcast::<gtk::Label>()
+        .unwrap();
+    let has_row = |name: &str| {
+        (0..right_model.n_items()).any(|i| right_model.native_name_at(i).is_some_and(|n| n == name))
+    };
+    until(
+        || right.is_mapped() && has_row("marker"),
+        "comparison ready",
+    );
+    let open_right = || {
+        assert!(right.grab_focus());
+        if backend == "x11" {
+            pointer(&["key", "--clearmodifiers", "ctrl+l"]);
+        } else {
+            action("win.location");
+        }
+        until(
+            || right_entry.is_mapped() && right_entry.selection_bounds().is_some(),
+            "Ctrl+L selects the comparison address",
+        );
+        assert!(!entry.is_mapped());
+    };
+    let right_tab = |text: &str| {
+        right_entry.set_text(text);
+        right_entry.set_position(-1);
+        let keys = completion_keys(&right_entry);
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::Tab.into_glib(),
+                &0u32,
+                &gtk::gdk::ModifierType::empty()
+            ]
+        ));
+    };
+    open_right();
+    right_entry.set_text(base.to_str().unwrap());
+    right_entry.emit_activate();
+    until(
+        || has_row("unique%20"),
+        "comparison visited a different directory",
+    );
+    open_right();
+    right_tab("uni");
+    until(
+        || right_entry.text() == "unique%20/",
+        "comparison-relative completion",
+    );
+    right_tab(&raw_uri);
+    until(
+        || right_entry.text() == format!("{raw_uri}/"),
+        "comparison raw URI completion",
+    );
+    right_entry.emit_activate();
+    until(
+        || has_row(proof),
+        "comparison opened the raw directory instead of its lookalike",
+    );
+    open_right();
+    assert_eq!(right_entry.text().trim_end_matches('/'), raw_uri);
+    let saved = right_status.text();
+    right_tab("sftp://elsewhere.invalid/folder");
+    assert_eq!(right_status.text(), "仅支持本地目录路径。");
+    right_entry.set_text("file://elsewhere.invalid/folder");
+    right_entry.emit_activate();
+    assert!(right_entry.is_mapped() && has_row(proof));
+    assert_eq!(right_status.text(), "仅支持有效的本地文件 URI。");
+    right_entry.set_text(literal.to_str().unwrap());
+    assert_eq!(right_status.text(), saved);
+    right_entry.emit_activate();
+    until(
+        || has_row("literal-marker"),
+        "trailing spaces and literal backslashes preserved",
+    );
+    open_right();
+    assert_eq!(right_entry.text().as_str(), literal.to_str().unwrap());
+    right_tab("~/hom");
+    until(
+        || right_entry.text() == "~/home-choice/",
+        "comparison uses the window home",
+    );
+    right_tab("~///hom");
+    until(
+        || right_entry.text() == "~///home-choice/",
+        "repeated separators keep the comparison address under the window home",
+    );
+    right_entry.emit_activate();
+    until(
+        || has_row("marker"),
+        "comparison resolved the home-relative address",
+    );
+    at(&home_choice, 1);
+    action("win.comparison-pane");
     browser.close();
     println!(
         "GTK4 location completion: Ctrl+L/Tab/Enter preserved relative, home, literal-percent and raw file-URI directory targets"

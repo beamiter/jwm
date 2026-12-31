@@ -3,6 +3,8 @@
 #[path = "panel_material.rs"]
 mod material;
 
+pub(super) use material::CardBackground;
+
 use crate::backend::{
     compositor_common::{
         dock_group, panel_text,

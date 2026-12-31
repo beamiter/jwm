@@ -33,6 +33,55 @@ fn initial_root_size(live: Option<(u32, u32)>, startup: (u32, u32)) -> (u32, u32
 }
 
 impl<C: CompositorConnection> Compositor<C> {
+    pub(super) fn window_uniforms(gl: &glow::Context, program: glow::Program) -> WindowUniforms {
+        unsafe {
+            WindowUniforms {
+                projection: gl.get_uniform_location(program, "u_projection"),
+                rect: gl.get_uniform_location(program, "u_rect"),
+                texture: gl.get_uniform_location(program, "u_texture"),
+                opacity: gl.get_uniform_location(program, "u_opacity"),
+                radius: gl.get_uniform_location(program, "u_radius"),
+                size: gl.get_uniform_location(program, "u_size"),
+                dim: gl.get_uniform_location(program, "u_dim"),
+                desat: gl.get_uniform_location(program, "u_desat"),
+                uv_rect: gl.get_uniform_location(program, "u_uv_rect"),
+                ripple_progress: gl.get_uniform_location(program, "u_ripple_progress"),
+                ripple_amplitude: gl.get_uniform_location(program, "u_ripple_amplitude"),
+            }
+        }
+    }
+
+    pub(super) fn hud_text_uniforms(gl: &glow::Context, program: glow::Program) -> HudTextUniforms {
+        unsafe {
+            HudTextUniforms {
+                panel_filters: gl.get_uniform_location(program, "u_panel_filters"),
+                projection: gl.get_uniform_location(program, "u_projection"),
+                rect: gl.get_uniform_location(program, "u_rect"),
+                texture: gl.get_uniform_location(program, "u_texture"),
+                opacity: gl.get_uniform_location(program, "u_opacity"),
+            }
+        }
+    }
+
+    pub(super) fn filtered_panel_program<U>(
+        &self,
+        name: &str,
+        fragment: &str,
+        uniforms: fn(&glow::Context, glow::Program) -> U,
+    ) -> Option<FilteredPanelProgram<U>> {
+        let program = self
+            .shader_cache
+            .get_or_compile(&self.gl, name, shaders::VERTEX_SHADER, fragment)
+            .map_err(|error| log::warn!("compositor: {name} color filters unavailable: {error}"))
+            .ok()?;
+        Some(FilteredPanelProgram {
+            program,
+            uniforms: uniforms(&self.gl, program),
+            filters: unsafe { self.gl.get_uniform_location(program, "u_panel_filters") },
+            correction: unsafe { self.gl.get_uniform_location(program, "u_panel_projection") },
+        })
+    }
+
     pub(crate) fn new(
         conn: Arc<C>,
         root: u32,
@@ -165,21 +214,7 @@ impl<C: CompositorConnection> Compositor<C> {
         )?;
 
         // Cache uniform locations (avoids per-frame string lookups)
-        let win_uniforms = unsafe {
-            WindowUniforms {
-                projection: gl.get_uniform_location(program, "u_projection"),
-                rect: gl.get_uniform_location(program, "u_rect"),
-                texture: gl.get_uniform_location(program, "u_texture"),
-                opacity: gl.get_uniform_location(program, "u_opacity"),
-                radius: gl.get_uniform_location(program, "u_radius"),
-                size: gl.get_uniform_location(program, "u_size"),
-                dim: gl.get_uniform_location(program, "u_dim"),
-                desat: gl.get_uniform_location(program, "u_desat"),
-                uv_rect: gl.get_uniform_location(program, "u_uv_rect"),
-                ripple_progress: gl.get_uniform_location(program, "u_ripple_progress"),
-                ripple_amplitude: gl.get_uniform_location(program, "u_ripple_amplitude"),
-            }
-        };
+        let win_uniforms = Self::window_uniforms(&gl, program);
         let shadow_uniforms = unsafe {
             ShadowUniforms {
                 projection: gl.get_uniform_location(shadow_program, "u_projection"),
@@ -344,6 +379,7 @@ impl<C: CompositorConnection> Compositor<C> {
         )?;
         let glass_uniforms = unsafe {
             GlassUniforms {
+                panel_filters: gl.get_uniform_location(glass_program, "u_panel_filters"),
                 projection: gl.get_uniform_location(glass_program, "u_projection"),
                 rect: gl.get_uniform_location(glass_program, "u_rect"),
                 backdrop: gl.get_uniform_location(glass_program, "u_backdrop"),
@@ -393,14 +429,7 @@ impl<C: CompositorConnection> Compositor<C> {
             shaders::VERTEX_SHADER,
             shaders::HUD_TEXT_FRAGMENT_SHADER,
         )?;
-        let hud_text_uniforms = unsafe {
-            HudTextUniforms {
-                projection: gl.get_uniform_location(hud_text_program, "u_projection"),
-                rect: gl.get_uniform_location(hud_text_program, "u_rect"),
-                texture: gl.get_uniform_location(hud_text_program, "u_texture"),
-                opacity: gl.get_uniform_location(hud_text_program, "u_opacity"),
-            }
-        };
+        let hud_text_uniforms = Self::hud_text_uniforms(&gl, hud_text_program);
 
         let annotation_line_program = Self::optional_program(
             &shader_cache,
@@ -770,19 +799,6 @@ impl<C: CompositorConnection> Compositor<C> {
             None
         };
 
-        // Create post-process FBO (features 8/9/10) — needed if any post-processing is active
-        let needs_postprocess = behavior.color_temperature != 0.0
-            || behavior.saturation != 1.0
-            || behavior.brightness != 1.0
-            || behavior.contrast != 1.0
-            || behavior.invert_colors
-            || behavior.grayscale;
-        let postprocess_fbo = if needs_postprocess {
-            unsafe { Self::create_scene_fbo(&gl, screen_w, screen_h).ok() }
-        } else {
-            None
-        };
-
         let mut waterlily = WaterlilyLayer::new(screen_w, screen_h);
         waterlily.initialize_gpu(&gl, shaders::VERTEX_SHADER, |name, vs, fs| {
             if name.starts_with("jelly_") {
@@ -857,7 +873,7 @@ impl<C: CompositorConnection> Compositor<C> {
         );
         let hdr_output_10bit = graphics.output_is_10bit();
 
-        Ok(Self {
+        let mut compositor = Self {
             conn,
             graphics,
             overlay_window,
@@ -890,6 +906,7 @@ impl<C: CompositorConnection> Compositor<C> {
             damage_render_pending: false,
             context_current: true,
             last_scene_hash: 0,
+            last_swapped_focus: None,
             corner_radius: behavior.corner_radius,
             shadow_enabled: behavior.shadow_enabled,
             shadow_radius: behavior.shadow_radius,
@@ -972,7 +989,7 @@ impl<C: CompositorConnection> Compositor<C> {
             // Feature 8: color management
             postprocess_program,
             postprocess_uniforms,
-            postprocess_fbo,
+            postprocess_fbo: None,
             color_temperature: behavior.color_temperature,
             saturation: behavior.saturation,
             brightness: behavior.brightness,
@@ -997,6 +1014,9 @@ impl<C: CompositorConnection> Compositor<C> {
             hud_uniforms,
             hud_text_program,
             hud_text_uniforms,
+            panel_colors_active: false,
+            filtered_preview: Default::default(),
+            filtered_text: Default::default(),
             annotation_line_program,
             annotation_line_uniforms,
             hud_textures: [None; 4],
@@ -1423,7 +1443,13 @@ impl<C: CompositorConnection> Compositor<C> {
             scratch_refresh_wins: Vec::new(),
             scratch_new_pixmaps: Vec::new(),
             scratch_swap_damage: Vec::with_capacity(16 * 4),
-        })
+        };
+        // Use the draw path's predicates even on the first frame. A single
+        // accessibility effect may be enabled without any color adjustments.
+        if compositor.needs_postprocess() || compositor.needs_final_brightness() {
+            compositor.ensure_postprocess_fbo();
+        }
+        Ok(compositor)
     }
 
     /// Compile one effect's program, degrading to a stand-in that draws nothing

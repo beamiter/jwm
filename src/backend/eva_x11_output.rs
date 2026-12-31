@@ -55,91 +55,74 @@ impl EvaX11OutputProbe {
         if !power_visible(capable, power) {
             return false;
         }
-        window.is_none_or(|window| self.host_window_visible(connection, window))
+        window.is_none_or(|window| host_window_visible(connection, window).unwrap_or(false))
     }
-    fn host_window_visible(&self, connection: &RustConnection, window: u32) -> bool {
-        let Some(attributes) = connection
-            .get_window_attributes(window)
+}
+
+// An independent display check for every request. Pair the host queries
+// before waiting for either reply, then do the same for its root. Never
+// retain the previous mapping, position or active monitors between calls.
+fn host_window_visible(connection: &RustConnection, window: u32) -> Option<bool> {
+    let attributes = connection.get_window_attributes(window).ok()?;
+    let geometry = connection.get_geometry(window).ok()?;
+    if attributes.reply().ok()?.map_state != xproto::MapState::VIEWABLE {
+        return Some(false);
+    }
+    let geometry = geometry.reply().ok()?;
+    let position = connection
+        .translate_coordinates(window, geometry.root, 0, 0)
+        .ok()?;
+    let (root, monitors) = match connection
+        .extension_information(randr::X11_EXTENSION_NAME)
+        .ok()?
+    {
+        None => (Some(connection.get_geometry(geometry.root).ok()?), None),
+        Some(_) => (
+            None,
+            randr::get_monitors(connection, geometry.root, true).ok(),
+        ),
+    };
+    let position = position.reply().ok()?;
+    let rect = [
+        position.dst_x as f32,
+        position.dst_y as f32,
+        geometry.width as f32,
+        geometry.height as f32,
+    ];
+    let visible = |output| {
+        crate::backend::compositor_common::eva_overlay::eva_viewport_on_output(rect, output)
+    };
+    if let Some(root) = root {
+        let root = root.reply().ok()?;
+        return Some(visible([0.0, 0.0, root.width as f32, root.height as f32]));
+    }
+    if let Some(monitors) = monitors.and_then(|cookie| cookie.reply().ok()) {
+        return Some(
+            monitors
+                .monitors
+                .iter()
+                .any(|o| visible([o.x as f32, o.y as f32, o.width as f32, o.height as f32])),
+        );
+    }
+    // RandR before 1.5 has no GetMonitors. Check active CRTCs as before.
+    let resources = randr::get_screen_resources_current(connection, geometry.root)
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(resources.crtcs.iter().any(|crtc| {
+        randr::get_crtc_info(connection, *crtc, resources.config_timestamp)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
-        else {
-            return false;
-        };
-        if attributes.map_state != xproto::MapState::VIEWABLE {
-            return false;
-        }
-        let Some(geometry) = connection
-            .get_geometry(window)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-        else {
-            return false;
-        };
-        let Some(position) = connection
-            .translate_coordinates(window, geometry.root, 0, 0)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-        else {
-            return false;
-        };
-        let rect = [
-            position.dst_x as f32,
-            position.dst_y as f32,
-            geometry.width as f32,
-            geometry.height as f32,
-        ];
-        let outputs = match connection.extension_information(randr::X11_EXTENSION_NAME) {
-            Ok(None) => connection
-                .get_geometry(geometry.root)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .map(|root| vec![[0.0, 0.0, root.width as f32, root.height as f32]]),
-            Ok(Some(_)) => {
-                if let Some(monitors) = randr::get_monitors(connection, geometry.root, true)
-                    .ok()
-                    .and_then(|cookie| cookie.reply().ok())
-                {
-                    Some(
-                        monitors
-                            .monitors
-                            .iter()
-                            .map(|o| [o.x as f32, o.y as f32, o.width as f32, o.height as f32])
-                            .collect(),
-                    )
-                } else {
-                    let resources = randr::get_screen_resources_current(connection, geometry.root)
-                        .ok()
-                        .and_then(|cookie| cookie.reply().ok());
-                    resources.map(|resources| {
-                        resources
-                            .crtcs
-                            .iter()
-                            .filter_map(|crtc| {
-                                randr::get_crtc_info(connection, *crtc, resources.config_timestamp)
-                                    .ok()
-                                    .and_then(|cookie| cookie.reply().ok())
-                            })
-                            .filter(|crtc| crtc.mode != 0)
-                            .map(|crtc| {
-                                [
-                                    crtc.x as f32,
-                                    crtc.y as f32,
-                                    crtc.width as f32,
-                                    crtc.height as f32,
-                                ]
-                            })
-                            .collect()
-                    })
-                }
-            }
-            Err(_) => None,
-        };
-        outputs.is_some_and(|outputs: Vec<[f32; 4]>| {
-            outputs.into_iter().any(|output| {
-                crate::backend::compositor_common::eva_overlay::eva_viewport_on_output(rect, output)
+            .is_some_and(|crtc| {
+                crtc.mode != 0
+                    && visible([
+                        crtc.x as f32,
+                        crtc.y as f32,
+                        crtc.width as f32,
+                        crtc.height as f32,
+                    ])
             })
-        })
-    }
+    }))
 }
 
 fn power_visible(capable: Option<bool>, reply: Option<(bool, dpms::DPMSMode)>) -> bool {
@@ -225,8 +208,21 @@ mod tests {
         connection.unmap_window(window).unwrap().check().unwrap();
         connection.get_input_focus().unwrap().reply().unwrap();
         assert!(!probe.visible(Some(window)));
+        // A hidden host drops its geometry cookie. Its reply must not be
+        // mistaken for a later one on the same probe connection.
+        connection.map_window(window).unwrap().check().unwrap();
+        for (x, visible) in [(0, true), (-2, false), (0, true)] {
+            connection
+                .configure_window(window, &xproto::ConfigureWindowAux::new().x(x))
+                .unwrap()
+                .check()
+                .unwrap();
+            assert_eq!(probe.visible(Some(window)), visible);
+        }
         connection.destroy_window(window).unwrap().check().unwrap();
         connection.get_input_focus().unwrap().reply().unwrap();
         assert!(!probe.visible(Some(window)));
+        assert!(!probe.visible(Some(window)));
+        assert!(probe.visible(Some(connection.setup().roots[screen].root)));
     }
 }

@@ -27,7 +27,8 @@ use super::{
     AlreadyHasRole, BufferAssignment, CompositorHandler, Damage, Rectangle, RectangleKind, RegionAttributes,
     SurfaceAttributes,
     cache::Cacheable,
-    tree::{Location, PrivateSurfaceData},
+    subsurface_layout::{Location, SubsurfaceLayout},
+    tree::PrivateSurfaceData,
 };
 
 use tracing::trace;
@@ -354,6 +355,9 @@ where
         // We let the destruction hooks run first and then tell the compositor handler the surface was
         // destroyed.
         self.alive_tracker.destroy_notify();
+        if PrivateSurfaceData::get_parent(surface).is_some() {
+            state.subsurface_removed(surface);
+        }
         state.destroyed(surface);
 
         // Remove the surface after the callback is invoked.
@@ -476,15 +480,27 @@ where
                     return;
                 }
 
-                data_init.init(
+                let role = data_init.init(
                     id,
                     SubsurfaceUserData {
                         surface: surface.clone(),
+                        parent: parent.downgrade(),
                     },
                 );
+                PrivateSurfaceData::with_states(&parent, |states| {
+                    states
+                        .cached_state
+                        .get::<SubsurfaceLayout>()
+                        .pending()
+                        .add(&parent, &surface, &role);
+                });
 
                 super::with_states(&surface, |states| {
-                    states.data_map.insert_if_missing_threadsafe(SubsurfaceState::new)
+                    if !states.data_map.insert_if_missing_threadsafe(SubsurfaceState::new) {
+                        // A surviving surface can acquire a new parent after
+                        // destruction of the old parent or subsurface role.
+                        SubsurfaceState::reset(states);
+                    }
                 });
 
                 state.new_subsurface(&surface, &parent);
@@ -503,6 +519,7 @@ where
 #[derive(Debug)]
 pub struct SubsurfaceUserData {
     surface: WlSurface,
+    parent: wayland_server::Weak<WlSurface>,
 }
 
 impl SubsurfaceUserData {
@@ -544,6 +561,16 @@ pub(crate) struct SubsurfaceState {
 }
 
 impl SubsurfaceState {
+    fn reset(state: &super::SurfaceData) {
+        state
+            .data_map
+            .get::<Self>()
+            .unwrap()
+            .sync
+            .store(true, Ordering::Release);
+        *state.cached_state.get::<SubsurfaceCachedState>() = Default::default();
+    }
+
     fn new() -> SubsurfaceState {
         SubsurfaceState {
             sync: AtomicBool::new(true),
@@ -584,36 +611,44 @@ where
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
+        // A role whose parent was destroyed cannot affect a later role
+        // acquired by this wl_surface.
+        let Ok(parent) = self.parent.upgrade() else { return };
+        if !self.surface.is_alive() {
+            return;
+        }
+        let reorder = |to, sibling: WlSurface| {
+            let result = PrivateSurfaceData::with_states(&parent, |states| {
+                states
+                    .cached_state
+                    .get::<SubsurfaceLayout>()
+                    .pending()
+                    .reorder(&self.surface, to, &sibling)
+            });
+            if result.is_err() {
+                subsurface.post_error(
+                    wl_subsurface::Error::BadSurface,
+                    "Provided surface is not a sibling or parent.",
+                );
+            }
+        };
         match request {
             wl_subsurface::Request::SetPosition { x, y } => {
                 let client_scale = state.client_compositor_state(client).client_scale();
-                PrivateSurfaceData::with_states(&self.surface, |state| {
-                    state
+                let point = Point::<i32, Client>::from((x, y))
+                    .to_f64()
+                    .to_logical(client_scale)
+                    .to_i32_round();
+                PrivateSurfaceData::with_states(&parent, |states| {
+                    states
                         .cached_state
-                        .get::<SubsurfaceCachedState>()
+                        .get::<SubsurfaceLayout>()
                         .pending()
-                        .location = Point::<i32, Client>::from((x, y))
-                        .to_f64()
-                        .to_logical(client_scale)
-                        .to_i32_round();
+                        .position(&self.surface, point);
                 })
             }
-            wl_subsurface::Request::PlaceAbove { sibling } => {
-                if let Err(()) = PrivateSurfaceData::reorder(&self.surface, Location::After, &sibling) {
-                    subsurface.post_error(
-                        wl_subsurface::Error::BadSurface,
-                        "Provided surface is not a sibling or parent.",
-                    )
-                }
-            }
-            wl_subsurface::Request::PlaceBelow { sibling } => {
-                if let Err(()) = PrivateSurfaceData::reorder(&self.surface, Location::Before, &sibling) {
-                    subsurface.post_error(
-                        wl_subsurface::Error::BadSurface,
-                        "Provided surface is not a sibling or parent.",
-                    )
-                }
-            }
+            wl_subsurface::Request::PlaceAbove { sibling } => reorder(Location::After, sibling),
+            wl_subsurface::Request::PlaceBelow { sibling } => reorder(Location::Before, sibling),
             wl_subsurface::Request::SetSync => PrivateSurfaceData::with_states(&self.surface, |state| {
                 state
                     .data_map
@@ -639,23 +674,15 @@ where
 
     fn destroyed(
         &self,
-        _state: &mut D,
+        state: &mut D,
         _client_id: wayland_server::backend::ClientId,
         _object: &WlSubsurface,
     ) {
-        PrivateSurfaceData::unset_parent(&self.surface);
-        PrivateSurfaceData::with_states(&self.surface, |state| {
-            state
-                .data_map
-                .get::<SubsurfaceState>()
-                .unwrap()
-                .sync
-                .store(true, Ordering::Release);
-
-            let mut guard = state.cached_state.get::<SubsurfaceCachedState>();
-            *guard.pending() = Default::default();
-            *guard.current() = Default::default();
-        });
+        if !self.parent.is_alive() || !PrivateSurfaceData::unset_parent(&self.surface) {
+            return;
+        }
+        state.subsurface_removed(&self.surface);
+        PrivateSurfaceData::with_states(&self.surface, SubsurfaceState::reset);
     }
 }
 

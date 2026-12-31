@@ -255,6 +255,41 @@ enum QueryResult {
     Filtered(filters::Projection),
 }
 
+/// Complete name hits in the full, sorted directory, before any metadata
+/// conditions. Neither the visible row numbers nor the visible subset can
+/// recover matches when a size, age, type or tag condition changes.
+struct SparseNames {
+    source: std::sync::Weak<Vec<FileEntry>>,
+    rows: Vec<usize>,
+}
+
+impl SparseNames {
+    fn eligible(total: usize, matched: usize) -> bool {
+        matched <= 1024 && matched <= total / 8
+    }
+
+    fn new(source: &Arc<Vec<FileEntry>>, rows: Vec<usize>) -> Option<Self> {
+        Self::eligible(source.len(), rows.len()).then(|| Self {
+            source: Arc::downgrade(source),
+            rows,
+        })
+    }
+
+    fn candidates(
+        self,
+        source: &Arc<Vec<FileEntry>>,
+        previous: &str,
+        text: &str,
+        query: &NameQuery,
+    ) -> Option<Vec<usize>> {
+        if !self.source.ptr_eq(&Arc::downgrade(source)) {
+            return None;
+        }
+        let same = text.trim() == previous.trim();
+        (same || query.refines(&NameQuery::parse_search(previous.trim())?.1)).then_some(self.rows)
+    }
+}
+
 fn run_query(
     source: &Arc<Vec<FileEntry>>,
     query: Option<NameQuery>,
@@ -276,31 +311,73 @@ fn run_query(
     }
 }
 
+fn start_query(
+    source: Arc<Vec<FileEntry>>,
+    query: Option<NameQuery>,
+    candidates: Option<Vec<usize>>,
+    criteria: Option<filters::Criteria>,
+    cancel: Cancellation,
+) -> gio::JoinHandle<Result<QueryResult, jwm_file_core::ListError>> {
+    #[cfg(test)]
+    let barrier = PAUSE_NEXT_QUERY.with(RefCell::take);
+    gio::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(barrier) = &barrier {
+            let _ = barrier
+                .resume
+                .recv_timeout(std::time::Duration::from_secs(3));
+        }
+        let result = run_query(&source, query, candidates, criteria, &cancel);
+        #[cfg(test)]
+        if let Some(barrier) = barrier {
+            let _ = barrier.finished.send(());
+        }
+        result
+    })
+}
+
+/// The comparison pane uses literal names, even for text starting with "all:".
+/// Keep the same cancellable matching and projection work off the GTK thread.
+pub(super) fn project_literal(
+    source: Arc<Vec<FileEntry>>,
+    query: NameQuery,
+    cancel: Cancellation,
+) -> impl Future<Output = Option<Arc<Vec<FileEntry>>>> {
+    let criteria = filters::Filter::default().snapshot();
+    let worker = start_query(source, Some(query), None, Some(criteria), cancel);
+    async move {
+        let Ok(Ok(QueryResult::Filtered(projection))) = worker.await else {
+            return None;
+        };
+        Some(projection.entries)
+    }
+}
+
 enum MatchRows {
     Found(Vec<usize>),
-    Visible(usize),
+    Visible(usize, Option<SparseNames>),
 }
 
 impl MatchRows {
     fn len(&self) -> usize {
         match self {
             Self::Found(rows) => rows.len(),
-            Self::Visible(count) => *count,
+            Self::Visible(count, _) => *count,
         }
     }
 
     fn position(&self, index: usize) -> usize {
         match self {
             Self::Found(rows) => rows[index],
-            Self::Visible(_) => index,
+            Self::Visible(..) => index,
         }
     }
 
     fn bitset(&self, count: u32) -> Option<gtk::Bitset> {
         match self {
             Self::Found(rows) => matching_bitset(rows, count),
-            Self::Visible(n) if *n == count as usize => Some(gtk::Bitset::new_range(0, count)),
-            Self::Visible(_) => None,
+            Self::Visible(n, _) if *n == count as usize => Some(gtk::Bitset::new_range(0, count)),
+            Self::Visible(..) => None,
         }
     }
 }
@@ -327,9 +404,42 @@ enum Intent {
     SelectAll(gtk::Bitset),
 }
 
+/// Only the current request owns the busy indication. Release it when the
+/// request is retired, even if GTK never receives the worker's reply.
+pub(super) struct QueryWork {
+    cancel: Cancellation,
+    view: Option<glib::WeakRef<gtk::Widget>>,
+}
+
+impl QueryWork {
+    pub(super) fn start(view: Option<impl IsA<gtk::Widget>>) -> Self {
+        let view = view.map(|view| {
+            jwm_content_ui::accessibility::set_busy(&view, true);
+            view.upcast_ref::<gtk::Widget>().downgrade()
+        });
+        Self {
+            cancel: Cancellation::default(),
+            view,
+        }
+    }
+
+    pub(super) fn cancellation(&self) -> Cancellation {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for QueryWork {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(view) = self.view.as_ref().and_then(glib::WeakRef::upgrade) {
+            jwm_content_ui::accessibility::set_busy(&view, false);
+        }
+    }
+}
+
 struct Pending {
     target: Target,
-    cancel: Cancellation,
+    work: QueryWork,
     intent: Option<Intent>,
 }
 
@@ -339,12 +449,22 @@ struct Matches {
     cursor: Option<usize>,
 }
 
+impl Matches {
+    fn into_refinement(self) -> Option<(String, SparseNames)> {
+        let names = match self.rows {
+            MatchRows::Found(rows) => SparseNames::new(&self.target.entries, rows)?,
+            MatchRows::Visible(_, names) => names?,
+        };
+        Some((self.target.text, names))
+    }
+}
+
 #[derive(Default)]
 struct Requests {
     generation: u64,
     pending: Option<Pending>,
     matches: Option<Matches>,
-    refinement: Option<Matches>,
+    refinement: Option<(String, SparseNames)>,
 }
 
 #[cfg(test)]
@@ -375,6 +495,25 @@ pub(super) fn pause_next_query() -> (std::sync::mpsc::Sender<()>, std::sync::mps
         );
     });
     (release, done)
+}
+
+/// GtkSearchEntry emits an empty search-changed while replacing text.
+/// Keep GTK's delay for typing but use the final text notification to
+/// recognize a real clear without exposing an intermediate full directory.
+pub(super) fn connect_folder_search(entry: &gtk::SearchEntry, search: impl Fn() + Clone + 'static) {
+    entry.connect_search_changed({
+        let search = search.clone();
+        move |entry| {
+            if !entry.text().is_empty() {
+                search();
+            }
+        }
+    });
+    entry.connect_text_notify(move |entry| {
+        if entry.text().is_empty() {
+            search();
+        }
+    });
 }
 
 pub(super) struct Finder {
@@ -467,12 +606,10 @@ impl Finder {
 
     fn reset_requests(&self, edited: bool) -> u64 {
         let mut r = self.requests.borrow_mut();
-        if let Some(pending) = r.pending.take() {
-            pending.cancel.cancel();
-        }
+        let pending = r.pending.take();
         if edited {
             if let Some(matches) = r.matches.take() {
-                r.refinement = (matches.rows.len() <= 1024).then_some(matches);
+                r.refinement = matches.into_refinement();
             }
         } else {
             r.matches = None;
@@ -481,6 +618,7 @@ impl Finder {
         r.generation = r.generation.wrapping_add(1);
         let generation = r.generation;
         drop(r);
+        drop(pending);
         self.next.set_sensitive(false);
         self.prev.set_sensitive(false);
         self.select_matches.set_sensitive(false);
@@ -547,7 +685,7 @@ impl Finder {
         self.remember_tab();
         self.extra.sync();
         self.sync_filter_actions();
-        self.reset();
+        self.reset_requests(true);
         self.query(None);
     }
 
@@ -599,19 +737,12 @@ impl Finder {
         };
         // items_changed synchronously notifies the inspector and selection
         // actions, which must already see the same rows as the list model.
-        if model.n_items() > 1024 || entries.len() > 1024 {
-            let list_active = self
-                .views
-                .upgrade()
-                .is_some_and(|views| views.visible_child_name().as_deref() == Some("list"));
-            if list_active {
-                self.grid_initializer.park_hidden_factory();
-                if !model.represents(&prior) || !Arc::ptr_eq(&state.borrow().entries, &entries) {
-                    return None;
-                }
-            }
+        self.grid_initializer
+            .prepare_snapshot(&self.views, model.n_items(), entries.len());
+        if !model.represents(&prior) || !Arc::ptr_eq(&state.borrow().entries, &entries) {
+            return None;
         }
-        model.replace_filtered(entries.clone());
+        model.replace(entries.clone());
         if !model.represents(&entries) {
             return None;
         }
@@ -710,6 +841,10 @@ impl Finder {
             self.info.set_text("请等待目录加载完成，再按回车查找。");
             return;
         };
+        let Some(state) = self.browser.upgrade() else {
+            return;
+        };
+        let source = state.borrow().full_entries().clone();
         let candidates = {
             let mut requests = self.requests.borrow_mut();
             if let Some(pending) = requests.pending.as_mut()
@@ -731,60 +866,31 @@ impl Finder {
                 }
                 return;
             }
-            requests.refinement.take().and_then(|ready| {
-                let same_snapshot = Arc::ptr_eq(&ready.target.entries, &entries);
-                let narrower = query
-                    .as_ref()?
-                    .refines(&NameQuery::parse_search(ready.target.text.trim())?.1);
-                match ready.rows {
-                    MatchRows::Found(rows)
-                        if same_snapshot && narrower && rows.len() <= entries.len() / 8 =>
-                    {
-                        Some(rows)
-                    }
-                    _ => None,
-                }
+            requests.refinement.take().and_then(|(previous, names)| {
+                names.candidates(&source, &previous, text.as_str(), query.as_ref()?)
             })
         };
         #[cfg(test)]
         REFINEMENT_WITNESS.with(|witness| witness.set(candidates.as_ref().map(Vec::len)));
         let generation = self.reset();
-        let Some(state) = self.browser.upgrade() else {
-            return;
-        };
-        let source = state.borrow().full_entries().clone();
         let criteria = projecting.then(|| self.filter().snapshot());
         self.info.set_text(if projecting {
             "正在筛选…"
         } else {
             "正在查找…"
         });
-        let cancel = Cancellation::default();
+        let work = QueryWork::start(self.views.upgrade());
+        let cancel = work.cancellation();
         self.requests.borrow_mut().pending = Some(Pending {
             target: Target {
                 entries,
                 text: text.to_string(),
             },
-            cancel: cancel.clone(),
+            work,
             intent,
         });
-        #[cfg(test)]
-        let barrier = PAUSE_NEXT_QUERY.with(RefCell::take);
         let total = source.len();
-        let worker = gio::spawn_blocking(move || {
-            #[cfg(test)]
-            if let Some(barrier) = &barrier {
-                let _ = barrier
-                    .resume
-                    .recv_timeout(std::time::Duration::from_secs(3));
-            }
-            let result = run_query(&source, query, candidates, criteria, &cancel);
-            #[cfg(test)]
-            if let Some(barrier) = barrier {
-                let _ = barrier.finished.send(());
-            }
-            result
-        });
+        let worker = start_query(source, query, candidates, criteria, cancel);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let received = worker.await;
@@ -800,6 +906,7 @@ impl Finder {
             }) else {
                 return;
             };
+            drop(pending.work);
             if !finder.bar.reveals_child()
                 || !finder.committed_entries().is_some_and(|entries| {
                     pending
@@ -816,13 +923,14 @@ impl Finder {
             };
             let rows = match result {
                 QueryResult::Found(rows) => MatchRows::Found(rows),
-                QueryResult::Filtered(projection) => {
+                QueryResult::Filtered(mut projection) => {
                     // Validate intent against the old view before remapping it.
                     if let Some(Intent::SelectAll(prior)) = &pending.intent
                         && !prior.equals(&finder.selection.selection())
                     {
                         pending.intent = None;
                     }
+                    let names = projection.sparse_names.take();
                     let Some(visible) = finder.swap_projection(Some(projection)) else {
                         return;
                     };
@@ -831,7 +939,7 @@ impl Finder {
                     }
                     let count = visible.len();
                     pending.target.entries = visible;
-                    MatchRows::Visible(count)
+                    MatchRows::Visible(count, names)
                 }
             };
             if finder.requests.borrow().generation != generation {
@@ -980,14 +1088,6 @@ fn matching_bitset(rows: &[usize], count: u32) -> Option<gtk::Bitset> {
     }
     selected.add_range_closed(start, end);
     Some(selected)
-}
-
-impl Drop for Finder {
-    fn drop(&mut self) {
-        if let Some(pending) = self.requests.get_mut().pending.take() {
-            pending.cancel.cancel();
-        }
-    }
 }
 
 pub(super) fn install(
@@ -1278,9 +1378,9 @@ pub(super) fn install(
             }
         }
     });
-    finder.entry.connect_search_changed({
+    connect_folder_search(&finder.entry, {
         let weak = Rc::downgrade(&finder);
-        move |_| {
+        move || {
             if let Some(finder) = weak.upgrade() {
                 finder.query(None);
             }
@@ -1421,6 +1521,82 @@ mod kind_filter_tests {
             bytes: Some(12),
             modified: None,
         }
+    }
+
+    #[test]
+    fn sparse_name_reuse_requires_the_same_snapshot_and_a_proven_subset() {
+        let source = Arc::new(vec![sample("report", FileKind::Regular); 16]);
+        let refreshed = Arc::new(source.as_ref().clone());
+        let candidates = |target: &Arc<_>, previous: &str, text: &str| {
+            let (_, query) = NameQuery::parse_search(text.trim()).unwrap();
+            SparseNames::new(&source, vec![3, 15])
+                .unwrap()
+                .candidates(target, previous, text, &query)
+        };
+        assert_eq!(candidates(&source, "rep", "REPORT"), Some(vec![3, 15]));
+        assert_eq!(
+            candidates(&source, "all: rep -tmp", " all: rep -tmp "),
+            Some(vec![3, 15])
+        );
+        assert_eq!(candidates(&refreshed, "rep", "report"), None);
+        assert_eq!(candidates(&source, "report", "rep"), None);
+        assert_eq!(candidates(&source, "all: rep -t", "all: rep -tmp"), None);
+        assert!(SparseNames::new(&source, vec![1, 3, 15]).is_none());
+        let large = Arc::new(vec![sample("report", FileKind::Regular); 16_384]);
+        assert!(SparseNames::new(&large, (0..1025).collect()).is_none());
+        let empty = SparseNames::new(&source, Vec::new()).unwrap();
+        assert_eq!(
+            empty.candidates(
+                &source,
+                "not",
+                "nothing",
+                &NameQuery::parse("nothing").unwrap()
+            ),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn live_refinement_keeps_all_name_hits_even_when_the_visible_set_is_empty() {
+        let mut entries = vec![sample("unrelated", FileKind::Regular); 100_000];
+        entries[12_345] = sample("review.rs", FileKind::Regular);
+        entries[99_999] = sample("review.md", FileKind::Regular);
+        let source = Arc::new(entries);
+        let mut filter = filters::Filter::default();
+        filter.kind = KindFilter::Images;
+        let cancel = Cancellation::default();
+        let QueryResult::Filtered(projected) = run_query(
+            &source,
+            NameQuery::parse("rev"),
+            None,
+            Some(filter.snapshot()),
+            &cancel,
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        assert!(projected.rows.is_empty());
+        assert_eq!(projected.name_matches, 2);
+        let query = NameQuery::parse("review.m").unwrap();
+        let candidates = projected
+            .sparse_names
+            .unwrap()
+            .candidates(&source, "rev", "review.m", &query);
+        assert_eq!(candidates.as_deref(), Some(&[12_345, 99_999][..]));
+        filter.kind = KindFilter::Documents;
+        let QueryResult::Filtered(narrowed) = run_query(
+            &source,
+            Some(query),
+            candidates,
+            Some(filter.snapshot()),
+            &cancel,
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(narrowed.rows, [99_999]);
+        assert_eq!(narrowed.entries[0].name, "review.md");
+        assert_eq!(narrowed.name_matches, 1);
     }
 
     #[test]

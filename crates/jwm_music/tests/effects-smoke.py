@@ -88,6 +88,21 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-effects-") as temporary:
     def choose_mode(index):
         button(["Off","Track","Album"][index])
 
+    def focus_reset():
+        def focused():
+            return next((node for node in nodes()
+                         if node.getState().contains(pyatspi.STATE_FOCUSED)), None)
+
+        # Keyboard traversal must bring the last action into the visible
+        # viewport, including when a short display forces vertical scrolling.
+        for _ in range(12):
+            before = wait(focused)
+            if before.name == "Reset audio effects":
+                return
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "Tab"], check=True, timeout=3)
+            wait(lambda: (after := focused()) is not None and after != before)
+        raise AssertionError("Reset audio effects was unreachable by keyboard")
+
     try:
         wait(lambda: prop("PlaybackStatus") == "Playing")
         call(player, "Pause")
@@ -106,6 +121,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-effects-") as temporary:
         assert abs(prop("Volume") - 0.4) < 0.001
         choose_mode(2)
         wait(lambda: status_contains("Album gain -12.0 dB"))
+        focus_reset()
         button("Reset audio effects")
         wait(lambda: status_contains("Neutral"))
         assert all(node.queryValue().currentValue == 0 for node in sliders)

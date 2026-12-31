@@ -4740,8 +4740,18 @@ impl Config {
         }
     }
 
+    // XKB exposes both names for each keypad page key. Use one identity
+    // for dispatch and diagnostics but keep the configured label intact.
+    fn canonical_key_name(key: &str) -> &str {
+        match key {
+            "KP_Prior" => "KP_Page_Up",
+            "KP_Next" => "KP_Page_Down",
+            _ => key,
+        }
+    }
+
     fn parse_keysym(&self, key: &str) -> Option<KeySym> {
-        let ks: KeySym = match key {
+        let ks: KeySym = match Self::canonical_key_name(key) {
             "Return" => k::KEY_Return,
             "Tab" => k::KEY_Tab,
             "space" => k::KEY_space,
@@ -4816,6 +4826,20 @@ impl Config {
             "Home" => k::KEY_Home,
             "End" => k::KEY_End,
             "Print" => k::KEY_Print,
+
+            // Bind the base key independently of Num Lock or search text.
+            "KP_Enter" => k::KEY_KP_Enter,
+            "KP_Home" => k::KEY_KP_Home,
+            "KP_Left" => k::KEY_KP_Left,
+            "KP_Up" => k::KEY_KP_Up,
+            "KP_Right" => k::KEY_KP_Right,
+            "KP_Down" => k::KEY_KP_Down,
+            "KP_Page_Up" => k::KEY_KP_Page_Up,
+            "KP_Page_Down" => k::KEY_KP_Page_Down,
+            "KP_End" => k::KEY_KP_End,
+            "KP_Begin" => k::KEY_KP_Begin,
+            "KP_Insert" => k::KEY_KP_Insert,
+            "KP_Delete" => k::KEY_KP_Delete,
 
             // Media keys (dedicated laptop/keyboard function row).
             "XF86AudioRaiseVolume" => k::KEY_XF86AudioRaiseVolume,
@@ -11780,6 +11804,47 @@ argument = ["duplicate"]
         cfg.inner.keybindings.chord.leader_key = fallback.key;
         assert_eq!(cfg.monitor_swap_fallback_keys().len(), 1);
         assert_eq!(cfg.monitor_swap_fallback_keys()[0].key, "comma");
+    }
+
+    #[test]
+    fn keypad_bindings_keep_their_own_symbols_and_configured_labels() {
+        use super::k;
+
+        let cases = [
+            ("KP_Enter", k::KEY_KP_Enter),
+            ("KP_Home", k::KEY_KP_Home),
+            ("KP_Left", k::KEY_KP_Left),
+            ("KP_Up", k::KEY_KP_Up),
+            ("KP_Right", k::KEY_KP_Right),
+            ("KP_Down", k::KEY_KP_Down),
+            ("KP_Prior", k::KEY_KP_Page_Up),
+            ("KP_Next", k::KEY_KP_Page_Down),
+            ("KP_End", k::KEY_KP_End),
+            ("KP_Begin", k::KEY_KP_Begin),
+            ("KP_Insert", k::KEY_KP_Insert),
+            ("KP_Delete", k::KEY_KP_Delete),
+            ("Left", k::KEY_Left),
+            ("Return", k::KEY_Return),
+        ];
+        let mut cfg = Config::default();
+        cfg.inner.keybindings.keys = cases
+            .iter()
+            .map(|&(key, _)| KeyConfig {
+                modifier: vec!["Control".into()],
+                key: key.into(),
+                function: "app_launcher".into(),
+                argument: ArgumentConfig::Int(0),
+            })
+            .collect();
+        let guide = cfg.effective_key_configs();
+        let runtime = cfg.get_keys();
+        for (index, (key, symbol)) in cases.into_iter().enumerate() {
+            assert_eq!(guide[index].key, key);
+            assert_eq!(runtime[index].key_sym, symbol);
+            assert_eq!(runtime[index].mask, Mods::CONTROL);
+        }
+        assert!(cfg.parse_keysym("KP_Unknown").is_none());
+        assert!(cfg.parse_keysym("kp_left").is_none());
     }
 
     #[test]

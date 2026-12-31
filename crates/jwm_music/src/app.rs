@@ -1,4 +1,5 @@
 use gtk::prelude::*;
+use jwm_content_ui::accessibility;
 use jwm_music::effects::{ReplayGain, Settings as EffectSettings};
 use jwm_music::gapless::{PreparedGapless, QueueToken};
 use jwm_music::lyrics::{
@@ -11,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
@@ -163,6 +164,29 @@ struct NavigationProof {
     neighbor: i64,
     checked: Instant,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingTransport {
+    generation: u64,
+    target_state: &'static str,
+    manual_navigation: bool,
+}
+impl PendingTransport {
+    fn open(generation: u64, target_state: &'static str) -> Self {
+        Self {
+            generation,
+            target_state,
+            manual_navigation: false,
+        }
+    }
+
+    fn neighbor(generation: u64, target_state: &'static str) -> Self {
+        Self {
+            manual_navigation: true,
+            ..Self::open(generation, target_state)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RestoreSeek {
     generation: u64,
@@ -171,6 +195,48 @@ struct RestoreSeek {
     started: Instant,
     target_state: &'static str,
 }
+
+// A worker reply can replace the source between the last slider refresh,
+// the user's input and the next coalesced seek. Stop also changes the
+// transport generation without necessarily changing the loaded source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SeekOwner {
+    source: u64,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct SliderSeek {
+    displayed: Cell<Option<SeekOwner>>,
+    pending: Cell<Option<(SeekOwner, f64)>>,
+}
+
+impl SliderSeek {
+    fn request(&self, seconds: f64) {
+        if let Some(owner) = self.displayed.get() {
+            self.pending.set(Some((owner, seconds)));
+        }
+    }
+
+    fn take_for(&self, current: Option<SeekOwner>) -> Option<f64> {
+        let (owner, seconds) = self.pending.take()?;
+        (current == Some(owner)).then_some(seconds)
+    }
+
+    // Leave a dragged thumb and its lyric alone during a flushing seek.
+    // Never carry either over to a different source or a stopped transport.
+    fn feedback(
+        &self,
+        current: Option<SeekOwner>,
+        stopped: bool,
+        observed: Option<f64>,
+    ) -> Option<f64> {
+        observed.or_else(|| {
+            (stopped || current.is_none() || current != self.displayed.get()).then_some(0.)
+        })
+    }
+}
+
 struct MusicControls {
     engine: Rc<Engine>,
     current: Rc<RefCell<Option<NowPlaying>>>,
@@ -180,18 +246,137 @@ struct MusicControls {
     queue_epoch: Rc<Cell<Option<i64>>>,
     next_proof: Rc<Cell<Option<NavigationProof>>>,
     previous_proof: Rc<Cell<Option<NavigationProof>>>,
-    pending_transport: Rc<Cell<Option<(u64, &'static str)>>>,
+    pending_transport: Rc<Cell<Option<PendingTransport>>>,
     jobs: mpsc::SyncSender<PlaybackJob>,
     closing: Rc<Cell<bool>>,
     restore_seek: Rc<Cell<Option<RestoreSeek>>>,
+    slider_seek: SliderSeek,
 }
 impl MusicControls {
-    fn suspend_queue(&self) {
+    fn pending_neighbor(&self) -> Option<PendingTransport> {
+        self.pending_transport.get().filter(|pending| {
+            pending.manual_navigation && pending.generation == self.generation.get()
+        })
+    }
+
+    fn current_restore(&self) -> Option<RestoreSeek> {
+        self.restore_seek
+            .get()
+            .filter(|restore| restore.generation == self.generation.get())
+    }
+
+    fn requested_status(&self) -> &'static str {
+        if let Some(restore) = self.current_restore() {
+            return restore.target_state;
+        }
+        if let Some(pending) = self.pending_transport.get() {
+            return pending.target_state;
+        }
+        self.engine.requested_status()
+    }
+
+    fn playback_requested(&self) -> bool {
+        self.requested_status() == "Playing"
+    }
+
+    fn request_neighbor(&self, job: fn(u64, i64) -> PlaybackJob) -> Result<(), String> {
+        let current = self.queue_active.get().ok_or("No active music queue")?;
+        let generation = self.generation.get().wrapping_add(1);
+        let target = self.requested_status();
+        self.jobs
+            .try_send(job(generation, current))
+            .map_err(|_| "Queue is busy. Try again.")?;
+        self.accept_transport(PendingTransport::neighbor(generation, target));
+        Ok(())
+    }
+
+    fn request_queue_play(
+        &self,
+        selected: Option<i64>,
+        event: &'static str,
+    ) -> Result<(), &'static str> {
+        let generation = self.generation.get().wrapping_add(1);
+        trace_transport(event, generation, None, true);
+        self.jobs
+            .try_send(PlaybackJob::QueuePlay(generation, selected))
+            .map_err(|_| "Queue is busy. Try again.")?;
+        self.accept_transport(PendingTransport::open(generation, "Playing"));
+        Ok(())
+    }
+
+    fn request_file(
+        &self,
+        path: PathBuf,
+        job: fn(u64, PathBuf) -> PlaybackJob,
+        event: &'static str,
+    ) -> Result<(), u64> {
+        let generation = self.generation.get().wrapping_add(1);
+        trace_transport(event, generation, None, false);
+        self.jobs
+            .try_send(job(generation, path))
+            .map_err(|_| generation)?;
         self.queue_active.set(None);
         self.queue_epoch.set(None);
+        self.accept_transport(PendingTransport::open(generation, "Playing"));
+        Ok(())
+    }
+
+    // A full worker queue must leave the last accepted request, its restore
+    // and the current source intact. Only retire them after try_send succeeds.
+    fn accept_transport(&self, pending: PendingTransport) {
+        self.generation.set(pending.generation);
         self.restore_seek.set(None);
-        self.next_proof.set(None);
+        self.pending_transport.set(Some(pending));
         self.previous_proof.set(None);
+        self.next_proof.set(None);
+        // A preloaded StreamStart must not overtake the user's request
+        // while the queue worker is still committing the selected item.
+        self.disarm_gapless_or_stop();
+    }
+
+    fn set_playing(&self, playing: bool) -> Result<(), String> {
+        let target = if playing { "Playing" } else { "Paused" };
+        if let Some(mut restore) = self.current_restore() {
+            restore.target_state = target;
+            self.restore_seek.set(Some(restore));
+            return Ok(());
+        }
+        if let Some(mut pending) = self.pending_transport.get() {
+            pending.target_state = target;
+            self.pending_transport.set(Some(pending));
+            // Pause can silence the old source immediately. Play belongs to
+            // the incoming track, which is already loaded for a gapless commit.
+            if !self.engine.can_play()
+                || (playing
+                    && self
+                        .current
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|track| track.id != pending.generation))
+            {
+                return Ok(());
+            }
+        }
+        if playing {
+            self.engine.play()
+        } else if self.engine.playback_requested() {
+            self.engine.pause()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn seek_owner(&self) -> Option<SeekOwner> {
+        if self.closing.get() || self.pending_transport.get().is_some() {
+            return None;
+        }
+        Some(SeekOwner {
+            source: self.current.borrow().as_ref()?.id,
+            generation: self.generation.get(),
+        })
+    }
+
+    fn disarm_gapless_or_stop(&self) {
         if self.engine.disarm_gapless().is_err() {
             self.engine.stop();
         }
@@ -204,7 +389,12 @@ impl jwm_mpris::Controls for MusicControls {
         let duration = self.engine.duration();
         let mut snapshot = jwm_mpris::Snapshot {
             status: self.engine.status(),
-            position_us: (self.engine.position() * 1_000_000.) as i64,
+            position_us: self
+                .engine
+                .observed_position()
+                .map_or(jwm_mpris::Snapshot::UNKNOWN_POSITION, |position| {
+                    (position * 1_000_000.) as i64
+                }),
             volume: self.engine.current_volume(),
             can_play: self.engine.can_play(),
             can_seek: self.engine.can_seek(),
@@ -233,6 +423,10 @@ impl jwm_mpris::Controls for MusicControls {
         }
         snapshot
     }
+    fn position_us(&self) -> Option<i64> {
+        self.current.borrow().as_ref()?;
+        Some((self.engine.position() * 1_000_000.) as i64)
+    }
     fn can_go_previous(&self) -> bool {
         !self.closing.get()
             && self.pending_transport.get().is_none()
@@ -246,22 +440,7 @@ impl jwm_mpris::Controls for MusicControls {
         if !self.can_go_previous() {
             return Err("No retrievable preceding queued track".into());
         }
-        let before = self.queue_active.get().ok_or("No active music queue")?;
-        let generation = self.generation.get().wrapping_add(1);
-        self.generation.set(generation);
-        self.previous_proof.set(None);
-        self.next_proof.set(None);
-        self.pending_transport
-            .set(Some((generation, self.engine.status())));
-        if self
-            .jobs
-            .try_send(PlaybackJob::QueuePrevious(generation, before))
-            .is_err()
-        {
-            self.pending_transport.set(None);
-            return Err("Queue is busy. Try again.".into());
-        }
-        Ok(())
+        self.request_neighbor(PlaybackJob::QueuePrevious)
     }
     fn can_go_next(&self) -> bool {
         !self.closing.get()
@@ -276,21 +455,7 @@ impl jwm_mpris::Controls for MusicControls {
         if !self.can_go_next() {
             return Err("No retrievable following queued track".into());
         }
-        let after = self.queue_active.get().ok_or("No active music queue")?;
-        let generation = self.generation.get().wrapping_add(1);
-        self.generation.set(generation);
-        self.next_proof.set(None);
-        self.pending_transport
-            .set(Some((generation, self.engine.status())));
-        if self
-            .jobs
-            .try_send(PlaybackJob::QueueNext(generation, after))
-            .is_err()
-        {
-            self.pending_transport.set(None);
-            return Err("Queue is busy. Try again.".into());
-        }
-        Ok(())
+        self.request_neighbor(PlaybackJob::QueueNext)
     }
     fn command(&self, command: jwm_mpris::Command) -> Result<(), String> {
         use jwm_mpris::Command;
@@ -298,74 +463,36 @@ impl jwm_mpris::Controls for MusicControls {
             return Err("Queued playback is being saved before closing".into());
         }
         match command {
-            Command::Play => {
-                if let Some(mut restore) = self.restore_seek.get() {
-                    restore.target_state = "Playing";
-                    self.restore_seek.set(Some(restore));
-                    return Ok(());
-                }
-                if let Some((id, _)) = self.pending_transport.get() {
-                    self.pending_transport.set(Some((id, "Playing")));
-                }
-                self.engine.play()
-            }
-            Command::Pause => {
-                if let Some(mut restore) = self.restore_seek.get() {
-                    restore.target_state = "Paused";
-                    self.restore_seek.set(Some(restore));
-                    return Ok(());
-                }
-                if let Some((id, _)) = self.pending_transport.get() {
-                    self.pending_transport.set(Some((id, "Paused")));
-                }
-                if self.engine.status() == "Stopped" {
-                    Ok(())
-                } else {
-                    self.engine.pause()
-                }
-            }
-            Command::Toggle => {
-                if let Some(mut restore) = self.restore_seek.get() {
-                    restore.target_state = if restore.target_state == "Playing" {
-                        "Paused"
-                    } else {
-                        "Playing"
-                    };
-                    self.restore_seek.set(Some(restore));
-                    return Ok(());
-                }
-                if let Some((id, state)) = self.pending_transport.get() {
-                    self.pending_transport.set(Some((
-                        id,
-                        if state == "Playing" {
-                            "Paused"
-                        } else {
-                            "Playing"
-                        },
-                    )));
-                }
-                if self.engine.playing() {
-                    self.engine.pause()
-                } else {
-                    self.engine.play()
-                }
-            }
+            Command::Play => self.set_playing(true),
+            Command::Pause => self.set_playing(false),
+            Command::Toggle => self.set_playing(!self.playback_requested()),
             Command::Stop => {
                 self.restore_seek.set(None);
-                self.generation.set(self.generation.get().wrapping_add(1));
+                // A manual skip has already selected a queue item. Its worker
+                // may still be committing the cursor. Accept that item stopped
+                // so subsequent Play and restart agree on the same track.
+                if let Some(mut pending) = self.pending_neighbor() {
+                    pending.target_state = "Stopped";
+                    self.pending_transport.set(Some(pending));
+                } else {
+                    self.generation.set(self.generation.get().wrapping_add(1));
+                    self.pending_transport.set(None);
+                }
                 trace_transport(
-                    "mpris-stop",
+                    "stop",
                     self.generation.get(),
                     None,
                     self.queue_active.get().is_some(),
                 );
-                self.pending_transport.set(None);
                 self.engine.stop();
                 Ok(())
             }
             Command::SeekTo(position) => {
                 self.restore_seek.set(None);
-                self.engine.seek(position as f64 / 1_000_000.)
+                self.engine.seek(position as f64 / 1_000_000.)?;
+                // A successful MPRIS seek supersedes older slider input.
+                self.slider_seek.pending.set(None);
+                Ok(())
             }
             Command::Volume(volume) => {
                 self.engine.volume(volume);
@@ -390,17 +517,28 @@ impl jwm_mpris::Controls for MusicControls {
     }
 }
 fn acknowledged_transport(
-    pending: &Cell<Option<(u64, &'static str)>>,
+    pending: &Cell<Option<PendingTransport>>,
     generation: u64,
 ) -> Option<&'static str> {
-    let (requested, state) = pending.get()?;
-    if requested != generation {
+    let requested = pending.get()?;
+    if requested.generation != generation {
         return None;
     }
     pending.set(None);
-    Some(state)
+    Some(requested.target_state)
 }
 struct QueryJob(u64, String);
+
+fn library_query_started(list: &gtk::ListBox) {
+    accessibility::set_busy(list, true);
+    list.set_sensitive(false);
+}
+
+fn search_worker_unavailable(list: &gtk::ListBox, status: &gtk::Label) {
+    // Leave stale tracks unavailable, but stop announcing pending work.
+    accessibility::set_busy(list, false);
+    status.set_text("Music search worker is unavailable. Restart the application.");
+}
 
 // Coalesce changes within a main-loop turn, but don't wait for the next
 // 50 ms playback/UI polling tick when the one-slot worker queue is available.
@@ -454,16 +592,20 @@ impl QueryDispatch {
     fn request(
         self: &Rc<Self>,
         job: QueryJob,
+        list: &gtk::ListBox,
         window: gtk::glib::WeakRef<gtk::ApplicationWindow>,
         status: gtk::glib::WeakRef<gtk::Label>,
     ) {
+        library_query_started(list);
+        let list = list.downgrade();
         self.replace(job);
         self.schedule_idle(move |dispatch| {
             if window.upgrade().is_some()
                 && !dispatch.flush()
+                && let Some(list) = list.upgrade()
                 && let Some(status) = status.upgrade()
             {
-                status.set_text("Music search worker is unavailable. Restart the application.");
+                search_worker_unavailable(&list, &status);
             }
         });
     }
@@ -496,14 +638,31 @@ struct Checkpoint {
     session: CheckpointSession,
     position_us: i64,
     state: &'static str,
+    pending_neighbor: Option<PendingTransport>,
 }
 impl Checkpoint {
-    fn capture(session: CheckpointSession, engine: &Engine) -> Self {
-        Self {
+    fn capture(session: CheckpointSession, engine: &Engine) -> Option<Self> {
+        let (position, state) = engine.checkpoint()?;
+        Some(Self {
             session,
-            position_us: (engine.position() * 1_000_000.) as i64,
-            state: engine.status(),
+            position_us: (position * 1_000_000.) as i64,
+            state,
+            pending_neighbor: None,
+        })
+    }
+
+    // Close may arrive after the user requested a skip but before GTK saw
+    // the new source. Only the worker knows whether that exact skip succeeded.
+    // Otherwise the captured old session is still subject to its epoch check.
+    fn after_navigation(mut self, committed: Option<(u64, QueueToken)>) -> Self {
+        if let Some(pending) = self.pending_neighbor.take()
+            && let Some((_, token)) = committed.filter(|(id, _)| *id == pending.generation)
+        {
+            self.session = CheckpointSession::Committed(token);
+            self.position_us = 0;
+            self.state = pending.target_state;
         }
+        self
     }
 
     fn save(
@@ -569,7 +728,52 @@ enum Event {
     NavigationProof(i64, Option<i64>, Option<i64>, Instant),
     PlaybackError(u64, String),
 }
-fn worker(jobs: mpsc::Receiver<Job>, events: mpsc::SyncSender<Event>) {
+
+// The FIFO owns all events. A wake is just a hint to drain it before the
+// next 50 ms tick. Keep exactly one futures sender because each additional
+// sender would reserve another slot, even with a zero-sized buffer.
+#[derive(Clone)]
+struct WorkerReplies {
+    events: mpsc::SyncSender<Event>,
+    notification: Arc<Mutex<futures_channel::mpsc::Sender<()>>>,
+}
+
+impl WorkerReplies {
+    fn new(events: mpsc::SyncSender<Event>) -> (Self, futures_channel::mpsc::Receiver<()>) {
+        let (notification, receiver) = futures_channel::mpsc::channel(0);
+        (
+            Self {
+                events,
+                notification: Arc::new(Mutex::new(notification)),
+            },
+            receiver,
+        )
+    }
+
+    fn wake(&self) {
+        // Never stall another producer. On contention, a pending wake or the
+        // periodic fallback drains the original bounded event queue.
+        if let Ok(mut notification) = self.notification.try_lock() {
+            let _ = notification.try_send(());
+        }
+    }
+
+    fn send(&self, event: Event) -> Result<(), ()> {
+        // Routine navigation probes and checkpoints stay on the existing
+        // timer. A final save acknowledgement can release a closing window.
+        let foreground = !matches!(
+            &event,
+            Event::NavigationProof(..) | Event::CheckpointDone(false, _)
+        );
+        self.events.send(event).map_err(|_| ())?;
+        if foreground {
+            self.wake();
+        }
+        Ok(())
+    }
+}
+
+fn worker(jobs: mpsc::Receiver<Job>, events: WorkerReplies) {
     let mut library = match Library::open_default() {
         Ok(library) => Some(library),
         Err(error) => {
@@ -640,6 +844,13 @@ fn dispatch_latest_queries(
 // Queue identity and order are authoritative. A catalog refresh or playback
 // cursor update often changes no rows, or only the two current markers.
 // Compare the visible fields, keeping the latest full entries for playback.
+fn queue_row_changed(old: &QueueEntry, new: &QueueEntry) -> bool {
+    old.path != new.path
+        || old.title != new.title
+        || old.current != new.current
+        || old.unchanged != new.unchanged
+}
+
 fn queue_row_updates(before: &[QueueEntry], after: &[QueueEntry]) -> Option<Vec<usize>> {
     if before.len() != after.len() {
         return None;
@@ -649,11 +860,7 @@ fn queue_row_updates(before: &[QueueEntry], after: &[QueueEntry]) -> Option<Vec<
         if old.id != new.id {
             return None;
         }
-        if old.path != new.path
-            || old.title != new.title
-            || old.current != new.current
-            || old.unchanged != new.unchanged
-        {
+        if queue_row_changed(old, new) {
             updates.push(index);
         }
     }
@@ -698,6 +905,20 @@ fn queue_label(entry: &QueueEntry) -> gtk::Label {
     label
 }
 
+fn update_queue_label(label: &gtk::Label, entry: &QueueEntry) {
+    label.set_label(&queue_row_text(entry));
+    label.set_tooltip_text(Some(&entry.path));
+}
+
+fn sync_queue_selection(list: &gtk::ListBox, desired: Option<i32>, reused: bool) {
+    if !reused || list.selected_row().map(|row| row.index()) != desired {
+        list.unselect_all();
+        if let Some(index) = desired {
+            list.select_row(list.row_at_index(index).as_ref());
+        }
+    }
+}
+
 // The queue is append-only at enqueue time (ORDER BY q.id). Preserve every
 // old row only when the incoming snapshot proves the exact existing ID prefix.
 // A disappearing selection, unexpected widget, or reordered prefix must
@@ -712,22 +933,62 @@ fn queue_append_updates(before: &[QueueEntry], after: &[QueueEntry]) -> Option<V
     queue_row_updates(before, &after[..before.len()])
 }
 
-fn try_append_queue_rows(
+#[derive(Debug, PartialEq)]
+struct QueueResize {
+    // Both refer to original row indices, before any widget is removed.
+    updates: Vec<usize>,
+    removals: Vec<usize>,
+}
+
+// A user removal or a catalog deletion can drop one or more occurrences.
+// Never infer identity from a path or title, both can occur repeatedly.
+fn queue_resize_plan(before: &[QueueEntry], after: &[QueueEntry]) -> Option<QueueResize> {
+    if let Some(updates) = queue_append_updates(before, after) {
+        return Some(QueueResize {
+            updates,
+            removals: Vec::new(),
+        });
+    }
+    if after.is_empty()
+        || after.len() >= before.len()
+        || before.len() > 512
+        || !before.windows(2).all(|pair| pair[0].id < pair[1].id)
+    {
+        return None;
+    }
+    let mut plan = QueueResize {
+        updates: Vec::new(),
+        removals: Vec::with_capacity(before.len() - after.len()),
+    };
+    let mut remaining = after.iter().peekable();
+    for (index, old) in before.iter().enumerate() {
+        if let Some(new) = remaining.next_if(|new| new.id == old.id) {
+            if queue_row_changed(old, new) {
+                plan.updates.push(index);
+            }
+        } else {
+            plan.removals.push(index);
+        }
+    }
+    remaining.next().is_none().then_some(plan)
+}
+
+fn try_resize_queue_rows(
     list: &gtk::ListBox,
     before: &[QueueEntry],
     after: &[QueueEntry],
     selected: Option<i64>,
 ) -> bool {
-    let Some(updates) = queue_append_updates(before, after) else {
+    let Some(QueueResize { updates, removals }) = queue_resize_plan(before, after) else {
         return false;
     };
-    // Keep the exact selected row and its index, or the original empty
-    // selection. If the established selection policy would change it,
-    // use the rebuild path.
+    // Append requires the exact same selection and index. A removal can
+    // shift the selected occurrence or remove it altogether.
     let index = queue_selected_index(before, selected);
+    let desired = queue_selected_index(after, selected);
     if selected.is_some() && index.is_none()
         || list.selected_row().map(|row| row.index()) != index
-        || queue_selected_index(after, selected) != index
+        || (removals.is_empty() && desired != index)
         || list.row_at_index(before.len() as i32).is_some()
     {
         return false;
@@ -736,10 +997,14 @@ fn try_append_queue_rows(
     // duplicate title/path: IDs come from the model, not from label text.
     let mut labels = Vec::with_capacity(updates.len());
     let mut pending = updates.into_iter().peekable();
+    let mut removed = Vec::with_capacity(removals.len());
+    let mut deletions = removals.into_iter().peekable();
     for (index, entry) in before.iter().enumerate() {
-        let Some(label) = list
-            .row_at_index(index as i32)
-            .and_then(|row| row.child())
+        let Some(row) = list.row_at_index(index as i32) else {
+            return false;
+        };
+        let Some(label) = row
+            .child()
             .and_then(|child| child.downcast::<gtk::Label>().ok())
         else {
             return false;
@@ -749,19 +1014,24 @@ fn try_append_queue_rows(
         {
             return false;
         }
-        if pending.peek() == Some(&index) {
+        if deletions.peek() == Some(&index) {
+            deletions.next();
+            removed.push(row);
+        } else if pending.peek() == Some(&index) {
             pending.next();
-            labels.push((index, label));
+            labels.push((index - removed.len(), label));
         }
     }
-    for (index, label) in labels {
-        let entry = &after[index];
-        label.set_label(&queue_row_text(entry));
-        label.set_tooltip_text(Some(&entry.path));
+    for row in removed {
+        list.remove(&row);
     }
-    for entry in &after[before.len()..] {
+    for (index, label) in labels {
+        update_queue_label(&label, &after[index]);
+    }
+    for entry in after.iter().skip(before.len()) {
         list.append(&queue_label(entry));
     }
+    sync_queue_selection(list, desired, true);
     true
 }
 
@@ -792,9 +1062,7 @@ fn refresh_queue_rows(
     let reused = reuse.is_some();
     if let Some(labels) = reuse {
         for (index, label) in labels {
-            let entry = &entries[index];
-            label.set_label(&queue_row_text(entry));
-            label.set_tooltip_text(Some(&entry.path));
+            update_queue_label(&label, &entries[index]);
         }
     } else {
         while let Some(child) = list.first_child() {
@@ -804,25 +1072,16 @@ fn refresh_queue_rows(
             list.append(&queue_label(entry));
         }
     }
-    let desired = queue_selected_index(entries, selected);
-    if !reused || list.selected_row().map(|row| row.index()) != desired {
-        list.unselect_all();
-        if let Some(index) = desired {
-            list.select_row(list.row_at_index(index).as_ref());
-        }
-    }
+    sync_queue_selection(list, queue_selected_index(entries, selected), reused);
     reused
 }
 
-fn current_library_row(list: &gtk::ListBox, row: &gtk::ListBoxRow) -> bool {
-    // A retained row may already have been removed by a newer result.
-    // GTK's row index lookup is not safe on a detached row on all versions.
-    // Verify its actual widget parent before consulting the list sequence.
-    if !list.is_sensitive() || row.parent().as_ref() != Some(list.upcast_ref::<gtk::Widget>()) {
-        return false;
+fn actionable_row_index(list: &gtk::ListBox, row: &gtk::ListBoxRow) -> Option<usize> {
+    // Music disables the previous results while a query is in flight.
+    if !list.is_sensitive() {
+        return None;
     }
-    let index = row.index();
-    index >= 0 && list.row_at_index(index).as_ref() == Some(row)
+    jwm_content_ui::results::current_row_index(list, row).map(|index| index as usize)
 }
 
 fn refresh_library_rows(
@@ -920,8 +1179,11 @@ fn query_worker(
         sent
     });
 }
-fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<Event>) {
-    let mut library = Library::open_default();
+fn playback_worker(
+    jobs: mpsc::Receiver<PlaybackJob>,
+    events: WorkerReplies,
+    mut library: jwm_music::Result<Library>,
+) {
     if let Ok(library) = &library
         && let Ok(queue) = library.queue()
         && events.send(Event::Queue(queue, String::new())).is_err()
@@ -961,6 +1223,7 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
     // The commit and a later close share this FIFO. Never infer an epoch
     // from the current database cursor, which another session can replace.
     let mut committed_handover = None;
+    let mut committed_neighbor = None;
     while let Ok(job) = jobs.recv() {
         let intent = match &job {
             PlaybackJob::Play(id, _) => Some(("worker-play", *id, false)),
@@ -976,6 +1239,7 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
             trace_transport(event, id, None, queued);
         }
         if let PlaybackJob::Checkpoint(saved, closing) = job {
+            let saved = saved.after_navigation(committed_neighbor);
             let result = match library.as_mut() {
                 Ok(library) => saved.save(library, committed_handover, closing),
                 Err(error) => Err(error.to_string()),
@@ -1013,6 +1277,10 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
             | PlaybackJob::QueueAutoNext(id, _) => Some(*id),
             _ => None,
         };
+        let neighbor = matches!(
+            job,
+            PlaybackJob::QueueNext(..) | PlaybackJob::QueuePrevious(..)
+        );
         let result = match job {
             PlaybackJob::Open(id, path) => direct_open(id, path),
             job => match library.as_mut() {
@@ -1020,7 +1288,20 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
                 Err(error) => Err(error.to_string().into()),
             },
         };
-        let audio = matches!(&result, Ok(Event::Audio(_, _, _, Some(_), _, _)));
+        let audio = if let Ok(Event::Audio(generation, _, _, Some((id, epoch)), _, _)) = &result {
+            Some((
+                *generation,
+                QueueToken {
+                    id: *id,
+                    epoch: *epoch,
+                },
+            ))
+        } else {
+            None
+        };
+        if neighbor {
+            committed_neighbor = audio;
+        }
         if events
             .send(result.unwrap_or_else(|error| match request_generation {
                 Some(id) => Event::PlaybackError(id, error.to_string()),
@@ -1030,7 +1311,7 @@ fn playback_worker(jobs: mpsc::Receiver<PlaybackJob>, events: mpsc::SyncSender<E
         {
             return;
         }
-        if audio
+        if audio.is_some()
             && let Ok(library) = &library
             && let Ok(queue) = library.queue()
             && events.send(Event::Queue(queue, String::new())).is_err()
@@ -1244,27 +1525,24 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let (play_jobs, playback_requests) = mpsc::sync_channel(8);
     let (events, replies) = mpsc::sync_channel(16);
     let scan_cancellations = Rc::new(RefCell::new(ScanCancellationSet::default()));
-    let playback_events = events.clone();
     let query_events = events.clone();
+    let (events, notifications) = WorkerReplies::new(events);
+    let playback_events = events.clone();
+    let query_wake = events.clone();
     let query_generation = Arc::new(AtomicU64::new(0));
     let latest = Arc::clone(&query_generation);
-    // One sender and a zero-size buffer reserve exactly one wake slot.
-    // The event stream itself stays in the original bounded FIFO.
-    let (mut query_wake, notifications) = futures_channel::mpsc::channel(0);
     std::thread::spawn(move || {
         query_worker(
             query_requests,
             query_events,
             Library::open_default(),
             &latest,
-            move || {
-                // Full means a wake is already pending. The periodic drain
-                // remains a fallback even if the receiver closes.
-                let _ = query_wake.try_send(());
-            },
+            move || query_wake.wake(),
         );
     });
-    std::thread::spawn(move || playback_worker(playback_requests, playback_events));
+    std::thread::spawn(move || {
+        playback_worker(playback_requests, playback_events, Library::open_default());
+    });
     std::thread::spawn(move || worker(requests, events));
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -1301,6 +1579,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let list = gtk::ListBox::new();
     list.set_activate_on_single_click(false);
     list.set_focusable(true);
+    library_query_started(&list);
     let library_label = gtk::Label::new(Some("_Library"));
     library_label.set_use_underline(true);
     library_label.set_xalign(0.);
@@ -1316,18 +1595,29 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let play = gtk::Button::with_label("Play / Pause");
     let stop = gtk::Button::with_label("Stop");
     let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.1);
+    accessibility::set_text(&seek, "Playback position", Some("Position in seconds"));
     seek.set_draw_value(false);
     seek.set_hexpand(true);
     let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0., 1., 0.01);
     volume.set_value(1.);
     volume.set_width_request(120);
     volume.set_tooltip_text(Some("Volume"));
+    accessibility::set_text(&volume, "Volume", None);
     controls.append(&play);
     controls.append(&stop);
     controls.append(&seek);
     controls.append(&volume);
     let effects_button = gtk::MenuButton::new();
     effects_button.set_label("Audio effects");
+    // This control is at the trailing edge of the toolbar. Open inward so
+    // the form can use the full height of a short display.
+    effects_button.set_direction(
+        if gtk::prelude::WidgetExt::direction(&effects_button) == gtk::TextDirection::Rtl {
+            gtk::ArrowType::Right
+        } else {
+            gtk::ArrowType::Left
+        },
+    );
     let effects_popover = gtk::Popover::new();
     use jwm_content_ui::forms::{self, Form, Tone};
     let effects = Form::new(
@@ -1369,7 +1659,13 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let effects_reset = gtk::Button::with_label("Reset audio effects");
     effects.root.append(&effects_status);
     effects.root.append(&forms::actions(&[&effects_reset]));
-    effects_popover.set_child(Some(&effects.root));
+    let effects_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_width(true)
+        .propagate_natural_height(true)
+        .child(&effects.root)
+        .build();
+    effects_popover.set_child(Some(&effects_scroll));
     effects_button.set_popover(Some(&effects_popover));
     controls.append(&effects_button);
     let effects_updating = Rc::new(Cell::new(false));
@@ -1507,6 +1803,11 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     layout.append(&queue_header);
     let queue_list = gtk::ListBox::new();
     queue_list.set_activate_on_single_click(false);
+    accessibility::set_text(
+        &queue_list,
+        "Playback queue",
+        Some("Press Enter to play the selected track"),
+    );
     let queue_scroll = gtk::ScrolledWindow::builder()
         .min_content_height(100)
         .max_content_height(180)
@@ -1529,7 +1830,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
     let queue_epoch = Rc::new(Cell::new(None::<i64>));
     let next_proof = Rc::new(Cell::new(None::<NavigationProof>));
     let previous_proof = Rc::new(Cell::new(None::<NavigationProof>));
-    let pending_transport = Rc::new(Cell::new(None::<(u64, &'static str)>));
+    let pending_transport = Rc::new(Cell::new(None::<PendingTransport>));
     let mut last_probe = Instant::now() - Duration::from_secs(1);
     let restore_seek = Rc::new(Cell::new(None::<RestoreSeek>));
     let closing = Rc::new(Cell::new(false));
@@ -1549,6 +1850,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         jobs: play_jobs.clone(),
         closing: Rc::clone(&closing),
         restore_seek: Rc::clone(&restore_seek),
+        slider_seek: SliderSeek::default(),
     });
     let mpris = jwm_mpris::Service::new(
         "org.mpris.MediaPlayer2.jwm_music",
@@ -1557,10 +1859,9 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         media_controls.clone(),
     )
     .map_err(|error| eprintln!("System media controls unavailable: {error}"))
-    .ok();
+    .ok()
+    .map(Rc::new);
     let query_dispatch = Rc::new(QueryDispatch::new(query_jobs));
-    let pending_seek = Rc::new(Cell::new(None::<f64>));
-    let updating_seek = Rc::new(Cell::new(false));
     {
         let generation = Arc::clone(&query_generation);
         let dispatch = Rc::clone(&query_dispatch);
@@ -1568,10 +1869,10 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let window = window.downgrade();
         let status = status.downgrade();
         search.connect_changed(move |search| {
-            list.set_sensitive(false);
             let id = generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             dispatch.request(
                 QueryJob(id, search.text().to_string()),
+                &list,
                 window.clone(),
                 status.clone(),
             );
@@ -1592,18 +1893,16 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 Some("Add folder"),
                 Some("Cancel"),
             );
+            chooser.set_modal(true);
             let jobs = jobs.clone();
             let status = status.clone();
-            chooser.connect_response(move |chooser, response| {
-                if response == gtk::ResponseType::Accept
-                    && let Some(path) = chooser.file().and_then(|file| file.path())
+            forms::present_file_chooser(&chooser, move |file| {
+                if let Some(path) = file.and_then(|file| file.path())
                     && jobs.try_send(Job::Add(path)).is_err()
                 {
                     status.set_text("Library is busy. Try adding the folder again.");
                 }
-                chooser.destroy();
             });
-            chooser.show();
         });
     }
     for (button, scanning) in [(&scan, true), (&remove, false)] {
@@ -1634,32 +1933,24 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         cancel.connect_clicked(move |_| scan_cancellations.borrow_mut().cancel_all());
     }
     {
-        let jobs = play_jobs.clone();
         let controls = Rc::clone(&media_controls);
         let tracks = Rc::clone(&tracks);
-        let generation = Rc::clone(&play_generation);
-        let pending_transport = Rc::clone(&pending_transport);
         let status = status.clone();
         list.connect_row_activated(move |list, row| {
-            if !current_library_row(list, row) {
-                return;
-            }
-            let tracks = tracks.borrow();
-            let Some(track) = tracks.get(row.index() as usize) else {
+            let Some(index) = actionable_row_index(list, row) else {
                 return;
             };
-            controls.suspend_queue();
-            generation.set(generation.get().wrapping_add(1));
-            trace_transport("library-row-activate", generation.get(), None, false);
-            pending_transport.set(Some((generation.get(), "Playing")));
-            if jobs
-                .try_send(PlaybackJob::Play(
-                    generation.get(),
-                    PathBuf::from(&track.path),
-                ))
+            let Some(path) = tracks
+                .borrow()
+                .get(index)
+                .map(|track| PathBuf::from(&track.path))
+            else {
+                return;
+            };
+            if controls
+                .request_file(path, PlaybackJob::Play, "library-row-activate")
                 .is_err()
             {
-                pending_transport.set(None);
                 status.set_text("Library is busy. Try playing the track again.");
             }
         });
@@ -1711,28 +2002,19 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         window.add_controller(keys);
     }
     {
-        let jobs = play_jobs.clone();
-        let engine = Rc::clone(&engine);
-        let generation = Rc::clone(&play_generation);
-        let pending_transport = Rc::clone(&pending_transport);
+        let controls = Rc::clone(&media_controls);
         let list = queue_list.clone();
         let entries = Rc::clone(&queue_entries);
         let status = status.clone();
         queue_play.connect_clicked(move |_| {
-            generation.set(generation.get().wrapping_add(1));
-            trace_transport("queue-play-click", generation.get(), None, true);
-            let _ = engine.disarm_gapless();
-            pending_transport.set(Some((generation.get(), "Playing")));
             let selected = list.selected_row().and_then(|row| {
                 entries
                     .borrow()
                     .get(row.index() as usize)
                     .map(|entry| entry.id)
             });
-            let job = PlaybackJob::QueuePlay(generation.get(), selected);
-            if jobs.try_send(job).is_err() {
-                pending_transport.set(None);
-                status.set_text("Queue is busy. Try again.");
+            if let Err(error) = controls.request_queue_play(selected, "queue-play-click") {
+                status.set_text(error);
             }
         });
     }
@@ -1755,25 +2037,18 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         });
     }
     {
-        let jobs = play_jobs.clone();
-        let engine = Rc::clone(&engine);
-        let generation = Rc::clone(&play_generation);
-        let pending_transport = Rc::clone(&pending_transport);
+        let controls = Rc::clone(&media_controls);
         let entries = Rc::clone(&queue_entries);
         let status = status.clone();
-        queue_list.connect_row_activated(move |_, row| {
-            if let Some(entry) = entries.borrow().get(row.index() as usize) {
-                generation.set(generation.get().wrapping_add(1));
-                trace_transport("queue-row-activate", generation.get(), None, true);
-                let _ = engine.disarm_gapless();
-                pending_transport.set(Some((generation.get(), "Playing")));
-                if jobs
-                    .try_send(PlaybackJob::QueuePlay(generation.get(), Some(entry.id)))
-                    .is_err()
-                {
-                    pending_transport.set(None);
-                    status.set_text("Queue is busy. Try again.");
-                }
+        queue_list.connect_row_activated(move |list, row| {
+            let Some(index) = actionable_row_index(list, row) else {
+                return;
+            };
+            let Some(selected) = entries.borrow().get(index).map(|entry| entry.id) else {
+                return;
+            };
+            if let Err(error) = controls.request_queue_play(Some(selected), "queue-row-activate") {
+                status.set_text(error);
             }
         });
     }
@@ -1814,13 +2089,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let status = status.clone();
         let list = list.clone();
         let tracks = Rc::clone(&tracks);
-        let jobs = play_jobs.clone();
         play.connect_clicked(move |_| {
-            if !controls.engine.can_play() && !list.is_sensitive() {
+            let choose_track =
+                !controls.engine.can_play() && controls.pending_transport.get().is_none();
+            if choose_track && !list.is_sensitive() {
                 status.set_text("Wait for the current search results");
                 return;
             }
-            if !controls.engine.can_play()
+            if choose_track
                 && let Some(track) = list.selected_row().and_then(|row| {
                     tracks
                         .borrow()
@@ -1828,15 +2104,14 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                         .map(|track| track.path.clone())
                 })
             {
-                controls.suspend_queue();
-                let id = controls.generation.get().wrapping_add(1);
-                controls.generation.set(id);
-                controls.pending_transport.set(Some((id, "Playing")));
-                if jobs
-                    .try_send(PlaybackJob::Play(id, PathBuf::from(track)))
+                if controls
+                    .request_file(
+                        PathBuf::from(track),
+                        PlaybackJob::Play,
+                        "library-play-click",
+                    )
                     .is_err()
                 {
-                    controls.pending_transport.set(None);
                     status.set_text("Playback is busy. Try again.");
                 }
                 return;
@@ -1849,15 +2124,17 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         });
     }
     {
-        let engine = Rc::clone(&engine);
-        let generation = Rc::clone(&play_generation);
-        let pending_transport = Rc::clone(&pending_transport);
-        let restore_seek = Rc::clone(&restore_seek);
+        let controls = Rc::clone(&media_controls);
+        let service = mpris.as_ref().map(Rc::downgrade);
+        let status = status.clone();
         stop.connect_clicked(move |_| {
-            generation.set(generation.get().wrapping_add(1));
-            pending_transport.set(None);
-            restore_seek.set(None);
-            engine.stop();
+            if let Err(error) =
+                jwm_mpris::Controls::command(controls.as_ref(), jwm_mpris::Command::Stop)
+            {
+                status.set_text(&error);
+            } else if let Some(service) = service.as_ref().and_then(std::rc::Weak::upgrade) {
+                service.cancel_expected_seek();
+            }
         });
     }
     {
@@ -1865,13 +2142,8 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         volume.connect_value_changed(move |slider| engine.volume(slider.value()));
     }
     {
-        let pending = Rc::clone(&pending_seek);
-        let updating = Rc::clone(&updating_seek);
-        seek.connect_value_changed(move |slider| {
-            if !updating.get() {
-                pending.set(Some(slider.value()));
-            }
-        });
+        let controls = Rc::clone(&media_controls);
+        seek.connect_value_changed(move |slider| controls.slider_seek.request(slider.value()));
     }
     {
         let scan_cancellations = Rc::clone(&scan_cancellations);
@@ -1882,6 +2154,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         let closing = Rc::clone(&closing);
         let ready = Rc::clone(&close_ready);
         let restore = Rc::clone(&restore_seek);
+        let controls = Rc::clone(&media_controls);
         let jobs = play_jobs.clone();
         let status = status.clone();
         let layout = layout.clone();
@@ -1890,23 +2163,26 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 return gtk::glib::Propagation::Stop;
             }
             let source = current.borrow().as_ref().map(|source| source.id);
-            let Some((id, generation)) = active
+            let checkpoint = active
                 .get()
                 .zip(source)
-                .filter(|_| !ready.get() && restore.get().is_none() && engine.settled())
-            else {
+                .filter(|_| !ready.get() && restore.get().is_none())
+                .and_then(|(id, generation)| {
+                    let session = match queue_epoch.get() {
+                        Some(epoch) => CheckpointSession::Committed(QueueToken { id, epoch }),
+                        None => CheckpointSession::Handover {
+                            generation,
+                            target: id,
+                        },
+                    };
+                    Checkpoint::capture(session, &engine)
+                });
+            let Some(mut checkpoint) = checkpoint else {
                 scan_cancellations.borrow_mut().cancel_all();
                 engine.stop();
                 return gtk::glib::Propagation::Proceed;
             };
-            let session = match queue_epoch.get() {
-                Some(epoch) => CheckpointSession::Committed(QueueToken { id, epoch }),
-                None => CheckpointSession::Handover {
-                    generation,
-                    target: id,
-                },
-            };
-            let checkpoint = Checkpoint::capture(session, &engine);
+            checkpoint.pending_neighbor = controls.pending_neighbor();
             if jobs
                 .try_send(PlaybackJob::Checkpoint(checkpoint, true))
                 .is_err()
@@ -1917,15 +2193,15 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             scan_cancellations.borrow_mut().cancel_all();
             closing.set(true);
             layout.set_sensitive(false);
-            let _ = engine.pause();
+            // A cancelled handover may still be prerolling a pending Play.
+            if engine.playback_requested() {
+                let _ = engine.pause();
+            }
             status.set_text("Saving queued playback…");
             gtk::glib::Propagation::Stop
         });
     }
-    let external_jobs = play_jobs.clone();
     let external_controls = Rc::clone(&media_controls);
-    let external_generation = Rc::clone(&play_generation);
-    let external_transport = Rc::clone(&pending_transport);
     let external_status = status.clone();
     // Commands dispatch the same guarded callbacks as the visible controls.
     {
@@ -2025,7 +2301,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
             return gtk::glib::ControlFlow::Break;
         }
         if !only_replies && !query_dispatch.flush() {
-            status.set_text("Music search worker is unavailable. Restart the application.");
+            search_worker_unavailable(&list, &status);
         }
         for _ in 0..16 {
             let Ok(event) = replies.try_recv() else {
@@ -2051,6 +2327,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     *tracks.borrow_mut() = found;
                     list.select_row(list.row_at_index(0).as_ref());
                     list.set_sensitive(true);
+                    accessibility::set_busy(&list, false);
                 }
                 Event::Roots(paths) => {
                     let selected = root_paths.borrow().get(roots.selected() as usize).cloned();
@@ -2075,12 +2352,12 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     // Reject any result started before the newly published
                     // catalog, even if the search text did not change.
                     query_generation.fetch_add(1, Ordering::AcqRel);
-                    list.set_sensitive(false);
                     query_dispatch.request(
                         QueryJob(
                             query_generation.load(Ordering::Acquire),
                             search.text().to_string(),
                         ),
+                        &list,
                         weak.clone(),
                         status.downgrade(),
                     );
@@ -2089,6 +2366,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     if id == query_generation.load(Ordering::Acquire) =>
                 {
                     rendered_revision = None;
+                    accessibility::set_busy(&list, false);
                     status.set_text(&message);
                 }
                 Event::Queue(entries, message) => {
@@ -2105,21 +2383,21 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     next_proof.set(None);
                     previous_proof.set(None);
                     last_probe = Instant::now() - Duration::from_secs(1);
-                    let (selected, updates, appended) = {
+                    let (selected, updates, resized) = {
                         let before = queue_entries.borrow();
                         let selected = queue_list
                             .selected_row()
                             .and_then(|row| before.get(row.index() as usize).map(|entry| entry.id));
-                        let appended =
-                            try_append_queue_rows(&queue_list, &before, &entries, selected);
-                        let updates = if appended {
+                        let resized =
+                            try_resize_queue_rows(&queue_list, &before, &entries, selected);
+                        let updates = if resized {
                             None
                         } else {
                             queue_row_updates(&before, &entries)
                         };
-                        (selected, updates, appended)
+                        (selected, updates, resized)
                     };
-                    if !appended {
+                    if !resized {
                         refresh_queue_rows(&queue_list, &entries, updates, selected);
                     }
                     *queue_entries.borrow_mut() = entries;
@@ -2178,7 +2456,10 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     let ended = end_after_commit.take() == Some(play_generation.get());
                     if ended && desired == Some("Playing") && !closing.get() {
                         play_generation.set(play_generation.get().wrapping_add(1));
-                        pending_transport.set(Some((play_generation.get(), "Playing")));
+                        pending_transport.set(Some(PendingTransport::open(
+                            play_generation.get(),
+                            "Playing",
+                        )));
                         if play_jobs
                             .try_send(PlaybackJob::QueueAutoNext(
                                 play_generation.get(),
@@ -2242,7 +2523,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                         } else {
                             "Paused"
                         };
-                        pending_transport.set(Some((id, transport)));
+                        pending_transport.set(Some(PendingTransport::open(id, transport)));
                         if saved.position_us > 0 && transport != "Stopped" {
                             restore_seek.set(Some(RestoreSeek {
                                 generation: id,
@@ -2258,8 +2539,8 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     queue_epoch.set(queued.map(|(_, epoch)| epoch));
                     let transport = pending_transport
                         .take()
-                        .filter(|(generation, _)| *generation == id)
-                        .map(|(_, state)| state)
+                        .filter(|pending| pending.generation == id)
+                        .map(|pending| pending.target_state)
                         .unwrap_or("Playing");
                     next_proof.set(None);
                     previous_proof.set(None);
@@ -2311,7 +2592,9 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     }
                 }
             } else if restore.requested
-                && ((engine.position() * 1_000_000.) as i64).abs_diff(restore.position) <= 300_000
+                && engine.observed_position().is_some_and(|position| {
+                    ((position * 1_000_000.) as i64).abs_diff(restore.position) <= 300_000
+                })
             {
                 restore_seek.set(None);
                 if restore.target_state == "Playing"
@@ -2324,15 +2607,13 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         if last_checkpoint.elapsed() >= Duration::from_secs(1)
             && !closing.get()
             && restore_seek.get().is_none()
-            && engine.settled()
+            && let Some((id, epoch)) = queue_active.get().zip(queue_epoch.get())
+            && let Some(saved) = Checkpoint::capture(
+                CheckpointSession::Committed(QueueToken { id, epoch }),
+                &engine,
+            )
         {
-            if let Some((id, epoch)) = queue_active.get().zip(queue_epoch.get()) {
-                let saved = Checkpoint::capture(
-                    CheckpointSession::Committed(QueueToken { id, epoch }),
-                    &engine,
-                );
-                let _ = play_jobs.try_send(PlaybackJob::Checkpoint(saved, false));
-            }
+            let _ = play_jobs.try_send(PlaybackJob::Checkpoint(saved, false));
             last_checkpoint = Instant::now();
         }
         let was_playing = engine.playing();
@@ -2349,7 +2630,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 trace_transport("gapless-accepted", generation, None, true);
                 queue_active.set(Some(handover.target));
                 queue_epoch.set(None);
-                pending_transport.set(Some((generation, engine.status())));
+                pending_transport.set(Some(PendingTransport::open(generation, engine.status())));
                 *current.borrow_mut() = Some(NowPlaying {
                     id: generation,
                     path: handover.path.display().to_string(),
@@ -2379,7 +2660,10 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 if pending_transport.get().is_none() {
                     play_generation.set(play_generation.get().wrapping_add(1));
                     trace_transport("eos-auto-next", play_generation.get(), None, true);
-                    pending_transport.set(Some((play_generation.get(), "Playing")));
+                    pending_transport.set(Some(PendingTransport::open(
+                        play_generation.get(),
+                        "Playing",
+                    )));
                     if play_jobs
                         .try_send(PlaybackJob::QueueAutoNext(
                             play_generation.get(),
@@ -2395,7 +2679,10 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 end_after_commit.set(Some(play_generation.get()));
             }
         }
-        if let Some(seconds) = pending_seek.take() {
+        if let Some(seconds) = media_controls
+            .slider_seek
+            .take_for(media_controls.seek_owner())
+        {
             restore_seek.set(None);
             match engine.seek(seconds) {
                 Ok(()) => {
@@ -2416,12 +2703,13 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         queue_previous.set_sensitive(jwm_mpris::Controls::can_go_previous(
             media_controls.as_ref(),
         ));
-        let active = current
-            .borrow()
-            .as_ref()
-            .map(|source| (source.id, PathBuf::from(&source.path)));
-        if active.as_ref().map(|(id, _)| *id) != lyrics_source {
-            lyrics_source = active.as_ref().map(|(id, _)| *id);
+        let source_id = current.borrow().as_ref().map(|source| source.id);
+        if source_id != lyrics_source {
+            let active = current
+                .borrow()
+                .as_ref()
+                .map(|source| (source.id, PathBuf::from(&source.path)));
+            lyrics_source = source_id;
             lyrics_document = None;
             lyric_displayed = None;
             lyric_current.set_text("");
@@ -2517,10 +2805,18 @@ fn open(app: &gtk::Application) -> ExternalOpen {
         } else if lyrics_source.is_some() {
             lyric_current.set_text("Local lyrics worker is unavailable");
         }
-        if let Some(document) = &lyrics_document
+        let owner = media_controls.seek_owner();
+        let transport = engine.status();
+        let position = media_controls.slider_seek.feedback(
+            owner,
+            transport == "Stopped",
+            engine.observed_position(),
+        );
+        if let Some(position) = position
+            && let Some(document) = &lyrics_document
             && let LyricsDocument::Timed(cues) = document.as_ref()
         {
-            let index = document.active((engine.position() * 1_000_000.) as i64);
+            let index = document.active((position * 1_000_000.) as i64);
             if lyric_displayed != Some(index) {
                 lyric_current.set_text(index.map(|index| cues[index].text.as_ref()).unwrap_or(""));
                 let next = index.map_or(0, |index| index + 1);
@@ -2557,33 +2853,36 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 forms::set_feedback(&effects_status, Tone::Info, &text);
             }
         }
-        if (volume.value() - engine.current_volume()).abs() > 0.0001 {
-            volume.set_value(engine.current_volume());
+        let current_volume = engine.current_volume();
+        if (volume.value() - current_volume).abs() > 0.0001 {
+            volume.set_value(current_volume);
         }
-        updating_seek.set(true);
-        seek.set_range(0., engine.duration().max(1.));
-        seek.set_value(engine.position());
-        updating_seek.set(false);
-        play.set_label(if engine.playing() { "Pause" } else { "Play" });
+        // Programmatic range/value updates can also emit value-changed.
+        media_controls.slider_seek.displayed.set(None);
+        let duration = engine.duration();
+        if duration > 0. || position.is_some() {
+            seek.set_range(0., duration.max(1.));
+        }
+        if let Some(position) = position {
+            seek.set_value(position);
+        }
+        media_controls.slider_seek.displayed.set(owner);
+        let label = if media_controls.playback_requested() {
+            "Pause"
+        } else {
+            "Play"
+        };
+        if play.label().as_deref() != Some(label) {
+            play.set_label(label);
+        }
         gtk::glib::ControlFlow::Continue
     });
     window.present();
     Box::new(move |path| {
-        external_controls.suspend_queue();
-        external_generation.set(external_generation.get().wrapping_add(1));
-        trace_transport("external-open", external_generation.get(), None, false);
-        external_transport.set(Some((external_generation.get(), "Playing")));
-        if external_jobs
-            .try_send(PlaybackJob::Open(external_generation.get(), path))
-            .is_err()
+        if let Err(generation) =
+            external_controls.request_file(path, PlaybackJob::Open, "external-open")
         {
-            trace_transport(
-                "external-open-rejected",
-                external_generation.get(),
-                None,
-                false,
-            );
-            external_transport.set(None);
+            trace_transport("external-open-rejected", generation, None, false);
             external_status.set_text("Library is busy. Try opening the file again.");
         }
     })
@@ -2592,6 +2891,376 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transport_controls() -> (MusicControls, mpsc::Receiver<PlaybackJob>) {
+        let (jobs, receive) = mpsc::sync_channel(1);
+        let controls = MusicControls {
+            engine: Rc::new(Engine::new(true).unwrap()),
+            current: Default::default(),
+            generation: Rc::new(Cell::new(7)),
+            window: Default::default(),
+            queue_active: Rc::new(Cell::new(Some(10))),
+            queue_epoch: Default::default(),
+            next_proof: Default::default(),
+            previous_proof: Default::default(),
+            pending_transport: Default::default(),
+            jobs,
+            closing: Default::default(),
+            restore_seek: Default::default(),
+            slider_seek: Default::default(),
+        };
+        (controls, receive)
+    }
+
+    fn silent_track() -> (PathBuf, PathBuf) {
+        let root = gtk::glib::mkdtemp(std::env::temp_dir().join("jwm-neighbor-XXXXXX")).unwrap();
+        let audio = root.join("audio");
+        std::fs::create_dir(&audio).unwrap();
+        let path = audio.join("silent.wav");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=8000:cl=mono:d=2",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        (root, path)
+    }
+
+    #[test]
+    fn play_waits_for_its_source_but_pause_can_silence_the_previous_track() {
+        let (controls, _receive) = transport_controls();
+        let (root, path) = silent_track();
+        let file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        controls.engine.open_in_state(file, "Stopped").unwrap();
+        controls.current.replace(Some(NowPlaying {
+            id: 7,
+            path: path.display().to_string(),
+        }));
+        controls.generation.set(8);
+        controls
+            .pending_transport
+            .set(Some(PendingTransport::open(8, "Stopped")));
+        controls.set_playing(true).unwrap();
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::open(8, "Playing"))
+        );
+        assert_eq!(controls.engine.requested_status(), "Stopped");
+
+        controls.current.borrow_mut().as_mut().unwrap().id = 8;
+        controls.set_playing(true).unwrap();
+        assert_eq!(controls.engine.requested_status(), "Playing");
+        controls.generation.set(9);
+        controls
+            .pending_transport
+            .set(Some(PendingTransport::open(9, "Playing")));
+        controls.set_playing(false).unwrap();
+        assert_eq!(controls.engine.requested_status(), "Paused");
+        controls.set_playing(true).unwrap();
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::open(9, "Playing"))
+        );
+        assert_eq!(controls.engine.requested_status(), "Paused");
+    }
+
+    #[test]
+    fn busy_navigation_preserves_restore_and_accepted_navigation_transfers_intent() {
+        use jwm_mpris::Controls;
+
+        let (controls, receive) = transport_controls();
+        controls.restore_seek.set(Some(RestoreSeek {
+            generation: 7,
+            position: 500_000,
+            requested: true,
+            started: Instant::now(),
+            target_state: "Paused",
+        }));
+        controls.set_playing(true).unwrap();
+        controls.next_proof.set(Some(NavigationProof {
+            current: 10,
+            neighbor: 20,
+            checked: Instant::now(),
+        }));
+        assert!(controls.jobs.try_send(PlaybackJob::QueueRead).is_ok());
+        assert!(controls.next().is_err());
+        assert_eq!(controls.generation.get(), 7);
+        assert_eq!(controls.current_restore().unwrap().target_state, "Playing");
+        assert!(controls.pending_transport.get().is_none());
+        assert!(matches!(receive.try_recv(), Ok(PlaybackJob::QueueRead)));
+
+        controls.next().unwrap();
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(PlaybackJob::QueueNext(8, 10))
+        ));
+        assert!(controls.restore_seek.get().is_none());
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::neighbor(8, "Playing"))
+        );
+        assert!(!controls.can_go_next());
+        controls.set_playing(false).unwrap();
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::neighbor(8, "Paused"))
+        );
+        assert_eq!(controls.snapshot().status, "Stopped");
+
+        controls.command(jwm_mpris::Command::Stop).unwrap();
+        controls.command(jwm_mpris::Command::Stop).unwrap();
+        assert_eq!(controls.generation.get(), 8);
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::neighbor(8, "Stopped"))
+        );
+        controls.command(jwm_mpris::Command::Play).unwrap();
+        assert_eq!(
+            acknowledged_transport(&controls.pending_transport, 8),
+            Some("Playing")
+        );
+        controls.command(jwm_mpris::Command::Stop).unwrap();
+        assert_eq!(controls.generation.get(), 9);
+    }
+
+    #[test]
+    fn a_full_worker_keeps_the_last_accepted_queue_play_and_transport_intent() {
+        let (controls, receive) = transport_controls();
+        controls.queue_epoch.set(Some(9));
+        controls.restore_seek.set(Some(RestoreSeek {
+            generation: 7,
+            position: 500_000,
+            requested: true,
+            started: Instant::now(),
+            target_state: "Paused",
+        }));
+        assert!(controls.jobs.try_send(PlaybackJob::QueueRead).is_ok());
+        assert!(
+            controls
+                .request_queue_play(None, "queue-play-click")
+                .is_err()
+        );
+        assert_eq!(controls.generation.get(), 7);
+        assert_eq!(controls.current_restore().unwrap().position, 500_000);
+        assert!(matches!(receive.try_recv(), Ok(PlaybackJob::QueueRead)));
+
+        controls
+            .request_queue_play(Some(11), "queue-row-activate")
+            .unwrap();
+        controls.set_playing(false).unwrap();
+        assert!(
+            controls
+                .request_queue_play(Some(12), "queue-play-click")
+                .is_err()
+        );
+        assert!(controls.restore_seek.get().is_none());
+        assert_eq!(controls.generation.get(), 8);
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::open(8, "Paused"))
+        );
+        assert_eq!(controls.queue_active.get(), Some(10));
+        assert_eq!(controls.queue_epoch.get(), Some(9));
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(PlaybackJob::QueuePlay(8, Some(11)))
+        ));
+
+        controls
+            .request_queue_play(None, "queue-play-click")
+            .unwrap();
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::open(9, "Playing"))
+        );
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(PlaybackJob::QueuePlay(9, None))
+        ));
+        drop(receive);
+        assert!(
+            controls
+                .request_queue_play(Some(13), "queue-row-activate")
+                .is_err()
+        );
+        assert_eq!(controls.generation.get(), 9);
+        assert_eq!(
+            controls.pending_transport.get(),
+            Some(PendingTransport::open(9, "Playing"))
+        );
+    }
+
+    #[test]
+    fn file_selection_detaches_from_the_queue_only_after_worker_acceptance() {
+        for (open, event) in [
+            (
+                PlaybackJob::Play as fn(u64, PathBuf) -> PlaybackJob,
+                "library-row-activate",
+            ),
+            (PlaybackJob::Play, "library-play-click"),
+            (PlaybackJob::Open, "external-open"),
+        ] {
+            let (controls, receive) = transport_controls();
+            controls.queue_epoch.set(Some(17));
+            controls
+                .request_queue_play(Some(11), "queue-play-click")
+                .unwrap();
+            let file = PathBuf::from("selected.wav");
+            assert_eq!(controls.request_file(file.clone(), open, event), Err(9));
+            assert_eq!(controls.generation.get(), 8);
+            assert_eq!(controls.queue_active.get(), Some(10));
+            assert_eq!(controls.queue_epoch.get(), Some(17));
+            assert_eq!(
+                controls.pending_transport.get(),
+                Some(PendingTransport::open(8, "Playing"))
+            );
+            assert!(matches!(
+                receive.try_recv(),
+                Ok(PlaybackJob::QueuePlay(8, Some(11)))
+            ));
+
+            controls.request_file(file.clone(), open, event).unwrap();
+            assert_eq!(controls.generation.get(), 9);
+            assert_eq!(controls.queue_active.get(), None);
+            assert_eq!(controls.queue_epoch.get(), None);
+            assert_eq!(
+                controls.pending_transport.get(),
+                Some(PendingTransport::open(9, "Playing"))
+            );
+            match receive.try_recv().unwrap() {
+                PlaybackJob::Open(9, path) if event == "external-open" => assert_eq!(path, file),
+                PlaybackJob::Play(9, path) if event != "external-open" => assert_eq!(path, file),
+                _ => panic!("unexpected playback request for {event}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_accepted_manual_skip_retires_the_old_gapless_target() {
+        use jwm_mpris::Controls;
+        let (controls, receive) = transport_controls();
+        let (root, track) = silent_track();
+        let mut library = Library::open(&root.join("library.sqlite3")).unwrap();
+        let audio = track.parent().unwrap();
+        library.add_root(audio).unwrap();
+        library.scan(audio, &AtomicBool::new(false)).unwrap();
+        let previous = library.enqueue(&track).unwrap();
+        let current = library.enqueue(&track).unwrap();
+        let next = library.enqueue(&track).unwrap();
+        let source = library.open_queued_session(Some(current)).unwrap();
+        let token = QueueToken {
+            id: current,
+            epoch: source.session_epoch,
+        };
+        // A paused commit has prepared the next URI, without a race with
+        // playbin's about-to-finish callback during these assertions.
+        controls
+            .engine
+            .open_indexed(source.file, "Paused", Some(token), None)
+            .unwrap();
+        controls
+            .engine
+            .bind_queue(token, library.prepare_gapless(token).unwrap());
+        controls.queue_active.set(Some(current));
+        controls.queue_epoch.set(Some(token.epoch));
+        controls.previous_proof.set(Some(NavigationProof {
+            current,
+            neighbor: previous,
+            checked: Instant::now(),
+        }));
+
+        assert!(controls.jobs.try_send(PlaybackJob::QueueRead).is_ok());
+        assert!(controls.previous().is_err());
+        assert!(
+            controls
+                .request_queue_play(Some(next), "queue-play-click")
+                .is_err()
+        );
+        assert!(
+            controls
+                .request_file(track.clone(), PlaybackJob::Open, "external-open")
+                .is_err()
+        );
+        assert_eq!(controls.engine.prepared_pair(), Some((current, next)));
+        assert!(matches!(receive.try_recv(), Ok(PlaybackJob::QueueRead)));
+        controls.previous().unwrap();
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(PlaybackJob::QueuePrevious(8, id)) if id == current
+        ));
+        assert!(controls.engine.prepared_pair().is_none());
+        assert_eq!(controls.requested_status(), "Paused");
+        controls.engine.stop();
+        drop(library);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stop_still_retires_an_ordinary_open_and_stale_navigation() {
+        use jwm_mpris::Controls;
+        for transport in [
+            PendingTransport::open(7, "Playing"),
+            PendingTransport::neighbor(6, "Playing"),
+        ] {
+            let (controls, _receive) = transport_controls();
+            controls.pending_transport.set(Some(transport));
+            controls.command(jwm_mpris::Command::Stop).unwrap();
+            assert!(controls.pending_transport.get().is_none());
+            assert_eq!(controls.generation.get(), 8);
+            assert_eq!(controls.engine.requested_status(), "Stopped");
+        }
+    }
+
+    #[test]
+    fn slider_only_seeks_the_rendered_source_and_transport() {
+        let slider = SliderSeek::default();
+        let first = SeekOwner {
+            source: 3,
+            generation: 3,
+        };
+        let stopped = SeekOwner {
+            generation: 4,
+            ..first
+        };
+        let next = SeekOwner {
+            source: 4,
+            generation: 4,
+        };
+        slider.request(9.); // no source, or a programmatic update
+        assert_eq!(slider.take_for(Some(first)), None);
+        slider.displayed.set(Some(first));
+        assert_eq!(slider.feedback(Some(first), false, None), None);
+        assert_eq!(slider.feedback(Some(first), false, Some(0.)), Some(0.));
+        assert_eq!(slider.feedback(Some(first), true, None), Some(0.));
+        assert_eq!(slider.feedback(Some(first), false, Some(2.)), Some(2.));
+        slider.request(3.);
+        slider.request(6.);
+        assert_eq!(slider.take_for(Some(first)), Some(6.));
+        assert_eq!(slider.take_for(Some(first)), None);
+        for owner in [None, Some(stopped), Some(next)] {
+            assert_eq!(slider.feedback(owner, false, None), Some(0.));
+            slider.request(18.);
+            assert_eq!(slider.take_for(owner), None);
+            assert_eq!(slider.take_for(Some(first)), None);
+        }
+        // A restarted source may retain its track ID after Stop.
+        slider.displayed.set(Some(stopped));
+        slider.request(2.);
+        assert_eq!(slider.take_for(Some(stopped)), Some(2.));
+        slider.request(4.);
+        assert_eq!(slider.take_for(Some(next)), None);
+    }
 
     #[test]
     fn closing_during_handover_requires_the_exact_committed_source() {
@@ -2626,9 +3295,117 @@ mod tests {
             },
             state: "Paused",
             position_us: 1_500_000,
+            pending_neighbor: None,
         };
         assert_eq!(checkpoint.save(&mut library, None, true), Ok(false));
         assert!(library.restore_queue_playback().unwrap().is_none());
+    }
+
+    #[test]
+    fn close_during_navigation_uses_only_the_matching_worker_commit() {
+        let (root, track) = silent_track();
+        let db = root.join("library.sqlite3");
+        let mut library = Library::open(&db).unwrap();
+        let audio = track.parent().unwrap();
+        library.add_root(audio).unwrap();
+        library.scan(audio, &AtomicBool::new(false)).unwrap();
+        // Duplicate paths make the queue occurrence and epoch decisive.
+        let first = library.enqueue(&track).unwrap();
+        let second = library.enqueue(&track).unwrap();
+        let source = library.open_queued_session(Some(first)).unwrap();
+        let from = QueueToken {
+            id: first,
+            epoch: source.session_epoch,
+        };
+        let mut other = Library::open(&db).unwrap();
+        let (jobs, requests) = mpsc::sync_channel(8);
+        let (send, receive) = mpsc::sync_channel(16);
+        let (events, _wake) = WorkerReplies::new(send);
+        let worker = std::thread::spawn(move || playback_worker(requests, events, Ok(library)));
+        let read = || receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let close = |generation, prior, target_state| {
+            jobs.send(PlaybackJob::Checkpoint(
+                Checkpoint {
+                    session: CheckpointSession::Committed(prior),
+                    state: "Paused",
+                    position_us: 580_000,
+                    pending_neighbor: Some(PendingTransport::neighbor(generation, target_state)),
+                },
+                true,
+            ))
+            .unwrap();
+        };
+        let opened = |expected| {
+            let Event::Audio(generation, _, _, Some((id, epoch)), _, _) = read() else {
+                panic!("missing selected track");
+            };
+            assert_eq!(generation, expected);
+            assert!(matches!(read(), Event::Queue(..)));
+            QueueToken { id, epoch }
+        };
+        assert!(matches!(read(), Event::Queue(..)));
+
+        jobs.send(PlaybackJob::QueueNext(12, first)).unwrap();
+        close(12, from, "Stopped");
+        let selected = opened(12);
+        assert_eq!(selected.id, second);
+        assert!(matches!(read(), Event::CheckpointDone(true, Ok(true))));
+        let (saved, ..) = other.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(saved.queue_id, second);
+        assert_eq!(saved.session_epoch, selected.epoch);
+        assert_eq!((saved.state.as_str(), saved.position_us), ("Stopped", 0));
+
+        // A failed skip retains the old source's position and state.
+        other.remove_queued(first).unwrap();
+        jobs.send(PlaybackJob::QueuePrevious(13, second)).unwrap();
+        close(13, selected, "Playing");
+        assert!(matches!(read(), Event::PlaybackError(13, _)));
+        assert!(matches!(read(), Event::CheckpointDone(true, Ok(true))));
+        let (saved, ..) = other.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(saved.session_epoch, selected.epoch);
+        assert_eq!(
+            (saved.state.as_str(), saved.position_us),
+            ("Paused", 580_000)
+        );
+
+        // Two consecutive successful jobs must use the last selection.
+        let third = other.enqueue(&track).unwrap();
+        jobs.send(PlaybackJob::QueueNext(14, second)).unwrap();
+        jobs.send(PlaybackJob::QueuePrevious(15, third)).unwrap();
+        close(14, selected, "Stopped");
+        close(15, selected, "Playing");
+        assert_eq!(opened(14).id, third);
+        let returned = opened(15);
+        assert_eq!(returned.id, second);
+        assert!(matches!(read(), Event::CheckpointDone(true, Ok(false))));
+        assert!(matches!(read(), Event::CheckpointDone(true, Ok(true))));
+        let (saved, ..) = other.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(saved.session_epoch, returned.epoch);
+        assert_eq!((saved.state.as_str(), saved.position_us), ("Playing", 0));
+
+        // Another connection selected even the same queue occurrence.
+        // Its newer session must retain ownership of the saved position.
+        let newer = other.open_queued_session(Some(second)).unwrap();
+        assert_ne!(newer.session_epoch, returned.epoch);
+        let external = QueuePlayback {
+            queue_id: second,
+            session_epoch: newer.session_epoch,
+            position_us: 820_000,
+            state: "Paused".into(),
+        };
+        assert!(other.save_queue_playback(&external).unwrap());
+        close(15, selected, "Stopped");
+        assert!(matches!(read(), Event::CheckpointDone(true, Ok(false))));
+        let (saved, ..) = other.restore_queue_playback().unwrap().unwrap();
+        assert_eq!(saved.session_epoch, newer.session_epoch);
+        assert_eq!(
+            (saved.state.as_str(), saved.position_us),
+            ("Paused", 820_000)
+        );
+        drop(jobs);
+        worker.join().unwrap();
+        drop(other);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // GLib idle and timeout sources target the process-default context.
@@ -2758,6 +3535,127 @@ mod tests {
     }
 
     #[test]
+    fn queue_resize_accepts_only_exact_removals_or_append() {
+        let before = queue_fixture(8, 1, None);
+        // Include head, tail, consecutive and non-contiguous removals.
+        for mask in 1..255 {
+            let removed: Vec<_> = (0..8).filter(|i| mask & (1 << i) != 0).collect();
+            let mut after = queue_fixture(8, 6, Some(4));
+            after.retain(|entry| !removed.contains(&(entry.id as usize - 1)));
+            let updates = [1, 4, 6]
+                .into_iter()
+                .filter(|index| !removed.contains(index))
+                .collect();
+            assert_eq!(
+                queue_resize_plan(&before, &after),
+                Some(QueueResize {
+                    updates,
+                    removals: removed
+                })
+            );
+        }
+        assert_eq!(queue_resize_plan(&before, &[]), None);
+        assert_eq!(queue_resize_plan(&before, &before), None);
+        assert_eq!(
+            queue_resize_plan(&queue_fixture(513, 1, None), &before),
+            None
+        );
+        let mut changed = queue_fixture(7, 1, None);
+        changed.swap(0, 1);
+        assert_eq!(queue_resize_plan(&before, &changed), None);
+        assert_eq!(queue_resize_plan(&changed, &changed[..5]), None);
+        changed.swap(0, 1);
+        changed[6].id = changed[5].id;
+        assert_eq!(queue_resize_plan(&before, &changed), None);
+        changed[6].id = 9;
+        assert_eq!(queue_resize_plan(&before, &changed), None);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn native_queue_removal_preserves_occurrences_and_selection() {
+        gtk::init().expect("GTK display");
+        let make = |current, changed| {
+            let mut entries = queue_fixture(512, current, changed);
+            entries[470].path = entries[0].path.clone();
+            entries[470].title = entries[0].title.clone();
+            entries
+        };
+        let before = make(1, None);
+        let mut after = make(510, Some(470));
+        after[4].title = "Edited title".into();
+        after[4].path = "/fixture/replaced.flac".into();
+        after.remove(0);
+        let selected = Some(471);
+        let list = gtk::ListBox::new();
+        let reference = gtk::ListBox::new();
+        let mut times = Vec::new();
+        for trial in 0..14 {
+            refresh_queue_rows(&list, &before, None, selected);
+            refresh_queue_rows(&reference, &before, None, selected);
+            let original: Vec<_> = (0..512).map(|i| list.row_at_index(i).unwrap()).collect();
+            let mut pair = [0.; 2];
+            for which in [trial % 2, 1 - trial % 2] {
+                let start = Instant::now();
+                if which == 0 {
+                    assert!(!refresh_queue_rows(&reference, &after, None, selected));
+                } else {
+                    assert!(try_resize_queue_rows(&list, &before, &after, selected));
+                }
+                pair[which] = start.elapsed().as_secs_f64() * 1000.;
+            }
+            times.push(pair);
+            assert_eq!(actionable_row_index(&list, &original[0]), None);
+            assert!(list.row_at_index(511).is_none());
+            assert_eq!(list.selected_row().as_ref(), Some(&original[470]));
+            assert_eq!(
+                reference.selected_row().unwrap().index(),
+                original[470].index()
+            );
+            for (index, row) in original[1..].iter().enumerate() {
+                assert_eq!(list.row_at_index(index as i32).as_ref(), Some(row));
+                let label = row.child().unwrap().downcast::<gtk::Label>().unwrap();
+                let expected = reference
+                    .row_at_index(index as i32)
+                    .unwrap()
+                    .child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap();
+                assert_eq!(label.text(), expected.text());
+                assert_eq!(label.tooltip_text(), expected.tooltip_text());
+            }
+        }
+        // Fail late in the preflight. No earlier mutation may escape.
+        refresh_queue_rows(&list, &before, None, selected);
+        let first = list.row_at_index(0).unwrap();
+        let last = list.row_at_index(511).unwrap();
+        let label = last.child().unwrap().downcast::<gtk::Label>().unwrap();
+        label.set_label("unexpected");
+        assert!(!try_resize_queue_rows(&list, &before, &after, selected));
+        assert_eq!(list.row_at_index(0), Some(first));
+        update_queue_label(&label, &before[511]);
+        assert!(!try_resize_queue_rows(&list, &before, &after, Some(1)));
+        assert!(!try_resize_queue_rows(&list, &before, &after, Some(999)));
+        let mut cascade = make(510, None);
+        cascade.retain(|entry| !matches!(entry.id, 1 | 471 | 512));
+        assert!(try_resize_queue_rows(&list, &before, &cascade, selected));
+        assert!(list.selected_row().is_none());
+        assert_eq!(actionable_row_index(&list, &last), None);
+        assert_eq!(
+            list.row_at_index(508)
+                .unwrap()
+                .child()
+                .unwrap()
+                .downcast::<gtk::Label>()
+                .unwrap()
+                .text(),
+            queue_row_text(&cascade[508])
+        );
+        eprintln!("MUSIC_QUEUE_REMOVE 512->511 retained=511 pairs_ms={times:?}");
+    }
+
+    #[test]
     #[ignore = "requires a GTK display"]
     fn native_queue_append_retains_widgets_and_selected_identity() {
         gtk::init().expect("GTK display");
@@ -2799,7 +3697,7 @@ mod tests {
                 if which == 0 {
                     assert!(!refresh_queue_rows(&reference, &after, None, selected));
                 } else {
-                    assert!(try_append_queue_rows(&list, &before, &after, selected));
+                    assert!(try_resize_queue_rows(&list, &before, &after, selected));
                 }
                 times[which] = start.elapsed().as_secs_f64() * 1000.;
             }
@@ -2821,12 +3719,12 @@ mod tests {
             .downcast::<gtk::Label>()
             .unwrap();
         label.set_tooltip_text(Some("wrong"));
-        assert!(!try_append_queue_rows(&list, &before, &after, selected));
+        assert!(!try_resize_queue_rows(&list, &before, &after, selected));
         assert!(list.row_at_index(511).is_none());
         assert_eq!(label.tooltip_text().as_deref(), Some("wrong"));
         refresh_queue_rows(&list, &before, None, selected);
-        assert!(!try_append_queue_rows(&list, &before, &after, Some(9999)));
-        assert!(!try_append_queue_rows(&list, &before, &after, None));
+        assert!(!try_resize_queue_rows(&list, &before, &after, Some(9999)));
+        assert!(!try_resize_queue_rows(&list, &before, &after, None));
         assert!(list.row_at_index(511).is_none());
 
         // An unselected queue, as when adding from the Library before
@@ -2835,7 +3733,7 @@ mod tests {
         let no_current_after = queue_fixture(COUNT, usize::MAX, None);
         refresh_queue_rows(&list, &no_current, None, None);
         assert!(list.selected_row().is_none());
-        assert!(try_append_queue_rows(
+        assert!(try_resize_queue_rows(
             &list,
             &no_current,
             &no_current_after,
@@ -2904,7 +3802,7 @@ mod tests {
         let geometry = visible().unwrap();
         let phase = paints.get();
         let start = Instant::now();
-        assert!(try_append_queue_rows(&list, &before, &after, selected));
+        assert!(try_resize_queue_rows(&list, &before, &after, selected));
         window.queue_draw();
         wait("append paint", &|| {
             paints.get() > phase
@@ -2917,16 +3815,47 @@ mod tests {
         });
         let mapped_ms = start.elapsed().as_secs_f64() * 1000.;
         verify(&list, &after);
-        let model = Rc::new(after);
+        let ids = Rc::new(RefCell::new(
+            after.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        ));
+        let model = ids.clone();
         let activated = Rc::new(Cell::new(None));
         let observer = activated.clone();
-        list.connect_row_activated(move |_, row| {
-            observer.set(model.get(row.index() as usize).map(|entry| entry.id));
+        list.connect_row_activated(move |list, row| {
+            if let Some(index) = actionable_row_index(list, row) {
+                observer.set(model.borrow().get(index).copied());
+            }
         });
         list.emit_by_name::<()>("row-activated", &[&row]);
         assert_eq!(activated.get(), selected);
         list.emit_by_name::<()>("row-activated", &[&list.row_at_index(511).unwrap()]);
         assert_eq!(activated.get(), Some(512));
+
+        // Removing an earlier occurrence must not move the keyboard focus
+        // to a different occurrence or send the old index to playback.
+        assert!(row.grab_focus());
+        wait("focused queued row", &|| {
+            row.has_focus() && visible().is_some()
+        });
+        let first = list.row_at_index(0).unwrap();
+        let mut shortened = queue_fixture(COUNT, 510, Some(470));
+        shortened[COUNT - 1].path = shortened[0].path.clone();
+        shortened[COUNT - 1].title = shortened[0].title.clone();
+        shortened.remove(0);
+        let phase = paints.get();
+        assert!(try_resize_queue_rows(&list, &after, &shortened, selected));
+        ids.borrow_mut().remove(0);
+        window.queue_draw();
+        wait("remove paint", &|| {
+            paints.get() > phase && row.has_focus() && visible().is_some()
+        });
+        assert_eq!(row.index(), 469);
+        assert_eq!(list.selected_row().as_ref(), Some(&row));
+        activated.set(None);
+        list.emit_by_name::<()>("row-activated", &[&first]);
+        assert!(activated.get().is_none());
+        list.emit_by_name::<()>("row-activated", &[&row]);
+        assert_eq!(activated.get(), selected);
         clock.disconnect(handler);
         window.close();
         eprintln!(
@@ -2967,9 +3896,9 @@ mod tests {
             );
         }
         assert_eq!(list.selected_row().unwrap().index(), 0);
-        assert!(!current_library_row(&list, &original[0]));
+        assert_eq!(actionable_row_index(&list, &original[0]), None);
         list.set_sensitive(true);
-        assert!(current_library_row(&list, &original[0]));
+        assert_eq!(actionable_row_index(&list, &original[0]), Some(0));
         list.set_sensitive(false);
         // Identical display values alone are insufficient after a commit.
         assert!(!refresh_library_rows(&list, &scroll, &tracks, false));
@@ -2978,18 +3907,21 @@ mod tests {
         // routine on it: the underlying sequence iterator may be stale.
         assert!(original[0].parent().is_none());
         list.set_sensitive(true);
-        assert!(!current_library_row(&list, &original[0]));
-        assert!(current_library_row(&list, &list.row_at_index(0).unwrap()));
+        assert_eq!(actionable_row_index(&list, &original[0]), None);
+        assert_eq!(
+            actionable_row_index(&list, &list.row_at_index(0).unwrap()),
+            Some(0)
+        );
         // Even a live row with index zero in another list is not a row
         // of this library, and cannot activate the current track.
         let foreign_list = gtk::ListBox::new();
         foreign_list.append(&original[0]);
         assert_eq!(foreign_list.row_at_index(0).as_ref(), Some(&original[0]));
-        assert!(current_library_row(&foreign_list, &original[0]));
-        assert!(!current_library_row(&list, &original[0]));
+        assert_eq!(actionable_row_index(&foreign_list, &original[0]), Some(0));
+        assert_eq!(actionable_row_index(&list, &original[0]), None);
         foreign_list.remove(&original[0]);
         assert!(original[0].parent().is_none());
-        assert!(!current_library_row(&list, &original[0]));
+        assert_eq!(actionable_row_index(&list, &original[0]), None);
         list.set_sensitive(false);
         list.select_row(list.row_at_index(17).as_ref());
         assert!(!refresh_library_rows(&list, &scroll, &tracks, true));
@@ -3434,6 +4366,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn foreground_replies_share_one_slot_without_waking_for_background_work() {
+        let (send, receive) = mpsc::sync_channel(16);
+        let (playback, mut wake) = WorkerReplies::new(send);
+        let catalog = playback.clone();
+        let query = playback.clone();
+        playback
+            .send(Event::NavigationProof(4, None, None, Instant::now()))
+            .unwrap();
+        playback
+            .send(Event::CheckpointDone(false, Ok(true)))
+            .unwrap();
+        assert!(wake.try_recv().is_err());
+        // A burst from all producers has a single pending wake, and the
+        // original FIFO still retains every event in send order.
+        catalog.send(Event::Changed("scanned".into())).unwrap();
+        query.wake();
+        playback.send(Event::Queue(vec![], String::new())).unwrap();
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert!(wake.try_recv().is_err());
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Event::NavigationProof(4, ..))
+        ));
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Event::CheckpointDone(false, Ok(true)))
+        ));
+        assert!(matches!(receive.try_recv(), Ok(Event::Changed(_))));
+        assert!(matches!(receive.try_recv(), Ok(Event::Queue(..))));
+        playback
+            .send(Event::CheckpointDone(true, Ok(false)))
+            .unwrap();
+        assert_eq!(wake.try_recv(), Ok(()));
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Event::CheckpointDone(true, Ok(false)))
+        ));
+
+        // A competing producer in the wake path must never prevent delivery
+        // to the FIFO, which the regular timer also drains.
+        let held = query.notification.lock().unwrap();
+        let (returned, observed) = mpsc::sync_channel(1);
+        let producer = std::thread::spawn(move || {
+            catalog.send(Event::Roots(vec![])).unwrap();
+            returned.send(()).unwrap();
+        });
+        observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(receive.try_recv(), Ok(Event::Roots(_))));
+        assert!(wake.try_recv().is_err());
+        drop(held);
+        producer.join().unwrap();
+        drop(receive);
+        assert!(playback.send(Event::QueueEnded(5)).is_err());
+        assert!(wake.try_recv().is_err());
+    }
+
+    #[test]
+    fn playback_worker_wakes_for_initial_queue_and_transport_results() {
+        let (jobs, requests) = mpsc::sync_channel(8);
+        let (send, receive) = mpsc::sync_channel(16);
+        let (events, mut wake) = WorkerReplies::new(send);
+        let worker = std::thread::spawn(move || {
+            playback_worker(
+                requests,
+                events,
+                Library::open(std::path::Path::new(":memory:")),
+            );
+        });
+        let mut next = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while wake.try_recv().is_err() {
+                assert!(Instant::now() < deadline, "missing foreground wake");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // The event must already be available when its wake arrives.
+            receive.try_recv().unwrap()
+        };
+        assert!(matches!(next(), Event::Queue(entries, _) if entries.is_empty()));
+        jobs.send(PlaybackJob::QueuePlay(1, Some(99))).unwrap();
+        assert!(matches!(next(), Event::PlaybackError(1, _)));
+        jobs.send(PlaybackJob::Open(2, std::env::current_exe().unwrap()))
+            .unwrap();
+        assert!(matches!(next(), Event::Audio(2, _, _, None, None, None)));
+        jobs.send(PlaybackJob::QueueClear).unwrap();
+        assert!(matches!(next(), Event::Queue(entries, _) if entries.is_empty()));
+        drop(jobs);
+        worker.join().unwrap();
+        assert!(receive.try_recv().is_err());
+    }
+
     // Exercise the actual main-context scheduling with no display. The
     // synthetic events isolate delivery from SQL and GTK row construction.
     #[test]
@@ -3719,9 +4742,9 @@ mod tests {
 
     #[test]
     fn older_handover_ack_does_not_consume_new_transport_intent() {
-        let pending = Cell::new(Some((9, "Paused")));
+        let pending = Cell::new(Some(PendingTransport::open(9, "Paused")));
         assert_eq!(acknowledged_transport(&pending, 8), None);
-        assert_eq!(pending.get(), Some((9, "Paused")));
+        assert_eq!(pending.get(), Some(PendingTransport::open(9, "Paused")));
         assert_eq!(acknowledged_transport(&pending, 9), Some("Paused"));
         assert!(pending.get().is_none());
     }

@@ -1,10 +1,33 @@
 #!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from fixtures import frame_feedback_probe as probe
+from fixtures.xvfb import desktop_environment
 
 
 class ProbeTests(unittest.TestCase):
+    def test_native_logs_are_pinned_only_in_this_desktop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            logs = Path(desktop_environment(work, file_logs=True)['JWM_LOG_DIR'])
+            self.assertEqual(logs.parent, work.resolve())
+            self.assertEqual(logs.stat().st_mode & 0o777, 0o700)
+            started = time.time()
+            pid = os.getpid()
+            name = f'jwm_jwm_bar_global_{int(started)}_p{pid}.log'
+            with (logs / name).open('w') as current, (work / name).open('w'):
+                pins = probe.pin_logs(pid, Path(sys.executable), started, directory=logs)
+                try:
+                    st = os.fstat(current.fileno())
+                    self.assertEqual(set(pins.pinned), {(st.st_dev, st.st_ino)})
+                finally:
+                    pins.close()
+
     def test_filter_is_scoped_and_preserves_filters_and_regex(self):
         env = {'RUST_LOG': 'warn,other=trace/keep'}
         probe.enable(env, 'tauri_solid_bar')

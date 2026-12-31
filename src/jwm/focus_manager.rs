@@ -15,7 +15,7 @@ use crate::jwm::Jwm;
 use crate::jwm::statusbar::StatusBarBuilder;
 use crate::jwm::types::WMArgEnum;
 use crate::jwm::visibility::hidden_x_left_of_desktop;
-use log::{debug, info};
+use log::debug;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -418,7 +418,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         _arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        info!("[focus_none]");
+        debug!("[focus_none]");
         // `focus(None)` means "pick the best client", which just re-focused
         // the current window. Drop focus to the root instead, the way
         // `refocus` does before focusing back.
@@ -458,7 +458,7 @@ impl Jwm {
             WMArgEnum::UInt64(id) => *id,
             _ => return Err("focus_window requires a window id".into()),
         };
-        info!("[focus_window] id={}", win_id);
+        debug!("[focus_window] id={}", win_id);
         if !self.reveal_and_focus(backend, WindowId::from_raw(win_id))? {
             return Err(format!("window {win_id} not found").into());
         }
@@ -1045,7 +1045,7 @@ impl Jwm {
 
         let group_id: i32 = args[0].parse()?;
         let tab_index: usize = args[1].parse()?;
-        info!("[focus_tab] group_id={}, tab_index={}", group_id, tab_index);
+        debug!("[focus_tab] group_id={}, tab_index={}", group_id, tab_index);
 
         let mon_key = self
             .get_monitor_by_id(group_id)
@@ -1075,7 +1075,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         _arg: &WMArgEnum,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        info!("[refocus]");
+        debug!("[refocus]");
         let sel_client_key = match self.get_selected_client_key() {
             Some(k) => k,
             None => return Ok(()),
@@ -3923,24 +3923,21 @@ mod scratchpad_reveal_tests {
 #[cfg(test)]
 mod focus_marker_tests {
     #[test]
-    fn the_focus_marker_stays_below_the_default_log_level() {
-        // `focus` runs on every pointer crossing, tag switch and arrange; a
-        // bare marker at `info` is a write(2) into the journal for each. The
-        // named `[focus_window]`/`[focus_tab]` lines carry an argument and
-        // fire per user action, so only this function is pinned. The needle
-        // is assembled at runtime and the haystack is one function body.
-        const SOURCE: &str = include_str!("focus_manager.rs");
-        let body = SOURCE
-            .split_once("fn focus(")
-            .expect("focus")
+    fn focus_traces_stay_below_the_default_log_level() {
+        // Focus can change several times during a single gesture or arrange.
+        // Synchronous file writes here delay the IPC reply and the next frame.
+        let source = include_str!("focus_manager.rs");
+        let body = source
+            .split_once("pub fn focus_none(")
+            .unwrap()
             .1
             .split_once("#[cfg(test)]")
-            .expect("the test module")
+            .unwrap()
             .0;
-        let needle = format!("{}!(", "info");
+        assert!(body.contains("fn focus(") && body.contains("fn focus_window("));
         assert!(
-            !body.contains(&needle),
-            "focus regained an info-level marker line"
+            !body.contains("info!("),
+            "focus regained an info-level log line"
         );
     }
 }

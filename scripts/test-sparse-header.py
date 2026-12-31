@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from fixtures import frame_feedback_probe
+from fixtures.xvfb import desktop_environment
 from fixtures.shell_screenshots import screenshot_path
 
 from sparse_header_pixels import selected_pixels as xilem_selected_pixels
@@ -58,7 +59,9 @@ def main():
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='jwm-sparse-header-') as directory:
         work = Path(directory)
-        env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE='1', GDK_BACKEND='x11', JWM_SHELL_BIN=str(args.shell_bin.resolve()), JWM_COMPOSITOR_API='glx')
+        env = dict(desktop_environment(work, file_logs=args.bar.startswith('tauri_')),
+                   LIBGL_ALWAYS_SOFTWARE='1', GDK_BACKEND='x11',
+                   JWM_SHELL_BIN=str(args.shell_bin.resolve()), JWM_COMPOSITOR_API='glx')
         # Use the software X11 presenter on Xvfb. A Vulkan swapchain can
         # present successfully yet supply a blank ARGB surface to XComposite.
         env.setdefault('WGPU_BACKEND', 'gl')
@@ -66,11 +69,6 @@ def main():
         # The temporary runtime directory must not acquire a gvfs FUSE mount.
         env.update(GIO_USE_VFS='local', GIO_USE_VOLUME_MONITOR='unix', GVFS_DISABLE_FUSE='1', GTK_USE_PORTAL='0')
         frame_feedback_probe.enable(env, args.bar)
-        for key in ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS', 'JWM_SOCKET', 'JWM_BACKEND', 'JWM_DESKTOP_SHELL', 'JWM_BAR_LAYOUT', 'JWM_DAEMON_PID']:
-            env.pop(key, None)
-        for key, folder in [('XDG_CONFIG_HOME', 'config'), ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data'), ('XDG_STATE_HOME', 'state'), ('XDG_RUNTIME_DIR', 'runtime'), ('XDG_PICTURES_DIR', 'pictures')]:
-            (work / folder).mkdir(mode=0o700)
-            env[key] = str(work / folder)
         (work / 'bin').mkdir()
         (work / 'bin' / args.bar).symlink_to(args.bar_bin.resolve())
         env['PATH'] = str(work / 'bin') + os.pathsep + env.get('PATH', '')
@@ -178,7 +176,8 @@ def main():
             result['top_window'], result['top_rect'] = xid, rect
             if args.bar.startswith('tauri_'):
                 try:
-                    native_logs = frame_feedback_probe.pin_logs(wm_pid, args.bin_dir / 'jwm', started_at)
+                    native_logs = frame_feedback_probe.pin_logs(
+                        wm_pid, args.bin_dir / 'jwm', started_at, directory=env['JWM_LOG_DIR'])
                 except Exception as error:
                     result['frame_feedback_native_log_error'] = str(error)
                 def rendered():

@@ -229,37 +229,24 @@ impl Pane {
         filter.add_mime_type("image/png");
         filter.add_pattern("*.png");
         dialog.add_filter(&filter);
-        let close_cancel = cancel.clone();
-        let handler = parent.connect_unmap(move |_| close_cancel.cancel());
         let parent = parent.downgrade();
         let weak = Rc::downgrade(self);
-        let bytes = RefCell::new(Some(png));
-        let handler = RefCell::new(Some(handler));
-        dialog.connect_response(move |dialog, response| {
-            let path = dialog.file().and_then(|file| file.path());
-            dialog.destroy();
-            let connection = handler.take();
-            if response != gtk::ResponseType::Accept
-                || cancel.is_cancelled()
-                || parent.upgrade().is_none()
-            {
+        jwm_content_ui::forms::present_file_chooser(&dialog, move |file| {
+            let (Some(path), Some(window)) = (file.and_then(|file| file.path()), parent.upgrade())
+            else {
                 cancel.cancel();
-                if let (Some(parent), Some(handler)) = (parent.upgrade(), connection) {
-                    parent.disconnect(handler);
-                }
-                return;
-            }
-            let (Some(path), Some(png)) = (path, bytes.take()) else {
                 return;
             };
-            let weak = weak.clone();
-            let parent = parent.clone();
-            let cancel = cancel.clone();
+            if cancel.is_cancelled() {
+                return;
+            }
+            let close_cancel = cancel.clone();
+            let handler = window.connect_unmap(move |_| close_cancel.cancel());
             glib::spawn_future_local(async move {
                 let worker_cancel = cancel.clone();
                 let result =
                     gio::spawn_blocking(move || save_png_new(&path, &png, &worker_cancel)).await;
-                if let (Some(parent), Some(handler)) = (parent.upgrade(), connection) {
+                if let Some(parent) = parent.upgrade() {
                     parent.disconnect(handler);
                 }
                 if let Some(pane) = weak.upgrade().filter(|_| {
@@ -274,7 +261,6 @@ impl Pane {
                 }
             });
         });
-        dialog.show();
     }
     fn set_whole(&self, active: bool) {
         let previous = self.changing_whole.replace(true);
@@ -682,6 +668,20 @@ mod tests {
         save_png_new(&saved, &png, &gio::Cancellable::new()).unwrap();
         let saved_texture = gdk::Texture::from_file(&gio::File::for_path(&saved)).unwrap();
         assert_eq!((saved_texture.width(), saved_texture.height()), (96, 64));
+        let chosen = directory.join("video frame.png");
+        for response in [gtk::ResponseType::Cancel, gtk::ResponseType::Accept] {
+            pane.save.emit_clicked();
+            let chooser =
+                crate::knowledge_ui::tests::save_dialog(&window, "video-frame.png", &chosen);
+            chooser.response(response);
+            until(|| !chooser.is_visible());
+            if response == gtk::ResponseType::Cancel {
+                assert!(!chosen.exists());
+            }
+        }
+        until(|| chosen.exists());
+        let frame = gdk::Texture::from_file(&gio::File::for_path(&chosen)).unwrap();
+        assert_eq!((frame.width(), frame.height()), (96, 64));
         let marks = pane.range();
         pane.suspend();
         assert!(!stream.is_loop());

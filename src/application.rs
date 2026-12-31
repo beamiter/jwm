@@ -301,6 +301,47 @@ impl ApplicationOptions {
     }
 }
 
+/// Keep the secondary XI connection and the optional local gesture reader
+/// tied to the same host display throughout the backend's lifetime.
+#[cfg(feature = "x11-backends")]
+pub(crate) struct X11GestureHost {
+    pub display: Option<String>,
+    pub allow_fallback: bool,
+}
+
+#[cfg(any(feature = "backend-x11rb", feature = "backend-xcb"))]
+impl X11GestureHost {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            display: env::var("DISPLAY").ok(),
+            allow_fallback: env::var_os("JWM_X11_GESTURE_FALLBACK").as_deref()
+                != Some(OsStr::new("0")),
+        }
+    }
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+pub(crate) struct NestedHostOptions {
+    pub xwayland: bool,
+    pub manage_swap_interval: bool,
+}
+
+#[cfg(feature = "backend-wayland-nested")]
+impl NestedHostOptions {
+    pub(crate) fn from_env() -> Self {
+        Self::read(|key| env::var_os(key))
+    }
+
+    fn read(value: impl Fn(&str) -> Option<OsString>) -> Self {
+        Self {
+            xwayland: value("JWM_NESTED_XWAYLAND").as_deref() != Some(OsStr::new("0")),
+            // An explicit driver override, including "0", owns the interval.
+            manage_swap_interval: value("vblank_mode").is_none()
+                && value("__GL_SYNC_TO_VBLANK").is_none(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedConfig {
     pub path: PathBuf,
@@ -750,6 +791,9 @@ impl RestartCommand {
         if let Some(payload) = workspace_handoff {
             command.env(RESTART_STATE_ENV, payload);
         }
+        // A successful exec replaces the file writer without running its
+        // shutdown guard. Keep it alive for the in-process fallback on error.
+        log::logger().flush();
         command.exec()
     }
 }
@@ -1159,6 +1203,34 @@ fn configure_benchmark<B: CompositorBenchmark + ?Sized>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "backend-wayland-nested")]
+    #[test]
+    fn nested_host_honors_driver_overrides_independently_of_xwayland() {
+        let read = |vars: &[(&str, &str)]| {
+            super::NestedHostOptions::read(|key| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, v)| (*v).into())
+            })
+        };
+        let defaults = read(&[]);
+        assert!(defaults.xwayland && defaults.manage_swap_interval);
+        let isolated = read(&[("JWM_NESTED_XWAYLAND", "0")]);
+        assert!(!isolated.xwayland && isolated.manage_swap_interval);
+        for driver in ["vblank_mode", "__GL_SYNC_TO_VBLANK"] {
+            for value in ["", "0", "1"] {
+                let host = read(&[(driver, value), ("JWM_NESTED_XWAYLAND", "1")]);
+                assert!(host.xwayland && !host.manage_swap_interval);
+            }
+        }
+        let both = read(&[
+            ("vblank_mode", "1"),
+            ("__GL_SYNC_TO_VBLANK", "0"),
+            ("JWM_NESTED_XWAYLAND", "0"),
+        ]);
+        assert!(!both.xwayland && !both.manage_swap_interval);
+    }
+
     #[test]
     fn restart_reexecutes_the_invoked_path_not_the_resolved_release() {
         use std::path::Path;

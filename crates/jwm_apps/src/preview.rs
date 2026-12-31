@@ -77,6 +77,13 @@ impl Preview {
         &self.pictures.hits
     }
 
+    pub(crate) fn install_wake(&self, wake: &crate::worker_wake::Wake) {
+        self.pictures.ready.install(wake);
+        if let Some(diagrams) = &self.diagrams {
+            diagrams.ready.install(wake);
+        }
+    }
+
     pub fn poll(&mut self, revision: u64) -> bool {
         if !self.enabled
             || self

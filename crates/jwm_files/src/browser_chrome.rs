@@ -401,6 +401,43 @@ pub(super) fn show_place(list: &gtk::ListBox, locations: &[(&str, PathBuf)], pat
 pub(super) use jwm_content_ui::accessibility::set_text as accessible_text;
 
 #[cfg(test)]
+pub(super) fn assert_accessible_text(
+    widget: &impl IsA<gtk::Widget>,
+    label: &str,
+    description: Option<&str>,
+) {
+    use gtk4::ffi;
+    use std::ffi::{CString, c_char};
+
+    #[link(name = "gtk-4")]
+    unsafe extern "C" {
+        fn gtk_test_accessible_check_property(
+            accessible: *mut ffi::GtkAccessible,
+            property: ffi::GtkAccessibleProperty,
+            ...
+        ) -> *mut c_char;
+    }
+
+    for (property, value) in [
+        (ffi::GTK_ACCESSIBLE_PROPERTY_LABEL, Some(label)),
+        (ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, description),
+    ] {
+        let Some(value) = value else { continue };
+        let value = CString::new(value).unwrap();
+        // SAFETY: the widget implements GtkAccessible, and both properties
+        // expect a live NUL-terminated string. A non-null diagnostic is owned.
+        let failure: Option<glib::GString> = unsafe {
+            glib::translate::from_glib_full(gtk_test_accessible_check_property(
+                widget.as_ref().as_ptr().cast(),
+                property,
+                value.as_ptr(),
+            ))
+        };
+        assert!(failure.is_none(), "GTK accessibility property: {failure:?}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

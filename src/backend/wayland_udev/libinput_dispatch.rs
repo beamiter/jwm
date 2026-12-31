@@ -217,7 +217,7 @@ impl PhysicalInput {
                     state,
                     shared,
                     &mut self.toast_swallowed_buttons,
-                    event.device().sysname(),
+                    pointer_input::ButtonSource::Local(event.device().sysname()),
                     event.button_code(),
                     event.state(),
                     event.time(),

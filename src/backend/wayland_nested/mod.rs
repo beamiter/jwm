@@ -10,6 +10,7 @@ mod input;
 mod output;
 mod scene;
 mod server;
+mod updates;
 mod window;
 
 pub(crate) use super::input::InputBatch;
@@ -20,7 +21,8 @@ pub(crate) use input::{
 pub(crate) use output::Host;
 pub(crate) use scene::Scene;
 pub(crate) use scene::panel_state;
-pub(crate) use server::Server;
+pub(crate) use server::{Server, disconnect_clients};
+pub(crate) use updates::{PolicyUpdates, finish_dispatch};
 pub(crate) use window::NestedState;
 
 use crate::backend::common_define::{KeySym, Mods};

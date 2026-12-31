@@ -100,7 +100,7 @@ fn cancelled_or_overlong_refresh_cannot_resurrect_a_reply() {
 
     // Model an old result already in the mailbox, with the same editor
     // revision as a refresh. No scheduling or wall-clock assumption.
-    let mut view = PhotoSearch::new(paths.into(), cache, 1).unwrap();
+    let mut view = PhotoSearch::new(paths.into(), cache, 1, Default::default()).unwrap();
     view.query.text = "q".repeat(MAX_QUERY_CHARS + 1);
     *view.mailbox.reply.lock().unwrap() = Some(SearchResult {
         revision: view.query.revision,

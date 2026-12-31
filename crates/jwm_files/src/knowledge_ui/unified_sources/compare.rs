@@ -40,12 +40,11 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
     };
     let window = gtk::Window::builder()
         .title("对比选中的资料")
-        .transient_for(&owner)
-        .destroy_with_parent(true)
         .modal(true)
         .default_width(1200)
         .default_height(760)
         .build();
+    jwm_content_ui::forms::bind_transient_window(&window, &owner);
     window.set_widget_name("jwm-knowledge-unified-comparison");
     crate::browser_chrome::style(&window);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -188,7 +187,7 @@ pub(super) fn present(view: &Rc<View>, space: SpaceId, files: Vec<model::Target>
         }
     });
     window.add_controller(keys);
-    window.connect_destroy(move |_| {
+    window.connect_unrealize(move |_| {
         controls.close();
         for slot in &locals {
             slot.stop();

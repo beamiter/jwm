@@ -56,6 +56,7 @@ mod inspector_ui;
 mod knowledge_ui;
 mod language;
 mod listing_preview;
+mod local_cancellation;
 mod move_intent_ui;
 mod name_form;
 mod native_path;
@@ -148,6 +149,7 @@ mod tab_transfer_acceptance;
 mod tabs;
 mod tabs_batch_ui;
 mod task_center_ui;
+mod text_find;
 #[cfg(all(test, target_os = "linux"))]
 mod thumbnail_acceptance;
 mod thumbnail_loader;
@@ -1493,10 +1495,13 @@ fn open_window_for_tabs(
     let model = row_model::FileRowModel::new();
     let selection = gtk::MultiSelection::new(Some(model.clone()));
     let selection_epoch = Rc::new(Cell::new(0u64));
+    selection.connect_selected_notify({
+        let epoch = selection_epoch.clone();
+        move |_| epoch.set(epoch.get().wrapping_add(1))
+    });
     selection.connect_selection_changed({
         let epoch = selection_epoch.clone();
         move |selection, start, length| {
-            epoch.set(epoch.get().wrapping_add(1));
             preview_race::record(preview_race::Event::Selection, || {
                 let count = selection.n_items();
                 let mask = (0..count.min(6)).fold(0, |mask, row| {
@@ -1924,7 +1929,7 @@ fn open_window_for_tabs(
                 rename_btn.downgrade(),
                 model.downgrade(),
             );
-            selection.connect_selection_changed(move |sel, _, _| {
+            selection.connect_selected_notify(move |sel| {
                 let (Some(preview_btn), Some(open_tab_btn), Some(rename_btn), Some(model)) = (
                     preview_weak.upgrade(),
                     open_tab_weak.upgrade(),
@@ -1943,11 +1948,15 @@ fn open_window_for_tabs(
                         .all(|pos| model.kind_at(pos) == Some(FileKind::Directory));
                 preview_btn.set_visible(single_regular);
                 open_tab_btn.set_visible(all_folders);
-                rename_btn.set_tooltip_text(Some(if count > 1 {
+                let rename_label = if count > 1 {
                     "批量重命名（F2）"
                 } else {
                     "重命名（F2）"
-                }));
+                };
+                if rename_btn.tooltip_text().as_deref() != Some(rename_label) {
+                    rename_btn.set_tooltip_text(Some(rename_label));
+                    browser_chrome::accessible_text(&rename_btn, rename_label, None);
+                }
             });
         }
         summary
@@ -2188,7 +2197,7 @@ fn open_window_for_tabs(
         &state,
         &selection,
         &views,
-        initialize_grid,
+        initialize_grid.clone(),
     );
     selection_actions::install(&window, &state, &selection, &model, &views, &finder);
     select_pattern_ui::install(app, &window, &state, &selection, &copy_status);
@@ -2227,8 +2236,8 @@ fn open_window_for_tabs(
         &state,
         &selection,
         &status,
-        copy_buffer,
-        &copy_status,
+        home,
+        (copy_buffer, &copy_status),
     );
     app.set_accels_for_action("win.comparison-pane", &["F3"]);
     {
@@ -2869,10 +2878,17 @@ fn open_window_for_tabs(
     let action = gtk::gio::SimpleAction::new("location", None);
     let (weak, weak_bar) = (address.downgrade(), location_bar.downgrade());
     let location_state = Rc::downgrade(&state);
+    let location_window = window.downgrade();
     action.connect_activate(move |_, _| {
         if location_state
             .upgrade()
             .is_some_and(|state| state.borrow().in_knowledge())
+        {
+            return;
+        }
+        if location_window
+            .upgrade()
+            .is_some_and(|window| comparison::focus_path_if_active(&window))
         {
             return;
         }
@@ -3593,6 +3609,7 @@ fn open_window_for_tabs(
         }
         queue_panel.update(&browser.transfer_queue);
         let mut replaced = false;
+        let mut can_splice = false;
         let mut restore_selection = None;
         let mut restore_scroll = None;
         let mut reveal_selection = None;
@@ -3635,14 +3652,24 @@ fn open_window_for_tabs(
                             before,
                             &snapshot.entries,
                             selected,
+                            browser.committed_order,
                             browser.order,
                         );
                         restore_selection = Some((rows, id));
-                        if requested_item.is_none()
-                            && browser.folder_filter.is_some()
-                            && browser.committed_order == browser.order
-                        {
-                            restore_scroll = Some((browser.view_offsets(), id));
+                        if requested_item.is_none() {
+                            if browser.committed_order == browser.order
+                                && (browser.folder_filter.is_some()
+                                    || model.splits_replacement(snapshot.entries.len()))
+                            {
+                                restore_scroll = Some((browser.view_offsets(), id));
+                            }
+                            // A different sort can move just a few entries.
+                            // The model verifies both unchanged ranges and
+                            // the retained selection before reusing any row.
+                            can_splice = matches!(requested, Destination::Refresh { .. })
+                                && browser.folder_filter.is_none()
+                                && !browser.tabs.active().finder.needs_projection()
+                                && model.represents(&browser.entries);
                         }
                     }
                     let reveal_rows = requested_item.as_ref().and_then(|(_, request)| {
@@ -4136,12 +4163,40 @@ fn open_window_for_tabs(
                 .is_some_and(|views| primary_has_focus(&window, &views));
             breadcrumb.show(&path);
             browser_chrome::show_place(&places, &locations, &path);
-            selection.set_selected(gtk::INVALID_LIST_POSITION);
             let position = reveal_selection.as_ref().map(|(_, anchor, _, _)| *anchor);
             reveal_widget.position.set(position);
             reveal_widget.item.set(None);
             reveal_widget.grid_item.set(None);
-            model.replace(entries);
+            if !Arc::ptr_eq(&state.borrow().entries, &entries) {
+                return glib::ControlFlow::Continue;
+            }
+            let retained =
+                restore_selection
+                    .as_ref()
+                    .filter(|_| can_splice)
+                    .and_then(|(rows, _)| {
+                        model.splice_refresh_with_selection(&entries, &selection, rows)
+                    });
+            if retained.is_none() {
+                selection.set_selected(gtk::INVALID_LIST_POSITION);
+                if !Arc::ptr_eq(&state.borrow().entries, &entries) {
+                    return glib::ControlFlow::Continue;
+                }
+            }
+            if retained.is_some() || (can_splice && model.splice_refresh(&entries)) {
+                // GTK retained the viewport anchors. A delayed scroll would
+                // override an intervening gesture or a shifted anchor.
+                restore_scroll = None;
+            } else {
+                initialize_grid.prepare_snapshot(&weak_primary, model.n_items(), entries.len());
+                if !Arc::ptr_eq(&state.borrow().entries, &entries) {
+                    return glib::ControlFlow::Continue;
+                }
+                model.replace(entries.clone());
+            }
+            if !model.represents(&entries) {
+                return glib::ControlFlow::Continue;
+            }
             listing_preview.restore();
             finder.snapshot_changed(revealing);
             inspector.refresh();
@@ -4158,9 +4213,13 @@ fn open_window_for_tabs(
                 window.present();
                 focus_current_view(&weak_primary);
             }
+            // An items-changed handler may have made a newer selection.
             if let Some((rows, id)) = restore_selection
                 && !rows.is_empty()
-                && selection.selection().is_empty()
+                && retained.as_ref().map_or_else(
+                    || selection.selection().is_empty(),
+                    |base| !rows.equals(base) && selection.selection().equals(base),
+                )
                 && {
                     let state = state.borrow();
                     state.active_scan == Some(id) && state.pending.is_none()

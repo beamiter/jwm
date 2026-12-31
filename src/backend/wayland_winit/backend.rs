@@ -1,3 +1,4 @@
+use super::damage::SwapHistory;
 use crate::backend::api::{
     Backend, BackendDiagnostics, Capabilities, ColorAllocator, CompositorAnnotation,
     CompositorBenchmark, CompositorControl, CompositorMedia, CompositorWindowEffects,
@@ -13,7 +14,7 @@ use crate::backend::{wayland_dummy_ops, wayland_key_ops};
 use crate::sync_ext::MutexExt;
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,7 +49,9 @@ pub struct WaylandWinitBackend {
     winit_backend: WinitGraphicsBackend<GlesRenderer>,
     eva_output_probe: crate::backend::eva_x11_output::EvaX11OutputProbe,
     host_surface_presented: bool,
+    manage_swap_interval: bool,
     damage_tracker: OutputDamageTracker,
+    swap_history: Rc<Cell<Option<SwapHistory>>>,
 
     drag: Option<nested::Drag>,
     scene: nested::Scene,
@@ -67,12 +70,93 @@ pub struct WaylandWinitBackend {
     // Keep `display`/`display_handle` *after* the EGL/GLES renderer (`winit_backend`) so they
     // outlive it; declaring them first previously segfaulted on clean shutdown.
     _display: Rc<RefCell<Display<JwmWaylandState>>>,
-    _display_handle: DisplayHandle,
+    display_handle: DisplayHandle,
 }
 
 unsafe impl Send for WaylandWinitBackend {}
 
+impl Drop for WaylandWinitBackend {
+    fn drop(&mut self) {
+        self.state.get_mut().cancel_xwayland_transfers();
+        nested::disconnect_clients(&self.display_handle);
+    }
+}
+
+// Smithay selects a config for vsync=false but EGL surfaces may still
+// default to interval 1. Our event loop already limits submissions to the
+// output refresh rate. A second wait can leave the previous scene visible
+// for another refresh. Keep explicit driver settings and tolerate clamps.
+fn configure_host_swap(backend: &WinitGraphicsBackend<GlesRenderer>) {
+    let surface = backend.egl_surface();
+    if surface.get_surface_handle().is_null() || !surface.is_current() {
+        return;
+    }
+    if let Some(display) = egl::get_current_display()
+        && !egl::swap_interval(display, 0)
+    {
+        log::debug!(
+            "[wayland-winit] host retained its EGL swap interval (error {:#x})",
+            egl::get_error()
+        );
+    }
+}
+
 impl WaylandWinitBackend {
+    fn awaiting_fullscreen_resize(&self, last: SwapHistory) -> bool {
+        use smithay::backend::renderer::utils::with_renderer_surface_state;
+
+        let Some(mode) = self.output.current_mode() else {
+            return false;
+        };
+        let state = self.state.borrow();
+        let Some(old) = last.before_growth(mode.size, state.session_lock_epoch) else {
+            return false;
+        };
+        if state.any_output_locked()
+            || self.scene.panel.overlay.is_some()
+            || state.terminal_exit_visual.is_some()
+        {
+            return false;
+        }
+        state.toplevels.iter().any(|(win, toplevel)| {
+            if !state.mapped_windows.contains(win)
+                || state.window_is_fullscreen.get(win) != Some(&true)
+            {
+                return false;
+            }
+            let Some(target) = state.nested_drawing_geometry(*win) else {
+                return false;
+            };
+            if (target.x, target.y) != (0, 0)
+                || (target.w as i32, target.h as i32) != (mode.size.w, mode.size.h)
+            {
+                return false;
+            }
+            let surface = toplevel.wl_surface();
+            state
+                .surface_window_geometry_rect(surface)
+                .map(|rect| rect.size)
+                .or_else(|| with_renderer_surface_state(surface, |s| s.surface_size()).flatten())
+                .is_some_and(|size| (size.w, size.h) == (old.w, old.h))
+        })
+    }
+
+    // The configure has been flushed. Wake on client traffic, without
+    // dispatching inside a render or waiting on the host's always-ready fd.
+    // An interrupted poll or a late client simply falls back to the next tick.
+    fn wait_for_resize_reply(&self, remaining: Duration) {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::fd::AsFd;
+
+        let display = self._display.borrow();
+        let mut fds = [PollFd::new(display.as_fd(), PollFlags::POLLIN)];
+        let limit = remaining.min(Duration::from_millis(4));
+        let _ = poll(
+            &mut fds,
+            PollTimeout::try_from(limit).unwrap_or(PollTimeout::ZERO),
+        );
+    }
+
     fn render_if_needed(&mut self) -> Result<(), BackendError> {
         let state = self.state.get_mut();
         self.needs_render |= self.scene.needs_frame();
@@ -93,11 +177,23 @@ impl WaylandWinitBackend {
             (out_w, out_h),
             locked_epoch.map(|_| self.lock_shield_id.clone()),
         );
-        // NOTE: `WinitGraphicsBackend::buffer_age()` is only meaningful *after* binding.
-        // Querying it before bind will call `eglQuerySurface` while no surface is current on
-        // some drivers (notably NVIDIA), which can spam `EGL_BAD_SURFACE` and break damage logic.
-        // Using `age = 0` forces a conservative full redraw.
-        let age = 0;
+        let unlocked_epoch = (!state.any_output_locked() && !self.scene.has_locked_panel())
+            .then_some(state.session_lock_epoch);
+        let (age, submitted_history) = SwapHistory::prepare(
+            self.swap_history.take(),
+            mode.size,
+            self.winit_backend.window_size(),
+            unlocked_epoch,
+            || {
+                // A GLES bind can be lazy. Only ask EGL if the previous
+                // successful bind still owns both draw and read surfaces.
+                // Otherwise some drivers report EGL_BAD_SURFACE.
+                if !self.winit_backend.egl_surface().is_current() {
+                    return None;
+                }
+                self.winit_backend.buffer_age()
+            },
+        );
 
         let submit_damage: Option<Vec<Rectangle<i32, Physical>>>;
         {
@@ -128,6 +224,11 @@ impl WaylandWinitBackend {
             );
         }
 
+        // The first draw has made the host surface current. A failed
+        // submit may replace it, so configure it again on recovery.
+        if !self.host_surface_presented && self.manage_swap_interval {
+            configure_host_swap(&self.winit_backend);
+        }
         if let Err(err) = self.winit_backend.submit(submit_damage.as_deref()) {
             self.host_surface_presented = false;
             log::warn!("[wayland-winit] submit failed: {err:?}");
@@ -136,6 +237,7 @@ impl WaylandWinitBackend {
         }
 
         self.host_surface_presented = true;
+        self.swap_history.set(submitted_history);
         // The host presents what was just submitted: a locked frame pays the
         // pending session lock its `locked` confirmation.
         if let Some(epoch) = locked_epoch {
@@ -151,6 +253,7 @@ impl WaylandWinitBackend {
     }
 
     pub fn new() -> Result<Self, BackendError> {
+        let options = crate::application::NestedHostOptions::from_env();
         let host = Host::Winit;
         let mut server = nested::Server::new(host)?;
         let shared = Arc::new(Mutex::new(SharedState::new()));
@@ -176,7 +279,7 @@ impl WaylandWinitBackend {
             winit_backend.window_size()
         );
 
-        server.start_xwayland()?;
+        server.start_xwayland(options.xwayland)?;
         let _ = winit_backend
             .renderer()
             .bind_wl_display(&server.display_handle);
@@ -186,7 +289,9 @@ impl WaylandWinitBackend {
 
         let exit_requested = Arc::new(AtomicBool::new(false));
         let input_batch = Rc::new(RefCell::new(nested::InputBatch::new()));
+        let swap_history = Rc::new(Cell::new(None));
         {
+            let swap_history = swap_history.clone();
             let input_batch = input_batch.clone();
             let exit_requested = exit_requested.clone();
             let shared = shared.clone();
@@ -206,9 +311,12 @@ impl WaylandWinitBackend {
                         exit_requested.store(true, Ordering::SeqCst);
                     }
                     WinitEvent::Resized { size, .. } => {
+                        // Even A -> B -> A between frames invalidates A.
+                        swap_history.set(None);
                         host.resize_output(state, &shared, &output_clone, (size.w, size.h));
                     }
                     WinitEvent::Redraw => {
+                        swap_history.set(None);
                         state.needs_redraw = true;
                     }
                     WinitEvent::Input { 0: event } => {
@@ -226,7 +334,7 @@ impl WaylandWinitBackend {
             event_loop: server.event_loop,
             state: server.state,
             _display: server.display,
-            _display_handle: server.display_handle,
+            display_handle: server.display_handle,
             flush_pending: server.flush_pending,
             shared,
             input_batch,
@@ -236,7 +344,9 @@ impl WaylandWinitBackend {
             winit_backend,
             eva_output_probe: crate::backend::eva_x11_output::EvaX11OutputProbe::new(),
             host_surface_presented: false,
+            manage_swap_interval: options.manage_swap_interval,
             damage_tracker: OutputDamageTracker::from_output(&output),
+            swap_history,
 
             drag: None,
             scene: nested::Scene::new(),
@@ -616,11 +726,14 @@ impl Backend for WaylandWinitBackend {
         // iterations per second. Instead we drain ready events non-blocking each
         // tick and sleep out the rest of the frame budget to cap the loop at the
         // output refresh rate.
+        let mut updates =
+            nested::PolicyUpdates::new(handler, &mut self.state.get_mut().clipboard_notifier);
         let frame_budget =
             nested::frame_interval(&self.output).unwrap_or(Duration::from_millis(16));
 
         loop {
             let frame_start = std::time::Instant::now();
+            let presented = self.swap_history.get();
 
             // Ready input reaches policy before this tick's render and sleep,
             // rather than waiting through the remaining frame budget.
@@ -630,8 +743,10 @@ impl Backend for WaylandWinitBackend {
                 .dispatch(Some(Duration::ZERO), self.state.get_mut())
                 .map_err(|e| BackendError::Other(Box::new(e)))?;
 
+            let mut handled = false;
             loop {
                 while let Some(ev) = pop_pending_event(&self.state.get_mut().pending_events) {
+                    handled = true;
                     handler.handle_event(self, ev)?;
                 }
                 if !nested::resume_input(
@@ -642,18 +757,23 @@ impl Backend for WaylandWinitBackend {
                     break;
                 }
             }
-            // Policy has now seen every queued set/unset_maximized; answer the
-            // ones it dropped so no xdg client waits on a missing configure.
-            if self.state.get_mut().flush_owed_xdg_state_replies() {
-                self.state.get_mut().request_client_flush();
+            let scene_active = nested::finish_dispatch(self.state.get_mut(), &self.scene);
+            let policy_active = handled
+                || self.needs_render
+                || scene_active
+                || self.flush_pending.load(Ordering::SeqCst);
+            updates.run_if_due(handler, self, policy_active, frame_start)?;
+            // A growth configure can leave black margins if we submit the
+            // old fullscreen buffer immediately. Give its owner one chance
+            // to reply. Resize cleared the history, so even another resize
+            // during the following dispatch cannot postpone a second frame.
+            let await_resize = self.swap_history.get().is_none()
+                && presented.is_some_and(|last| self.awaiting_fullscreen_resize(last));
+            if await_resize {
+                self.needs_render = true;
+            } else {
+                self.render_if_needed()?;
             }
-            // Taskbar handles follow each window to the output it is on.
-            if self.state.get_mut().sync_foreign_toplevel_outputs() {
-                self.state.get_mut().request_client_flush();
-            }
-
-            handler.update(self)?;
-            self.render_if_needed()?;
 
             if handler.should_exit() || self.exit_requested.load(Ordering::SeqCst) {
                 break;
@@ -670,7 +790,11 @@ impl Backend for WaylandWinitBackend {
             // Coalesced requests retain a wakeup; at most one extra flush occurs.
             let elapsed = frame_start.elapsed();
             if elapsed < frame_budget {
-                std::thread::sleep(frame_budget - elapsed);
+                if await_resize {
+                    self.wait_for_resize_reply(frame_budget - elapsed);
+                } else {
+                    std::thread::sleep(frame_budget - elapsed);
+                }
             }
         }
         Ok(())
@@ -718,9 +842,8 @@ mod nested_input_tests {
             ".dispatch(Some(Duration::ZERO)",
             "pop_pending_event(&self.state.get_mut().pending_events)",
             "handler.handle_event(self, ev)?",
-            "self.state.get_mut().flush_owed_xdg_state_replies()",
-            "self.state.get_mut().sync_foreign_toplevel_outputs()",
-            "handler.update(self)?",
+            "nested::finish_dispatch(self.state.get_mut(), &self.scene)",
+            "updates.run_if_due(handler, self, policy_active, frame_start)?",
             "self.render_if_needed()?",
             "handler.should_exit() || self.exit_requested.load(Ordering::SeqCst)",
             "if self.flush_pending.load(Ordering::SeqCst)",
@@ -734,7 +857,18 @@ mod nested_input_tests {
             .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(source.matches(".dispatch(Some(Duration::ZERO)").count(), 1);
-        assert_eq!(source.matches("handler.update(self)?").count(), 1);
+        assert_eq!(source.matches("nested::finish_dispatch(").count(), 1);
+        assert_eq!(source.matches("updates.run_if_due(").count(), 1);
+        assert!(!source.contains("handler.update(self)"));
+        let updates = include_str!("../wayland_nested/updates.rs");
+        let replies = updates
+            .find("state.flush_owed_xdg_state_replies()")
+            .unwrap();
+        let outputs = updates
+            .find("state.sync_foreign_toplevel_outputs()")
+            .unwrap();
+        assert!(replies < outputs);
+        assert_eq!(updates.matches("handler.update(backend)?").count(), 1);
         assert_eq!(source.matches("self.render_if_needed()?").count(), 1);
         assert_eq!(source.matches("std::thread::sleep(").count(), 1);
     }

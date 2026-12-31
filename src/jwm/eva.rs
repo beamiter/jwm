@@ -4,7 +4,7 @@ use crate::backend::api::Backend;
 use crate::backend::common_define::WindowId;
 use crate::config::CONFIG;
 use crate::core::layout::LayoutEnum;
-use crate::core::models::{ClientKey, MonitorKey};
+use crate::core::models::{ClientKey, MonitorKey, WMClient};
 use crate::jwm::WMArgEnum;
 use crate::{Jwm, ipc::IpcResponse};
 use serde::{Deserialize, Serialize};
@@ -362,10 +362,19 @@ impl Jwm {
         backend: &dyn Backend,
         preferred: Option<MonitorKey>,
     ) -> Option<MonitorKey> {
+        // A viewport check can query a live display server. Visit the
+        // preferred and selected monitors first, at most once per search.
+        let selected = self.state.sel_mon;
         preferred
             .into_iter()
-            .chain(self.state.sel_mon)
-            .chain(self.state.monitor_order.iter().copied())
+            .chain(selected.filter(|&key| Some(key) != preferred))
+            .chain(
+                self.state
+                    .monitor_order
+                    .iter()
+                    .copied()
+                    .filter(|&key| Some(key) != preferred && Some(key) != selected),
+            )
             .find(|key| {
                 self.state.monitors.get(*key).is_some_and(|m| {
                     let g = &m.geometry;
@@ -472,10 +481,9 @@ impl Jwm {
             || !self.features.monitor_lock.is_empty()
         {
             Some("session_locked")
-        } else if !backend.compositor_supports_eva_overlay()
-            || self
-                .eva_presentable_monitor(backend, self.state.sel_mon)
-                .is_none()
+        } else if self
+            .eva_presentable_monitor(backend, self.state.sel_mon)
+            .is_none()
         {
             Some("overlay_unavailable")
         } else {
@@ -1761,40 +1769,84 @@ impl Jwm {
         location.valid().then_some(location)
     }
 
+    fn eva_application_windows(&self) -> impl Iterator<Item = (ClientKey, &WMClient)> {
+        self.state
+            .clients
+            .iter()
+            .filter(|(_, client)| !client.state.is_dock && !client.state.is_desktop)
+    }
+
+    // A session lookup only needs live window lifetimes and locations. Share
+    // the full context's application filter without rebuilding its JSON.
+    fn eva_agent_sessions(&self) -> Value {
+        use super::features::agent_sessions::AgentWindow;
+        let windows = self.eva_application_windows().map(|(key, client)| {
+            let monitor = client
+                .mon
+                .filter(|m| self.state.monitor_order.contains(m))
+                .and_then(|m| self.state.monitors.get(m))
+                .map(|m| m.num);
+            (
+                self.eva_window_token(key),
+                AgentWindow {
+                    monitor_token: client.mon.map(|m| self.eva_monitor_token(m)),
+                    monitor,
+                    tag_mask: client.state.tags,
+                },
+            )
+        });
+        self.features
+            .agent_sessions
+            .snapshot(&self.eva.instance, windows)
+    }
+
+    pub(crate) fn agent_sessions_snapshot(&mut self) -> Value {
+        self.eva_record_focus();
+        self.eva_agent_sessions()
+    }
+
     pub(crate) fn eva_execution_context(&mut self) -> Value {
         self.eva_record_focus();
         let monitors: Vec<Value> = self.state.monitor_order.iter().filter_map(|&key|self.state.monitors.get(key).map(|m|json!({
             "monitor_token":self.eva_monitor_token(key),"monitor_ref":format!("m{:x}",key.data().as_ffi()),"num":m.num,"geometry":[m.geometry.m_x,m.geometry.m_y,m.geometry.m_w,m.geometry.m_h],"tab_tokens":self.tab_group_clients(key).iter().map(|w|self.eva_window_token(*w)).collect::<Vec<_>>(),"visible_tag_mask":m.get_active_tags(),"layout":canonical_layout(&m.lt),"locked":self.monitor_key_is_locked(key)
         }))).collect();
-        let windows: Vec<Value> = self.state.clients.iter().filter(|(_,c)|!c.state.is_dock && !c.state.is_desktop).map(|(key,c)|json!({
-            "target_token":self.eva_window_token(key),"window_ref":format!("w{:x}",key.data().as_ffi()),"id":c.win.raw().to_string(),"pid":c.pid,"title":c.name.chars().take(160).collect::<String>(),"class":c.class.chars().take(80).collect::<String>(),"monitor_token":c.mon.map(|m|self.eva_monitor_token(m)),"tag_mask":c.state.tags,"focused":self.get_selected_client_key()==Some(key),"minimized":c.state.is_hidden,"floating":c.state.is_floating,"maximized":c.state.is_maximized_vert&&c.state.is_maximized_horz,"maximized_horz":c.state.is_maximized_horz,"maximized_vert":c.state.is_maximized_vert,"sticky":c.state.is_sticky,"pip":c.state.is_pip
-        })).collect();
-        let mut windows = windows;
-        for row in &mut windows {
-            let visible = row["target_token"]
-                .as_str()
-                .and_then(|token| self.eva_resolve_window(token))
-                .is_some_and(|key| {
-                    let client = &self.state.clients[key];
-                    !client.state.is_hidden
-                        && !client.state.is_swallowed
-                        && client
-                            .mon
-                            .and_then(|m| self.state.monitors.get(m).map(|monitor| (m, monitor)))
-                            .is_some_and(|(m, monitor)| {
-                                !self.monitor_key_is_locked(m)
-                                    && (client.state.is_sticky
-                                        || client.state.tags & monitor.get_active_tags() != 0)
-                            })
-                });
-            row["visible"] = json!(visible);
-            row["swallowed"] = json!(
-                row["target_token"]
-                    .as_str()
-                    .and_then(|token| self.eva_resolve_window(token))
-                    .is_some_and(|key| self.state.clients[key].state.is_swallowed)
-            );
-        }
+        let focused = self.get_selected_client_key();
+        // These keys came directly from the current slot map. Resolving the
+        // formatted target token again for each property scanned all clients.
+        let windows = self
+            .eva_application_windows()
+            .map(|(key, c)| {
+                let visible = !c.state.is_hidden
+                    && !c.state.is_swallowed
+                    && c.mon.is_some_and(|m| {
+                        self.state.monitors.get(m).is_some_and(|monitor| {
+                            !self.monitor_key_is_locked(m)
+                                && (c.state.is_sticky
+                                    || c.state.tags & monitor.get_active_tags() != 0)
+                        })
+                    });
+                json!({
+                    "target_token": self.eva_window_token(key),
+                    "window_ref": format!("w{:x}", key.data().as_ffi()),
+                    "id": c.win.raw().to_string(),
+                    "pid": c.pid,
+                    "title": c.name.chars().take(160).collect::<String>(),
+                    "class": c.class.chars().take(80).collect::<String>(),
+                    "monitor_token": c.mon.map(|m| self.eva_monitor_token(m)),
+                    "tag_mask": c.state.tags,
+                    "focused": focused == Some(key),
+                    "minimized": c.state.is_hidden,
+                    "floating": c.state.is_floating,
+                    "maximized": c.state.is_maximized_vert && c.state.is_maximized_horz,
+                    "maximized_horz": c.state.is_maximized_horz,
+                    "maximized_vert": c.state.is_maximized_vert,
+                    "sticky": c.state.is_sticky,
+                    "pip": c.state.is_pip,
+                    "visible": visible,
+                    "swallowed": c.state.is_swallowed
+                })
+            })
+            .collect();
         let mut workspaces = Vec::new();
         for &key in &self.state.monitor_order {
             if let Some(m) = self.state.monitors.get(key) {
@@ -1808,12 +1860,14 @@ impl Jwm {
                 }
             }
         }
-        let mut context = json!({"assistant_protocol":jwm_eva_core::protocol::assistant_protocol(),"wm_pid":std::process::id(),"wm_start_ticks":process_start_ticks(),"observed_monotonic_ns":monotonic_ns(),"focus_history":self.eva.focus_history.iter().map(|(at,token)|json!({"at_monotonic_ns":at,"focus_token":token})).collect::<Vec<_>>(),"selected_monitor_history":self.eva.selected_monitor_history.iter().map(|(at,token)|json!({"at_monotonic_ns":at,"monitor_token":token})).collect::<Vec<_>>(),"protocol_version":1,"wm_instance_id":self.eva.instance,"wake_generation":self.eva.wake_generation,"assistant_permit":self.eva.permit,"session_unlocked":!self.features.system_ui.is_locked()&&self.features.monitor_lock.is_empty(),"activation_monitor_token":self.eva.activation_monitor.filter(|_|self.eva_active()).map(|m|self.eva_monitor_token(m)),"selected_monitor_token":self.state.sel_mon.map(|m|self.eva_monitor_token(m)),"focus_token":self.get_selected_client_key().map(|k|self.eva_window_token(k)),"tag_count":CONFIG.load().tags_length().min(32),"monitors":monitors,"windows":windows,"workspaces":workspaces});
+        let mut context = json!({"assistant_protocol":jwm_eva_core::protocol::assistant_protocol(),"wm_pid":std::process::id(),"wm_start_ticks":process_start_ticks(),"observed_monotonic_ns":monotonic_ns(),"focus_history":self.eva.focus_history.iter().map(|(at,token)|json!({"at_monotonic_ns":at,"focus_token":token})).collect::<Vec<_>>(),"selected_monitor_history":self.eva.selected_monitor_history.iter().map(|(at,token)|json!({"at_monotonic_ns":at,"monitor_token":token})).collect::<Vec<_>>(),"protocol_version":1,"wm_instance_id":self.eva.instance,"wake_generation":self.eva.wake_generation,"assistant_permit":self.eva.permit,"session_unlocked":!self.features.system_ui.is_locked()&&self.features.monitor_lock.is_empty(),"activation_monitor_token":self.eva.activation_monitor.filter(|_|self.eva_active()).map(|m|self.eva_monitor_token(m)),"selected_monitor_token":self.state.sel_mon.map(|m|self.eva_monitor_token(m)),"focus_token":self.get_selected_client_key().map(|k|self.eva_window_token(k)),"tag_count":CONFIG.load().tags_length().min(32),});
+        context["monitors"] = Value::Array(monitors);
+        context["windows"] = Value::Array(windows);
+        context["workspaces"] = Value::Array(workspaces);
         // Exact untruncated managed-app table (dock/desktop surfaces excluded).
         context["windows_complete"] = json!(true);
         context["windows_scope"] = json!("managed_application_windows_v1");
-        context["agent_sessions"] =
-            self.features.agent_sessions.snapshot(&context)["sessions"].clone();
+        context["agent_sessions"] = self.eva_agent_sessions()["sessions"].take();
         context
     }
     pub(crate) fn eva_command_schema(&self) -> Value {
@@ -4316,7 +4370,6 @@ mod tests {
 
     use crate::backend::api::CompositorWorkspaceEffects;
     use crate::backend::common_define::WindowId;
-    use crate::core::models::WMClient;
     use crate::jwm::monitor::test_support::{DisplaySpyBackend, output};
 
     #[test]
@@ -5188,6 +5241,30 @@ mod tests {
         assert!(!jwm.eva_control(&mut backend, &handoff).success);
         assert!(jwm.eva.permit.is_none());
     }
+    #[test]
+    fn standby_probes_each_monitor_once_and_rechecks_new_visibility() {
+        let mut backend = DisplaySpyBackend::new(vec![
+            output(1, 0, 0, 1920, 1080),
+            output(2, 1920, 0, 1920, 1080),
+        ]);
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        jwm.state.sel_mon = Some(jwm.state.monitor_order[0]);
+        for (supported, visible, checks, allowed) in [
+            (true, vec![1], 1, true),
+            (true, vec![], 2, false),
+            (true, vec![2], 2, true),
+            (false, vec![1, 2], 2, false),
+            (true, vec![1, 2], 1, true),
+        ] {
+            backend.eva_overlay_supported = supported;
+            backend.eva_visible_outputs = Some(visible);
+            backend.eva_output_checks.set(0);
+            jwm.eva_tick(&mut backend);
+            assert_eq!(jwm.eva.standby_allowed, allowed);
+            assert_eq!(backend.eva_output_checks.get(), checks);
+        }
+    }
+
     #[test]
     fn wake_microphone_indicator_migrates_to_a_presentable_output() {
         let mut backend = DisplaySpyBackend::new(vec![
@@ -6542,6 +6619,47 @@ assert answer['error']=='assistant_permit_expired',answer
         );
         assert_eq!(jwm.state.clients[replacement].state.tags, 2);
     }
+    #[test]
+    fn context_visibility_tracks_managed_windows_across_tags_and_locks() {
+        let (mut jwm, _) = setup();
+        let mon = jwm.state.sel_mon.unwrap();
+        let tags = jwm.state.monitors[mon].get_active_tags();
+        let num = jwm.state.monitors[mon].num;
+        let mut keys = Vec::new();
+        for id in 0..9 {
+            let mut c = WMClient::new(WindowId::from_raw(2100 + id));
+            c.mon = (id != 6).then_some(mon);
+            c.state.tags = if matches!(id, 1 | 2) { !tags } else { tags };
+            c.state.is_sticky = matches!(id, 2 | 4 | 5);
+            c.state.is_hidden = matches!(id, 3 | 4);
+            c.state.is_swallowed = id == 5;
+            c.state.is_dock = id == 7;
+            c.state.is_desktop = id == 8;
+            keys.push(jwm.insert_client(c));
+        }
+        for locked in [false, true] {
+            if locked {
+                jwm.features.monitor_lock.lock(num, (0, 0, 1920, 1080));
+            }
+            let context = jwm.eva_execution_context();
+            let rows = context["windows"].as_array().unwrap();
+            assert_eq!(rows.len(), 7);
+            for (index, &key) in keys.iter().enumerate() {
+                let token = jwm.eva_window_token(key);
+                let row = rows.iter().find(|row| row["target_token"] == token);
+                if index >= 7 {
+                    assert!(row.is_none());
+                    continue;
+                }
+                let row = row.unwrap();
+                assert_eq!(row["visible"], !locked && matches!(index, 0 | 2));
+                assert_eq!(row["swallowed"], index == 5);
+                assert_eq!(row["minimized"], matches!(index, 3 | 4));
+                assert_eq!(row["monitor_token"].is_null(), index == 6);
+            }
+        }
+    }
+
     #[test]
     fn short_references_never_alias_a_replacement_window_between_turns() {
         let (mut jwm, _) = setup();

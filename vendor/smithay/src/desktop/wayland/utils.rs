@@ -105,6 +105,12 @@ where
         surface,
         location.into(),
         |_, states, location: &Point<i32, Logical>| {
+            // The parent is itself an entry in the stack. Its post-filter
+            // runs after the lower children, so stop before one can overwrite
+            // a hit on the parent. An input hole still exposes those children.
+            if found.borrow().is_some() {
+                return TraversalAction::Break;
+            }
             let mut location = *location;
             let data = states.data_map.get::<RendererSurfaceStateUserData>();
 

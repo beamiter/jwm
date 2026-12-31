@@ -2,7 +2,8 @@
 
 use crate::backend::common_define::OutputId;
 use crate::backend::common_define::{
-    ColorScheme, CursorHandle, KeySym, Mods, Pixel, SchemeType, StdCursorKind, WindowId,
+    ColorScheme, CursorHandle, EventMaskBits, KeySym, Mods, Pixel, SchemeType, StdCursorKind,
+    WindowId,
 };
 use crate::backend::error::BackendError;
 use serde::{Deserialize, Serialize};
@@ -3759,6 +3760,15 @@ pub trait WindowOps: Send {
     fn change_event_mask(&self, _win: WindowId, _mask: u32) -> Result<(), BackendError> {
         Ok(())
     }
+
+    /// Stop watching a withdrawing client. Return false only when the
+    /// backend knows the window has already gone, so further restoration
+    /// requests would address a dead window.
+    fn release_client_events(&self, win: WindowId) -> Result<bool, BackendError> {
+        self.change_event_mask(win, EventMaskBits::NONE.bits())?;
+        Ok(true)
+    }
+
     /// Add event observations without replacing this connection's existing
     /// selection. Unsupported adapters must not pretend an observer exists.
     fn add_event_mask(&self, _win: WindowId, _mask: u32) -> Result<(), BackendError> {
@@ -4340,6 +4350,16 @@ pub trait KeyOps: Send {
     // 辅助转换
     fn clean_mods(&self, raw_state: u16) -> Mods;
     fn keysym_from_keycode(&mut self, keycode: u8) -> Result<KeySym, BackendError>;
+    /// Second level of the same layout as the base keysym, when available.
+    /// Search text consults this after binding dispatch for Shift and Num Lock.
+    fn second_level_keysym(&self, _keycode: u8) -> Option<KeySym> {
+        None
+    }
+    /// Effective text symbol for another layout or a consumed level selector.
+    /// None uses the base lookup. Some(NoSymbol) explicitly produces no text.
+    fn mapped_text_keysym(&mut self, _keycode: u8, _state: u16) -> Option<KeySym> {
+        None
+    }
     fn clear_cache(&mut self);
 }
 
@@ -4459,6 +4479,14 @@ pub trait BackendDiagnostics: Send {
     }
 
     fn compositor_get_metrics(&self) -> Option<CompositorMetrics> {
+        None
+    }
+
+    /// Renderer and output used by this compositor's benchmark. Available
+    /// even if a requested workload cannot start.
+    fn compositor_benchmark_system(
+        &self,
+    ) -> Option<crate::backend::compositor_common::benchmark::SystemInfo> {
         None
     }
 
@@ -5180,9 +5208,9 @@ pub trait CompositorWorkspaceEffects: Send {
     fn compositor_supports_eva_overlay(&self) -> bool {
         false
     }
-    /// Whether this exact work area can show the Eva card now. Production
-    /// backends reject dark, disabled, detached or clipped outputs; mocks
-    /// retain the same explicit support opt-in as the overall capability.
+    /// Whether this exact work area can show the Eva card now. This check
+    /// must include the overall overlay capability. Production backends also
+    /// reject dark, disabled, detached or clipped outputs.
     fn compositor_eva_viewport_visible(&self, _viewport: [f32; 4]) -> bool {
         self.compositor_supports_eva_overlay()
     }

@@ -54,6 +54,26 @@ def cursor_region_matches(image, x, y, hotspot):
     return True
 
 
+def fullscreen_cursor_matches(image, x, y, hotspot):
+    """The old client buffer may still cover the cursor but miss the new edges."""
+    width, height = image.size
+    if not (32 <= x <= width - 32 and 32 <= y <= height - 32):
+        return False
+    if not cursor_region_matches(image, x, y, hotspot):
+        return False
+    # Check every pixel outside the already verified cursor region. A single
+    # blue sample in each corner would miss stale cursor or damage rectangles.
+    for left, top, right, bottom in ((0, 0, width, y - 32),
+                                     (0, y + 32, width, height),
+                                     (0, y - 32, x - 32, y + 32),
+                                     (x + 32, y - 32, width, y + 32)):
+        if right > left and bottom > top:
+            red, green, blue = image.crop((left, top, right, bottom)).getextrema()
+            if red[1] > 70 or green[1] > 70 or blue[0] < 180:
+                return False
+    return True
+
+
 def verify_cursor(capture, log, outer, output, run, wait):
     # offset(3,-2) subtracts from (7,5) exactly once. The last two
     # set_cursor calls reuse the attachment and only change its hotspot.
@@ -86,6 +106,52 @@ def verify_cursor(capture, log, outer, output, run, wait):
                         'events': events(log)[start:]})
         previous = x
     return results
+
+
+def verify_cursor_resize(capture, log, outer, wait):
+    """Queue motion and resize together on the owned X connection, in both orders."""
+    import ctypes as C
+    lib, display = capture.lib, capture.display
+    lib.XWarpPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int,
+                                 C.c_uint, C.c_uint, C.c_int, C.c_int]
+    lib.XResizeWindow.argtypes = [C.c_void_p, C.c_ulong, C.c_uint, C.c_uint]
+    lib.XSync.argtypes = [C.c_void_p, C.c_int]
+    # Both points are inside both extents. The client uses a magenta cursor
+    # below x=400 and hides it from x=400 to 799. A second transformation of
+    # the original window pixels crosses that boundary in either direction.
+    samples = []
+    for motion_first in (True, False):
+        for width, height, x, y, hotspot in [(811, 501, 325, 260, (7, 5)),
+                                              (1280, 800, 510, 265, None)]:
+            start = len(events(log))
+            if motion_first:
+                lib.XWarpPointer(display, 0, outer, 0, 0, 0, 0, x, y)
+            lib.XResizeWindow(display, outer, width, height)
+            if not motion_first:
+                lib.XWarpPointer(display, 0, outer, 0, 0, 0, 0, x, y)
+            lib.XSync(display, False)
+
+            def received():
+                rows = events(log)[start:]
+                if any(row[2:5] == ['commit', str(width), str(height)] for row in rows):
+                    motion = [row for row in rows if row[2] == 'motion']
+                    return motion and motion[-1]
+
+            row = wait(received, f'native motion and {width}x{height} buffer', timeout=4)
+            actual = tuple(map(float, row[3:5]))
+            assert actual == (x, y), f'motion_first={motion_first}: {(x, y)} became {actual}'
+            captures = 0
+
+            def presented():
+                nonlocal captures
+                image = capture.grab()
+                captures += 1
+                return image.size == (width, height) and fullscreen_cursor_matches(image, x, y, hotspot)
+
+            wait(presented, 'resized fullscreen buffer and cursor pixels', timeout=4)
+            samples.append(dict(motion_first=motion_first, size=[width, height],
+                                position=actual, post_commit_captures=captures))
+    return samples
 
 
 def first_capture_then_focus(grab, read_focus, clock=time.monotonic):
@@ -184,6 +250,7 @@ def main():
             (work / leaf).mkdir(mode=0o700)
             env[key] = str(work / leaf)
         env.update(LIBGL_ALWAYS_SOFTWARE='1', WINIT_X11_SCALE_FACTOR='1',
+                   JWM_NESTED_XWAYLAND='0',
                    DBUS_SYSTEM_BUS_ADDRESS='unix:path=' + str(work / 'absent-system-bus'))
         log = (output / 'session.log').open('w')
         def run(*argv):
@@ -291,6 +358,7 @@ def main():
                      'initial hidden cursor')
                 time.sleep(1.2)
                 report['cursor'] = verify_cursor(capture, cursor_log, outer, output, run, wait)
+                report['cursor_resize'] = verify_cursor_resize(capture, cursor_log, outer, wait)
                 os.killpg(client.pid, signal.SIGTERM)
                 client.wait(timeout=5)
                 wait(lambda: not native_row(msg('get_windows'), client.pid), 'cursor client retired')
@@ -483,6 +551,18 @@ def main():
 
 
 class Offline(unittest.TestCase):
+    def test_cursor_in_old_rectangle_does_not_prove_fullscreen_coverage(self):
+        from PIL import Image
+        image = Image.new("RGB", (160, 96), "#2020ef")
+        image.paste("#ff00ff", (57, 43, 81, 61))
+        self.assertTrue(fullscreen_cursor_matches(image, 64, 48, (7, 5)))
+        for point in ((80, 0), (80, 95), (0, 48), (159, 48), (107, 37)):
+            with self.subTest(point=point):
+                stale = image.copy()
+                stale.putpixel(point, (0, 0, 0))
+                self.assertTrue(cursor_region_matches(stale, 64, 48, (7, 5)))
+                self.assertFalse(fullscreen_cursor_matches(stale, 64, 48, (7, 5)))
+
     def test_exact_cursor_region_and_hidden_background(self):
         from PIL import Image
         image = Image.new("RGB", (64, 64), "#2020ef")

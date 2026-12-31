@@ -71,6 +71,7 @@ def run_case(prefix, work):
     (work / "system-data/mime").symlink_to("/usr/share/mime", target_is_directory=True)
     (work / "bin").mkdir()
     env.update(PATH=f"{work / 'bin'}:{prefix / 'bin'}:/usr/bin:/bin",
+               JWM_X11_GESTURE_FALLBACK="0", JWM_LOG_DIR="",
                XDG_DATA_DIRS=f"{prefix / 'share'}:{work / 'system-data'}",
                XDG_CURRENT_DESKTOP="jwm", DESKTOP_SESSION="jwm", XDG_SESSION_DESKTOP="jwm",
                XDG_SESSION_TYPE="x11", GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="none",

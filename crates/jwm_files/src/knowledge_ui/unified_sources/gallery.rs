@@ -92,10 +92,14 @@ impl Gallery {
             if let (Some(gallery), Some(pane)) = (weak.upgrade(), owner.upgrade())
                 && !gallery.selecting.get()
                 && !pane.rebuilding.get()
-                && let Some(child) = cards.selected_children().first()
-                && let Some(row) = pane.rows.row_at_index(child.index())
             {
-                pane.rows.select_row(Some(&row));
+                if let Some(child) = cards.selected_children().first() {
+                    if let Some(row) = pane.rows.row_at_index(child.index()) {
+                        pane.rows.select_row(Some(&row));
+                    }
+                } else {
+                    pane.rows.unselect_all();
+                }
             }
         });
         let weak = Rc::downgrade(self);

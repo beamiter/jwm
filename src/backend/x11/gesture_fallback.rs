@@ -30,8 +30,30 @@ use std::{
 };
 
 type SessionActive = unsafe extern "C" fn(*const libc::c_char) -> libc::c_int;
+type SessionProperty =
+    unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_char) -> libc::c_int;
 type MonitorFlush = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
 type MonitorUnref = unsafe extern "C" fn(*mut libc::c_void) -> *mut libc::c_void;
+
+/// Screens such as :1.0 and :1.1 share an input seat. Forwarded displays
+/// and arbitrary socket paths have no such association with local devices.
+fn local_display_number(name: &str) -> Option<u16> {
+    let name = name
+        .strip_prefix("unix")
+        .filter(|tail| tail.starts_with(':'))
+        .unwrap_or(name);
+    let parsed =
+        x11rb_protocol::parse_display::parse_display_with_file_exists_callback(name, |_| false)
+            .ok()?;
+    (parsed.host.is_empty() && matches!(parsed.protocol.as_deref(), None | Some("unix")))
+        .then_some(parsed.display)
+}
+
+fn matches_login_display(display: u16, login: Option<&CStr>) -> bool {
+    // Some local X11 logins do not register a display with logind. Preserve
+    // the seat and activity checks for these sessions.
+    login.is_none_or(|name| name.to_str().ok().and_then(local_display_number) == Some(display))
+}
 
 /// Use logind's public API and wake fd, never its private state-file format.
 struct Session {
@@ -46,7 +68,7 @@ struct Session {
 }
 
 impl Session {
-    fn new() -> Result<Self, String> {
+    fn new(display: u16) -> Result<Self, String> {
         // The library remains owned until after the monitor is destroyed.
         unsafe {
             let library = libloading::Library::new("libsystemd.so.0").map_err(|e| e.to_string())?;
@@ -55,8 +77,15 @@ impl Session {
                     b"sd_pid_get_session\0",
                 )
                 .map_err(|e| e.to_string())?;
-            let get_seat = *library.get::<unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_char) -> libc::c_int>(b"sd_session_get_seat\0").map_err(|e| e.to_string())?;
-            let get_type = *library.get::<unsafe extern "C" fn(*const libc::c_char, *mut *mut libc::c_char) -> libc::c_int>(b"sd_session_get_type\0").map_err(|e| e.to_string())?;
+            let get_seat = *library
+                .get::<SessionProperty>(b"sd_session_get_seat\0")
+                .map_err(|e| e.to_string())?;
+            let get_type = *library
+                .get::<SessionProperty>(b"sd_session_get_type\0")
+                .map_err(|e| e.to_string())?;
+            let get_display = *library
+                .get::<SessionProperty>(b"sd_session_get_display\0")
+                .map_err(|e| e.to_string())?;
             let active = *library
                 .get::<SessionActive>(b"sd_session_is_active\0")
                 .map_err(|e| e.to_string())?;
@@ -89,6 +118,22 @@ impl Session {
                 return Err(
                     "The host compositor owns touchpad gestures outside a local X11 login".into(),
                 );
+            }
+            let status = get_display(id.as_ptr(), &mut value);
+            let login = if status == -libc::ENODATA {
+                None
+            } else if status < 0 || value.is_null() {
+                return Err("Cannot identify the X11 login display".into());
+            } else {
+                Some(CStr::from_ptr(value))
+            };
+            let matches = matches_login_display(display, login);
+            if status >= 0 {
+                libc::free(value.cast());
+            }
+            value = std::ptr::null_mut();
+            if !matches {
+                return Err("Local touchpad gestures belong to another X11 display".into());
             }
             if get_seat(id.as_ptr(), &mut value) < 0 || value.is_null() {
                 return Err("Gesture fallback requires a local seat".into());
@@ -209,9 +254,21 @@ pub(super) struct GestureFallback {
     pub(super) needs_wake: bool,
 }
 
+// A nested X server can share the login session of the real desktop.
+// Opt out before consulting logind or enumerating any seat devices.
+fn fallback_display(host: &crate::application::X11GestureHost) -> Result<u16, String> {
+    if !host.allow_fallback {
+        return Err("Local touchpad fallback disabled by JWM_X11_GESTURE_FALLBACK=0".into());
+    }
+    host.display
+        .as_deref()
+        .and_then(local_display_number)
+        .ok_or_else(|| "Gesture fallback requires a local X11 display".to_owned())
+}
+
 impl GestureFallback {
-    pub(super) fn new() -> Result<Self, String> {
-        let session = Session::new()?;
+    pub(super) fn new(host: &crate::application::X11GestureHost) -> Result<Self, String> {
+        let session = Session::new(fallback_display(host)?)?;
         let context = Libinput::new_from_path(TouchpadOnly {
             seat: session.seat.clone(),
         });
@@ -451,6 +508,47 @@ impl GestureFallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_can_be_disabled_even_on_the_login_display() {
+        let mut host = crate::application::X11GestureHost {
+            display: Some(":12.0".into()),
+            allow_fallback: false,
+        };
+        assert!(
+            fallback_display(&host)
+                .unwrap_err()
+                .contains("JWM_X11_GESTURE_FALLBACK")
+        );
+        host.allow_fallback = true;
+        assert_eq!(fallback_display(&host), Ok(12));
+        host.display = Some("localhost:12".into());
+        assert!(fallback_display(&host).is_err());
+        host.display = None;
+        assert!(fallback_display(&host).is_err());
+    }
+
+    #[test]
+    fn fallback_distinguishes_login_screens_from_nested_and_forwarded_displays() {
+        for name in [":12", ":12.0", ":12.1", "unix:12", "unix/:12.2"] {
+            assert_eq!(local_display_number(name), Some(12), "{name}");
+        }
+        for name in [
+            "",
+            ":",
+            ":12.",
+            "localhost:12",
+            "tcp/host:12",
+            "unix:/tmp/X12",
+        ] {
+            assert_eq!(local_display_number(name), None, "{name}");
+        }
+        assert!(matches_login_display(12, Some(c":12.1")));
+        assert!(matches_login_display(12, None));
+        assert!(!matches_login_display(12, Some(c":1")));
+        assert!(!matches_login_display(12, Some(c"host:12")));
+        assert!(!matches_login_display(12, Some(c"\xff")));
+    }
 
     #[test]
     fn fallback_access_is_limited_to_touchpad_events_on_its_own_seat() {

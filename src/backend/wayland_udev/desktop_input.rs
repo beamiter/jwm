@@ -14,7 +14,7 @@ use smithay::{
     wayland::text_input::TextInputSeat,
 };
 
-const DEVICE: &str = "jwm-remote-desktop";
+pub(super) const DEVICE: &str = "jwm-remote-desktop";
 
 #[derive(Default)]
 pub(super) struct DesktopInput {
@@ -154,9 +154,15 @@ impl DesktopInput {
         edge: ButtonState,
         time: InputTime,
     ) {
-        if let Some(event) =
-            pointer_input::button(state, shared, &mut self.swallowed, DEVICE, code, edge, time)
-        {
+        if let Some(event) = pointer_input::button(
+            state,
+            shared,
+            &mut self.swallowed,
+            pointer_input::ButtonSource::Desktop,
+            code,
+            edge,
+            time,
+        ) {
             state.pending_events.lock_safe().push_back(event);
         }
     }

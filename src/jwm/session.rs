@@ -52,6 +52,8 @@
 //! v17 起，可选 `hidden_x`（最小化/离视图停放 x）一并写入；缺省为 `None`。
 //! 该坐标依赖输出拓扑，恢复时由当前桌面边界重新计算。
 
+mod identity;
+
 use crate::backend::api::{Backend, MaximizeAxes, NetWmAction, NetWmState};
 use crate::config::CONFIG;
 use crate::core::maximize::MaximizeOrigin;
@@ -251,18 +253,6 @@ impl SessionMaximize {
 pub struct SessionWindowIdentity {
     pub class: String,
     pub instance: String,
-}
-
-impl SessionWindowIdentity {
-    /// 顺序恢复的身份匹配：class 与 instance 都忽略大小写相等。
-    ///
-    /// 刻意比 `plan_restore` 的标签匹配更严格（不使用空 instance 回退）：
-    /// 身份不确定时把窗口当作新窗口追加，而不是把它猜进一个可能错误的
-    /// 位置。
-    fn matches(&self, other: &Self) -> bool {
-        self.class.eq_ignore_ascii_case(&other.class)
-            && self.instance.eq_ignore_ascii_case(&other.instance)
-    }
 }
 
 /// 单个显示器的平铺顺序快照（v3 新增）：`monitor_clients` 顺序导出的
@@ -1567,31 +1557,14 @@ where
         .collect()
 }
 
+// Only process-local SlotMap keys go into these sets. Class and instance
+// strings from clients and saved sessions use the standard HashMap.
+type RestoreKeys = rustc_hash::FxHashSet<ClientKey>;
+
 #[derive(Default)]
 struct RestoreMatching {
     plans: Vec<(ClientKey, DetailedRestorePlan)>,
-    ambiguous: HashSet<ClientKey>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct RestoreChoice {
-    rank: u8,
-    index: usize,
-    tied: bool,
-}
-
-impl RestoreChoice {
-    fn consider(&mut self, rank: u8, index: usize) {
-        if rank > self.rank {
-            *self = Self {
-                rank,
-                index,
-                tied: false,
-            };
-        } else if rank == self.rank {
-            self.tied = true;
-        }
-    }
+    ambiguous: RestoreKeys,
 }
 
 fn plan_restore_detailed<'a, I>(snapshot: &SessionSnapshot, clients: I) -> RestoreMatching
@@ -1599,81 +1572,68 @@ where
     I: IntoIterator<Item = (ClientKey, &'a str, &'a str)>,
 {
     let live: Vec<_> = clients.into_iter().collect();
-    let mut choices = vec![RestoreChoice::default(); live.len()];
-    let mut owners = vec![RestoreChoice::default(); snapshot.clients.len()];
-    // Require mutually unique best matches. In particular, two saved
-    // instances do not identify a single survivor, and a blank instance
-    // cannot steal an entry from an exact counterpart processed later.
-    for (j, &(_, class, instance)) in live.iter().enumerate() {
-        if class.is_empty() {
-            continue;
-        }
-        for (i, e) in snapshot.clients.iter().enumerate() {
-            if e.tags == 0 || !e.class.eq_ignore_ascii_case(class) {
-                continue;
-            }
-            let rank = if e.instance.is_empty() || instance.is_empty() {
-                1
-            } else if e.instance.eq_ignore_ascii_case(instance) {
-                2
-            } else {
-                continue;
-            };
-            choices[j].consider(rank, i);
-            owners[i].consider(rank, j);
+    let choices = identity::placements(&snapshot.clients, &live);
+    // Allocate once for each outcome. An ambiguous session with many
+    // identical terminals needs no space for detailed placement records.
+    let (mut plans, mut ambiguous) = (0, 0);
+    for choice in &choices {
+        match choice {
+            identity::Choice::Unique(_) => plans += 1,
+            identity::Choice::Ambiguous => ambiguous += 1,
+            identity::Choice::Missing => (),
         }
     }
-
     let mut out = RestoreMatching::default();
-    for (j, (&(key, _, _), choice)) in live.iter().zip(choices).enumerate() {
-        if choice.rank == 0 {
-            continue;
-        }
-        let i = choice.index;
-        let owner = owners[i];
-        if choice.tied || owner.tied || owner.index != j {
-            out.ambiguous.insert(key);
-        } else {
-            let e = &snapshot.clients[i];
-            out.plans.push((
-                key,
-                DetailedRestorePlan {
-                    restore: RestorePlan {
-                        tags: e.tags,
-                        is_floating: e.is_floating,
-                        floating: e.floating,
-                    },
-                    monitor_num: e.monitor_num,
-                    connector: e.connector.clone(),
-                    maximize: e.maximize.clone(),
-                    is_sticky: e.is_sticky,
-                    is_above: e.is_above,
-                    is_below: e.is_below,
-                    is_minimized: e.is_minimized,
-                    is_fullscreen: e.is_fullscreen,
-                    is_pip: e.is_pip,
-                    client_fact: e.client_fact,
-                    is_drag_floating: e.is_drag_floating,
-                    no_decorations: e.no_decorations,
-                    is_urgent: e.is_urgent,
-                    demands_attention: e.demands_attention,
-                    skip_taskbar: e.skip_taskbar,
-                    skip_pager: e.skip_pager,
-                    is_fixed: e.is_fixed,
-                    border_w: e.border_w,
-                    never_focus: e.never_focus,
-                    old_state: e.old_state,
-                    pip_restore_sticky: e.pip_restore_sticky,
-                    remembers_closed_placement: e.remembers_closed_placement,
-                    old_border_w: e.old_border_w,
-                    minimized_order: e.minimized_order,
-                    hidden_restore: e.hidden_restore,
-                    old_geometry: e
-                        .old_geometry
-                        .filter(|&(_, _, width, height)| width > 0 && height > 0),
+    out.plans.reserve_exact(plans);
+    out.ambiguous.reserve(ambiguous);
+    for ((key, _, _), choice) in live.into_iter().zip(choices) {
+        let i = match choice {
+            identity::Choice::Missing => continue,
+            identity::Choice::Ambiguous => {
+                out.ambiguous.insert(key);
+                continue;
+            }
+            identity::Choice::Unique(i) => i,
+        };
+        let e = &snapshot.clients[i];
+        out.plans.push((
+            key,
+            DetailedRestorePlan {
+                restore: RestorePlan {
+                    tags: e.tags,
+                    is_floating: e.is_floating,
+                    floating: e.floating,
                 },
-            ));
-        }
+                monitor_num: e.monitor_num,
+                connector: e.connector.clone(),
+                maximize: e.maximize.clone(),
+                is_sticky: e.is_sticky,
+                is_above: e.is_above,
+                is_below: e.is_below,
+                is_minimized: e.is_minimized,
+                is_fullscreen: e.is_fullscreen,
+                is_pip: e.is_pip,
+                client_fact: e.client_fact,
+                is_drag_floating: e.is_drag_floating,
+                no_decorations: e.no_decorations,
+                is_urgent: e.is_urgent,
+                demands_attention: e.demands_attention,
+                skip_taskbar: e.skip_taskbar,
+                skip_pager: e.skip_pager,
+                is_fixed: e.is_fixed,
+                border_w: e.border_w,
+                never_focus: e.never_focus,
+                old_state: e.old_state,
+                pip_restore_sticky: e.pip_restore_sticky,
+                remembers_closed_placement: e.remembers_closed_placement,
+                old_border_w: e.old_border_w,
+                minimized_order: e.minimized_order,
+                hidden_restore: e.hidden_restore,
+                old_geometry: e
+                    .old_geometry
+                    .filter(|&(_, _, width, height)| width > 0 && height > 0),
+            },
+        ));
     }
 
     out
@@ -1691,26 +1651,15 @@ pub fn plan_order_restore<K: Clone>(
     saved: &[SessionWindowIdentity],
     current: &[(K, SessionWindowIdentity)],
 ) -> Vec<K> {
-    let mut used = vec![false; current.len()];
-    let mut ordered = Vec::with_capacity(current.len());
-    for saved_identity in saved {
-        if let Some(index) = current
-            .iter()
-            .enumerate()
-            .find_map(|(index, (_, identity))| {
-                (!used[index] && identity.matches(saved_identity)).then_some(index)
-            })
-        {
-            used[index] = true;
-            ordered.push(current[index].0.clone());
-        }
-    }
-    for (index, (key, _)) in current.iter().enumerate() {
-        if !used[index] {
-            ordered.push(key.clone());
-        }
-    }
-    ordered
+    identity::order(
+        saved,
+        current.iter().map(|(_, id)| identity::Identity::from(id)),
+        None,
+    )
+    .expect("the public ordering helper permits every occurrence")
+    .into_iter()
+    .map(|i| current[i].0.clone())
+    .collect()
 }
 
 impl Jwm {
@@ -1756,7 +1705,7 @@ impl Jwm {
     ) -> serde_json::Value {
         let matching = self.session_restore_matching(snapshot);
         let plans = &matching.plans;
-        let matched: HashSet<_> = plans.iter().map(|(key, _)| *key).collect();
+        let matched: RestoreKeys = plans.iter().map(|(key, _)| *key).collect();
         let live = self.live_monitor_identities(backend);
         let output_refs = Self::session_monitor_refs(&live);
         self.apply_session_restore_matching(backend, snapshot, &matching, &output_refs);
@@ -2058,7 +2007,7 @@ impl Jwm {
         if plans.is_empty() {
             return 0;
         }
-        let matched: HashSet<_> = plans.iter().map(|(key, _)| *key).collect();
+        let matched: RestoreKeys = plans.iter().map(|(key, _)| *key).collect();
 
         for (key, plan) in plans {
             let monitor_num = Self::resolve_session_monitor_num(
@@ -2414,8 +2363,8 @@ impl Jwm {
         &mut self,
         output_refs: &[(i32, &str, &str)],
         snapshot: &SessionSnapshot,
-        matched: &HashSet<ClientKey>,
-        ambiguous: &HashSet<ClientKey>,
+        matched: &RestoreKeys,
+        ambiguous: &RestoreKeys,
     ) {
         for saved in &snapshot.monitor_orders {
             let monitor_num = Self::resolve_session_monitor_num(
@@ -2456,8 +2405,8 @@ impl Jwm {
         &self,
         saved: &SessionMonitorOrder,
         keys: &[ClientKey],
-        matched: &HashSet<ClientKey>,
-        ambiguous: &HashSet<ClientKey>,
+        matched: &RestoreKeys,
+        ambiguous: &RestoreKeys,
     ) -> Option<Vec<ClientKey>> {
         let mut current = Vec::new();
         let mut slots = Vec::new();
@@ -2476,26 +2425,17 @@ impl Jwm {
                 continue;
             }
             slots.push(slot);
-            current.push((
-                key,
-                SessionWindowIdentity {
-                    class: c.class.clone(),
-                    instance: c.instance.clone(),
-                },
-            ));
+            current.push((key, identity::Identity::new(&c.class, &c.instance)));
         }
-        // A stale order list must not claim a live window independently of
-        // the placement plan, nor assign a unique survivor two saved slots.
-        let mut ordered_keys = HashSet::new();
-        for identity in &saved.clients {
-            for (key, live) in &current {
-                if identity.matches(live) && (!matched.contains(key) || !ordered_keys.insert(*key))
-                {
-                    return None;
-                }
-            }
-        }
-        let mut order = plan_order_restore(&saved.clients, &current);
+        // A saved identity must have exactly one live, matched owner when
+        // present. A second claim gets an empty bucket and rejects the whole
+        // order. Missing windows remain harmless.
+        let indices = identity::order(
+            &saved.clients,
+            current.iter().map(|&(_, id)| id),
+            Some(&|i| matched.contains(&current[i].0)),
+        )?;
+        let mut order: Vec<_> = indices.into_iter().map(|i| current[i].0).collect();
         order.sort_by_key(|key| self.state.clients[*key].state.is_floating);
         // The list already has tiled clients before floating ones. Replay
         // only into application slots so scratchpads, bars and other surfaces
@@ -3122,6 +3062,120 @@ mod tests {
         assert_eq!(
             plans[0].1.tags, 8,
             "unambiguous legacy fallback still works"
+        );
+    }
+
+    #[test]
+    fn indexed_session_choices_agree_with_mutual_best_pairs() {
+        use super::identity::Choice;
+
+        // Reference the ranking rule directly, including weaker empty
+        // instances in either direction and omissions from the saved file.
+        fn winner(ranks: impl Iterator<Item = u8>) -> Choice {
+            let mut rank = 0;
+            let mut result = Choice::Missing;
+            for (i, score) in ranks.enumerate() {
+                if score > rank {
+                    result = Choice::Unique(i);
+                    rank = score;
+                } else if score == rank && score != 0 {
+                    result = Choice::Ambiguous;
+                }
+            }
+            result
+        }
+
+        let cases = [
+            ("", "shell", 1),
+            ("Term", "", 1),
+            ("Term", "Shell", 1),
+            ("TERM", "shell", 2),
+            ("Term", "tool", 1),
+            ("Term", "shell", 0),
+            ("Tool", "shell", 4),
+            ("应用", "É", 1),
+            ("应用", "é", 1),
+        ];
+        let keys = keys(2);
+        for (a, b) in cases.iter().flat_map(|a| cases.iter().map(move |b| (a, b))) {
+            let saved = [entry(a.0, a.1, a.2), entry(b.0, b.1, b.2)];
+            for (c, d) in cases.iter().flat_map(|c| cases.iter().map(move |d| (c, d))) {
+                let live = [(keys[0], c.0, c.1), (keys[1], d.0, d.1)];
+                let ranks = live.map(|(_, class, instance)| {
+                    saved.each_ref().map(|e| {
+                        if class.is_empty() || e.tags == 0 || !class.eq_ignore_ascii_case(&e.class)
+                        {
+                            0
+                        } else if instance.is_empty() || e.instance.is_empty() {
+                            1
+                        } else if instance.eq_ignore_ascii_case(&e.instance) {
+                            2
+                        } else {
+                            0
+                        }
+                    })
+                });
+                let expected = [0, 1].map(|j| match winner(ranks[j].into_iter()) {
+                    Choice::Unique(i)
+                        if winner(ranks.iter().map(|row| row[i])) != Choice::Unique(j) =>
+                    {
+                        Choice::Ambiguous
+                    }
+                    choice => choice,
+                });
+                for actual in [
+                    identity::placements(&saved, &live),
+                    identity::indexed_placements(&saved, &live),
+                ] {
+                    assert_eq!(actual, expected, "saved {a:?} {b:?}, live {c:?} {d:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_identity_handles_a_large_reversed_strip_and_repeated_claims() {
+        let count = MAX_SESSION_CLIENTS;
+        let keys = keys(count);
+        let mut saved = Vec::with_capacity(count);
+        let mut current = Vec::with_capacity(count);
+        for (i, key) in keys.iter().enumerate() {
+            let instance = format!("窗口-{i}");
+            saved.push(entry("Terminal", &instance, 1));
+            current.push((*key, identity("terminal", &instance)));
+        }
+        current.reverse();
+        let live: Vec<_> = current
+            .iter()
+            .map(|(key, id)| (*key, id.class.as_str(), id.instance.as_str()))
+            .collect();
+        let matches = identity::placements(&saved, &live);
+        assert!(
+            matches
+                .into_iter()
+                .eq((0..count).rev().map(identity::Choice::Unique))
+        );
+        let mut order: Vec<_> = saved
+            .iter()
+            .map(|e| identity(&e.class, &e.instance))
+            .collect();
+        assert_eq!(plan_order_restore(&order, &current), keys);
+        for e in &mut saved {
+            e.instance.clear();
+        }
+        assert!(
+            identity::placements(&saved, &live)
+                .iter()
+                .all(|choice| *choice == identity::Choice::Ambiguous)
+        );
+        order[1] = order[0].clone();
+        assert!(
+            identity::order(
+                &order,
+                current.iter().map(|(_, id)| identity::Identity::from(id)),
+                Some(&|_| true),
+            )
+            .is_none()
         );
     }
 

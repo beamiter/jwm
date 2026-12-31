@@ -162,7 +162,7 @@ impl Jwm {
         self.update_class_info(backend, &mut client);
         client.pid = backend.property_ops().get_window_pid(client.win);
 
-        info!("{}", client);
+        debug!("{}", client);
         if client.is_status_bar(cfg.status_bar_name()) {
             info!("Detected status bar window");
 
@@ -463,7 +463,7 @@ impl Jwm {
             return Err("Client not found".into());
         };
 
-        info!("Setting up window {:?}", win);
+        debug!("Setting up window {:?}", win);
 
         if let Some(client) = self.state.clients.get_mut(client_key) {
             client.geometry.border_w = if client.state.no_decorations {
@@ -708,7 +708,7 @@ impl Jwm {
                 }
             }
         } else {
-            log::info!(
+            log::debug!(
                 "[grabbuttons] Setting grab_button_any_anymod on unfocused window {:?}",
                 win
             );
@@ -1266,7 +1266,7 @@ impl Jwm {
                         );
                     }
                 } else {
-                    info!("[handle_transient_for] parent client is None, still mark floating");
+                    debug!("[handle_transient_for] parent client is None, still mark floating");
                     if let Some(client) = self.state.clients.get_mut(client_key) {
                         client.mon = self.state.sel_mon;
                     }
@@ -1282,7 +1282,7 @@ impl Jwm {
                 Ok(false)
             }
             None => {
-                info!("no WM_TRANSIENT_FOR property");
+                debug!("no WM_TRANSIENT_FOR property");
                 if let Some(client) = self.state.clients.get_mut(client_key) {
                     client.mon = self.state.sel_mon;
                 }
@@ -1311,7 +1311,7 @@ impl Jwm {
 
     pub(crate) fn apply_single_rule(&mut self, client_key: ClientKey, rule: &WMRule) {
         if let Some(client) = self.state.clients.get_mut(client_key) {
-            info!("[apply_single_rule] Applying rule: {:?}", rule);
+            debug!("[apply_single_rule] Applying rule: {:?}", rule);
             client.state.is_floating = rule.is_floating;
             if rule.tags > 0 {
                 client.state.tags |= rule.tags as u32;
@@ -1331,13 +1331,13 @@ impl Jwm {
                     .copied();
                 if let Some(mon_key) = target_monitor {
                     client.mon = Some(mon_key);
-                    info!(
+                    debug!(
                         "[apply_single_rule] Assigned client to monitor {}",
                         rule.monitor
                     );
                 }
             }
-            info!(
+            debug!(
                 "[apply_single_rule] Applied - floating: {}, tags: {}, monitor: {}",
                 client.state.is_floating, client.state.tags, rule.monitor
             );
@@ -1358,7 +1358,7 @@ impl Jwm {
                     client.state.tags = 1;
                 }
             }
-            info!(
+            debug!(
                 "[set_default_tags] Set tags to {} for client {:?}",
                 client.state.tags, client.win
             );
@@ -1388,7 +1388,7 @@ impl Jwm {
                 }
             }
         }
-        info!(
+        debug!(
             "[applyrules_by_key] win: {:?}, name: '{}', instance: '{}', class: '{}'",
             win, name, instance, class
         );
@@ -1411,11 +1411,11 @@ impl Jwm {
             }
         }
         if !rule_applied {
-            info!("No matching rule found, using defaults");
+            debug!("No matching rule found, using defaults");
         }
         self.set_default_tags(client_key);
         if let Some(client) = self.state.clients.get(client_key) {
-            info!(
+            debug!(
                 "Final state - class: '{}', instance: '{}', name: '{}', tags: {}, floating: {}",
                 client.class,
                 client.instance,
@@ -1448,7 +1448,7 @@ impl Jwm {
         if backend.window_ops().get_window_shaped(win) {
             backend.compositor_set_window_shaped(win, true);
         }
-        info!(
+        debug!(
             "[register_client_events] Events registered for window {:?}",
             win
         );
@@ -1467,7 +1467,7 @@ impl Jwm {
         };
 
         backend.window_ops().map_window(win)?;
-        info!("[map_client_window] Successfully mapped window {:?}", win);
+        debug!("[map_client_window] Successfully mapped window {:?}", win);
         Ok(())
     }
 
@@ -2025,7 +2025,7 @@ impl Jwm {
         backend: &mut dyn Backend,
         client_key: ClientKey,
     ) {
-        info!("[adjust_client_position]");
+        debug!("[adjust_client_position]");
         let (client_total_width, client_mon_key_opt, win) =
             if let Some(client) = self.state.clients.get(client_key) {
                 (client.total_width(), client.mon, client.win)
@@ -2076,12 +2076,12 @@ impl Jwm {
                 types.contains(&WindowType::Notification) || types.contains(&WindowType::Dialog);
 
             if !should_clamp {
-                info!("is_popup_like (skip position adjustment)");
+                debug!("is_popup_like (skip position adjustment)");
                 return;
             }
 
             if types.contains(&WindowType::Dialog) {
-                info!("popup-like Dialog (clamp to workarea)");
+                debug!("popup-like Dialog (clamp to workarea)");
             }
         }
         let client_mon_key = if let Some(mon_key) = client_mon_key_opt {
@@ -2102,7 +2102,7 @@ impl Jwm {
                 error!("Monitor {:?} not found", client_mon_key);
                 return;
             };
-        info!("{:?}", win);
+        debug!("{:?}", win);
         let (mut client_x, mut client_y, _client_w, _client_h) =
             if let Some(client) = self.state.clients.get(client_key) {
                 (
@@ -2134,7 +2134,7 @@ impl Jwm {
                 monitor.geometry.m_h,
             );
             if GeometryConstraints::covers_full_monitor(&window_rect, &monitor_rect) {
-                info!(
+                debug!(
                     "Window covers full monitor ({}x{} at ({},{})), skipping workarea clamping",
                     client_total_width, client_total_height, client_x, client_y
                 );
@@ -2144,19 +2144,19 @@ impl Jwm {
 
         if client_x + client_total_width > mon_wx + mon_ww {
             client_x = mon_wx + mon_ww - client_total_width;
-            info!("Adjusted X to prevent overflow: {}", client_x);
+            debug!("Adjusted X to prevent overflow: {}", client_x);
         }
         if client_y + client_total_height > mon_wy + mon_wh {
             client_y = mon_wy + mon_wh - client_total_height;
-            info!("Adjusted Y to prevent overflow: {}", client_y);
+            debug!("Adjusted Y to prevent overflow: {}", client_y);
         }
         if client_x < mon_wx {
             client_x = mon_wx;
-            info!("Adjusted X to workarea left: {}", client_x);
+            debug!("Adjusted X to workarea left: {}", client_x);
         }
         if client_y < mon_wy {
             client_y = mon_wy;
-            info!("Adjusted Y to workarea top: {}", client_y);
+            debug!("Adjusted Y to workarea top: {}", client_y);
         }
 
         // Clamp to workarea by default (so dialogs avoid the status bar strut), and additionally
@@ -2183,7 +2183,7 @@ impl Jwm {
                         GeometryConstraints::rect_intersection(&clamp, &parent_rect)
                     {
                         clamp = intersection;
-                        info!(
+                        debug!(
                             "Dialog transient clamp: parent=({},{} {}x{}) clamp=({},{} {}x{})",
                             parent_rect.x,
                             parent_rect.y,
@@ -2232,7 +2232,7 @@ impl Jwm {
         if let Some(client) = self.state.clients.get_mut(client_key) {
             client.geometry.x = client_x;
             client.geometry.y = client_y;
-            info!(
+            debug!(
                 "Final position: ({}, {}) {}x{}",
                 client.geometry.x, client.geometry.y, client.geometry.w, client.geometry.h
             );
@@ -2269,7 +2269,7 @@ impl Jwm {
         }
         let win = self.state.clients.get(client_key).map(|c| c.win);
         if let Some(client) = self.state.clients.get(client_key) {
-            info!("[unmanage_regular_client] Removing client {}", client);
+            debug!("[unmanage_regular_client] Removing client {}", client);
         }
 
         // X11 bridges send WindowUnmapped/WindowDestroyed through compositor
@@ -2373,11 +2373,10 @@ impl Jwm {
             } else {
                 return Err("Client not found".into());
             };
-        if let Err(e) = backend
-            .window_ops()
-            .change_event_mask(win, EventMaskBits::NONE.bits())
-        {
-            warn!("[cleanup_window_state] Failed to clear event mask: {:?}", e);
+        match backend.window_ops().release_client_events(win) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(e) => warn!("[cleanup_window_state] Failed to clear event mask: {:?}", e),
         }
         let changes = WindowChanges {
             x: restored_geometry.map(|rect| rect.x),
@@ -3115,6 +3114,8 @@ mod unmanage_minimized_tests {
         changes: Mutex<Vec<(WindowId, WindowChanges)>>,
         decorations: Mutex<Vec<(WindowId, u32)>>,
         event_masks: Mutex<Vec<WindowId>>,
+        destroyed_on_release: AtomicBool,
+        fail_event_release: AtomicBool,
         ungrabs: Mutex<Vec<WindowId>>,
         reported_geometry: Mutex<Option<Geometry>>,
         ignore_positions: AtomicBool,
@@ -3392,6 +3393,14 @@ mod unmanage_minimized_tests {
                 }
             }
             Ok(())
+        }
+
+        fn release_client_events(&self, win: WindowId) -> Result<bool, BackendError> {
+            self.change_event_mask(win, EventMaskBits::NONE.bits())?;
+            if self.fail_event_release.load(Ordering::Relaxed) {
+                return Err(BackendError::Message("could not release events".into()));
+            }
+            Ok(!self.destroyed_on_release.load(Ordering::Relaxed))
         }
 
         fn ungrab_all_buttons(&self, win: WindowId) -> Result<(), BackendError> {
@@ -4239,6 +4248,65 @@ mod unmanage_minimized_tests {
         assert!(changes.iter().any(|(candidate, changes)| {
             *candidate == window && changes.x == Some(420) && changes.border_width == Some(3)
         }));
+    }
+
+    #[test]
+    fn unmap_before_destroy_stops_at_the_first_confirmed_dead_window_request() {
+        let mut backend = ClientSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let window = WindowId::from_raw(0x8103);
+        let (client, _, monitor) = add_minimized_client(&mut jwm, window);
+        jwm.active_minimized_preview = Some((monitor, window));
+        backend
+            .window_ops
+            .destroyed_on_release
+            .store(true, Ordering::Relaxed);
+
+        jwm.unmapnotify(&mut backend, window, false).unwrap();
+
+        assert!(!jwm.state.clients.contains_key(client));
+        assert!(!jwm.has_hidden_client_park_retry(client));
+        assert_eq!(backend.previews, vec![(None, None)]);
+        assert_eq!(backend.dock_targets, vec![(window, None)]);
+        assert_eq!(*backend.window_ops.event_masks.lock().unwrap(), [window]);
+        assert!(backend.window_ops.changes.lock().unwrap().is_empty());
+        assert!(backend.window_ops.ungrabs.lock().unwrap().is_empty());
+        assert!(backend.property_ops.writes.lock().unwrap().is_empty());
+        assert!(
+            backend
+                .property_ops
+                .restore_accesses
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn event_release_error_does_not_skip_the_live_window_handoff() {
+        let mut backend = ClientSpyBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        let window = WindowId::from_raw(0x8104);
+        let (client, _, _) = add_minimized_client(&mut jwm, window);
+        backend
+            .window_ops
+            .fail_event_release
+            .store(true, Ordering::Relaxed);
+
+        jwm.unmanage(&mut backend, Some(client), false).unwrap();
+
+        assert_eq!(*backend.window_ops.ungrabs.lock().unwrap(), [window]);
+        assert_eq!(
+            *backend.property_ops.restore_accesses.lock().unwrap(),
+            [RestoreAccess::Clear(window)]
+        );
+        assert_eq!(
+            *backend.property_ops.writes.lock().unwrap(),
+            [
+                ProtocolWrite::Hidden(false),
+                ProtocolWrite::WmState(i64::from(WITHDRAWN_STATE)),
+            ]
+        );
     }
 
     #[test]

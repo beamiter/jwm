@@ -4,6 +4,33 @@ import subprocess
 import tempfile
 
 
+def focused_location(node, atspi, dialog):
+    """Callers also verify the owning process and named chooser ancestor."""
+    state = node.getState()
+    if not (state.contains(atspi.STATE_FOCUSED) and state.contains(atspi.STATE_EDITABLE)):
+        return False
+    if state.contains(atspi.STATE_SHOWING):
+        return True
+    # GTK 4.6.9 exposes FOCUSED, EDITABLE, VISIBLE and SENSITIVE on its
+    # mapped location entry, but omits SHOWING. Only accept that exact GTK
+    # control on 4.6 with the private chooser owning X11 keyboard focus.
+    if not (state.contains(atspi.STATE_VISIBLE) and state.contains(atspi.STATE_SENSITIVE)
+            and node.name == "GtkFileChooserEntry" and node.getRole() == atspi.ROLE_TEXT):
+        return False
+    app = node.getApplication()
+    if (app is None or app.get_toolkit_name() != "GTK"
+            or not (app.get_toolkit_version() or "").startswith("4.6.")):
+        return False
+    bounds = node.queryComponent().getExtents(atspi.WINDOW_COORDS)
+    if bounds.width <= 0 or bounds.height <= 0:
+        return False
+    focus = subprocess.run(
+        ["xdotool", "getwindowfocus", "-f"], capture_output=True, text=True,
+        timeout=3, check=False,
+    )
+    return focus.returncode == 0 and focus.stdout.strip() == dialog
+
+
 @contextmanager
 def clipboard(payload):
     with tempfile.TemporaryFile() as source:
@@ -85,6 +112,8 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
         click_point = click_entry(original, dialog, window_coords)
         stage = "confirm-focus"
         wait(same_entry)
+        if exact_text():
+            raise AssertionError("Fixture path already present before keyboard paste")
         stage = "clipboard"
         with clipboard(payload) as owner:
             def selection_ready():

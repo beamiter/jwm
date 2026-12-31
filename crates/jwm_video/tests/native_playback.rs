@@ -17,6 +17,127 @@ fn until(mut ready: impl FnMut() -> bool) {
     panic!("native playback did not reach the expected state");
 }
 
+fn until_eos(engine: &Engine) {
+    until(|| {
+        let events = engine.events();
+        assert!(
+            events.iter().all(Result::is_ok),
+            "playback failed: {events:?}"
+        );
+        !events.is_empty()
+    });
+}
+
+fn check_transport_during_resume(state: &std::path::Path) {
+    use jwm_video::resume::ResumeStore;
+    let saved = ResumeStore::open(state)
+        .unwrap()
+        .load(None)
+        .unwrap()
+        .unwrap();
+    assert!(saved.paused && (saved.position - 1.1).abs() < 0.1);
+    let scratch = state.join("during-resume");
+    let open = || {
+        ResumeStore::open(&scratch).unwrap().save(&saved).unwrap();
+        let engine = Engine::new(true).unwrap();
+        engine.set_software_decoding(true).unwrap();
+        engine.enable_resume(&scratch).unwrap();
+        engine.resume_last().unwrap();
+        // Leave AsyncDone for the next UI tick. The source is already
+        // visible to controls before its saved position is restored.
+        until(|| engine.is_paused() && engine.decoded_frames() > 0);
+        assert!(engine.resuming());
+        engine
+    };
+    let drain = |engine: &Engine| {
+        for result in engine.events() {
+            result.expect("early transport should not disrupt resume");
+        }
+        !engine.resuming()
+    };
+    let engine = open();
+    engine.play().unwrap();
+    until(|| drain(&engine) && engine.is_playing() && engine.position() >= 1.);
+    engine.checkpoint().unwrap();
+    let current = engine.playback_history().unwrap().remove(0);
+    assert!(!current.paused && current.position >= 1.);
+    engine.seek(2.6).unwrap();
+    until_eos(&engine);
+    engine.checkpoint().unwrap();
+    let finished = engine.playback_history().unwrap().remove(0);
+    assert!(finished.paused && finished.position == 0.);
+    engine.shutdown().unwrap();
+
+    let engine = open();
+    let source = engine.source_generation().unwrap();
+    engine.seek(2.).unwrap();
+    engine.seek_for_source(source, 0.4).unwrap();
+    assert!(engine.seek(f64::NAN).is_err());
+    engine.set_playback_speed(1.5).unwrap();
+    engine.play().unwrap();
+    assert!(engine.playback_requested());
+    engine.toggle_playback().unwrap();
+    assert!(!engine.playback_requested());
+    engine.toggle_playback().unwrap();
+    assert!(engine.playback_requested());
+    engine.pause().unwrap();
+    assert!(!engine.playback_requested());
+    until(|| drain(&engine) && engine.is_paused() && (engine.position() - 0.4).abs() < 0.1);
+    engine.checkpoint().unwrap();
+    let current = engine.playback_history().unwrap().remove(0);
+    assert!(current.paused && (current.position - 0.4).abs() < 0.1);
+    assert_eq!(current.speed, 1.5);
+    let mut confirmed = current.position;
+    for (index, target) in [2.1, 0.7, 1.9, 0., 1.3].into_iter().enumerate() {
+        let frames = engine.decoded_frames();
+        engine.seek(target).unwrap();
+        // An immediate close or periodic save may run before the new
+        // preroll arrives. Only the previous or the new position is valid.
+        if index % 2 == 0 {
+            engine.checkpoint().unwrap();
+        } else {
+            engine.checkpoint_if_changed().unwrap();
+        }
+        let interim = engine.playback_history().unwrap().remove(0);
+        assert!(
+            (interim.position - confirmed).abs() < 0.1 || (interim.position - target).abs() < 0.1,
+            "seek {confirmed} -> {target} saved {}",
+            interim.position
+        );
+        until(|| {
+            drain(&engine)
+                && engine.is_paused()
+                && engine.decoded_frames() > frames
+                && engine
+                    .observed_position()
+                    .is_some_and(|p| (p - target).abs() < 0.1)
+        });
+        engine.checkpoint_if_changed().unwrap();
+        let saved = engine.playback_history().unwrap().remove(0);
+        assert!(saved.paused && (saved.position - target).abs() < 0.1);
+        confirmed = saved.position;
+    }
+    engine.stop().unwrap();
+    let stopped = engine.playback_history().unwrap().remove(0);
+    assert!(stopped.paused && stopped.position == 0.);
+    engine.shutdown().unwrap();
+
+    let engine = open();
+    let previous = engine.source_generation().unwrap();
+    engine.seek(2.).unwrap();
+    engine.enqueue(std::slice::from_ref(&saved.path)).unwrap();
+    assert!(engine.play_next().unwrap());
+    assert_ne!(engine.source_generation(), Some(previous));
+    assert!(engine.seek_for_source(previous, 2.5).is_err());
+    until(|| drain(&engine) && engine.is_playing() && engine.decoded_frames() > 0);
+    assert!(
+        engine.position() < 0.7,
+        "a new queue occurrence starts fresh"
+    );
+    engine.shutdown().unwrap();
+    println!("RESTORE_TRANSPORT saved playback, newer paused seek and duplicate queue handover");
+}
+
 #[test]
 #[ignore = "requires X11/Wayland, ffmpeg, GStreamer H.264/AAC plugins"]
 fn video_frames_pause_seek_eos_and_bad_file() {
@@ -76,17 +197,19 @@ fn video_frames_pause_seek_eos_and_bad_file() {
     engine.seek(1.5).unwrap();
     until(|| (engine.position() - 1.5).abs() < 0.15);
     engine.play().unwrap();
-    let mut eos = false;
-    until(|| {
-        for event in engine.events() {
-            event.expect("valid local video must decode");
-            eos = true;
-        }
-        eos
-    });
+    until_eos(&engine);
     assert!(engine.decoded_frames() >= 10);
+    // GTK pauses a finished video before the next Play command.
+    engine.pause().unwrap();
+    until(|| engine.is_paused());
     engine.play().unwrap();
-    until(|| engine.position() < 0.7 && engine.is_playing());
+    until(|| {
+        assert!(
+            engine.events().is_empty(),
+            "replay received the previous EOS"
+        );
+        (0.15..0.7).contains(&engine.position()) && engine.is_playing()
+    });
     let subtitle = path.with_extension("srt");
     std::fs::write(
         &subtitle,
@@ -248,6 +371,18 @@ fn video_frames_pause_seek_eos_and_bad_file() {
             && engine.position() >= playing_position - 0.15
     });
     assert_eq!(engine.selected_audio(), 1);
+    engine.load_subtitle(&subtitle).unwrap();
+    until(|| engine.is_paused());
+    assert!(engine.subtitles_loading());
+    engine.seek(0.4).unwrap();
+    engine.pause().unwrap();
+    until(|| {
+        for event in engine.events() {
+            event.expect("newer seek during subtitle reload");
+        }
+        !engine.subtitles_loading() && engine.is_paused() && (engine.position() - 0.4).abs() < 0.1
+    });
+    assert_eq!(engine.selected_audio(), 1);
     let invalid_subtitle = path.with_extension("bad.srt");
     std::fs::write(&invalid_subtitle, b"invalid subtitles").unwrap();
     engine.load_subtitle(&invalid_subtitle).unwrap();
@@ -295,6 +430,7 @@ fn video_frames_pause_seek_eos_and_bad_file() {
             .all(|(_, class)| !class.contains("Hardware"))
     );
     drop(first);
+    check_transport_during_resume(&state);
     let subprocess = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -341,10 +477,12 @@ fn video_frames_pause_seek_eos_and_bad_file() {
     );
     reopened.pause().unwrap();
     until(|| reopened.is_paused());
+    reopened.checkpoint_if_changed().unwrap();
     let replacement = path.with_extension("replacement.mp4");
     std::fs::write(&replacement, b"replacement is not the selected video").unwrap();
     std::fs::rename(replacement, &path).unwrap();
     assert!(reopened.checkpoint().is_err());
+    assert!(reopened.checkpoint_if_changed().is_err());
     let before = reopened.decoded_frames();
     reopened.seek(1.8).unwrap();
     until(|| reopened.decoded_frames() > before && (reopened.position() - 1.8).abs() < 0.1);

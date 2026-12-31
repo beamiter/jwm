@@ -20,7 +20,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("private_fixture", ROOT / "eva/tests/desktop-ipc.py")
@@ -654,7 +658,17 @@ def console_report(report):
     return summary
 
 
+def binary_digest(executable):
+    # Keep memory bounded for debug builds, including on Python 3.10.
+    digest = hashlib.sha256()
+    while chunk := executable.read(256 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_repro=None, focus_input_audit=False):
+    with binary.open("rb") as executable:
+        binary_sha = binary_digest(executable)
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="jwm-terminal-exit-"))
     children = FIXTURE.Children()
@@ -673,8 +687,6 @@ def run_case(binary, backend, output, stacked=False, focus_trace=False, focus_re
             del pending_images[label]
     marker = work / "producer-alive"
     marker.touch()
-    with binary.open("rb") as executable:
-        binary_sha = hashlib.file_digest(executable, "sha256").hexdigest()
     report = {"status": "failed", "backend": backend, "work": str(work), "samples": [],
               "binary": str(binary), "binary_sha256": binary_sha,
               "fixture_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),

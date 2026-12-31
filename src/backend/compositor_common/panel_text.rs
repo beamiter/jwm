@@ -311,6 +311,80 @@ pub(crate) fn invalidations(
     }
 }
 
+fn icon_replaces_label(overlay: &SystemUiOverlay, row: usize) -> bool {
+    if overlay.switcher.is_some() {
+        return true;
+    }
+    if let Some(grid) = overlay.hub() {
+        return grid.media().is_some_and(|(slot, _)| slot == row);
+    }
+    overlay
+        .items
+        .get(row)
+        .is_some_and(|text| row_icons::strip_icon_placeholder(text).is_some())
+}
+
+/// A row can keep the same label when its icon changes. Losing an available
+/// image or switching to an already loaded one has no future upload to wake
+/// the label cache. Adding or removing the entire column is handled by layout.
+pub(crate) fn icon_band_changes_text(
+    overlay: Option<&SystemUiOverlay>,
+    old: Option<&[Option<String>]>,
+    new: Option<&[Option<String>]>,
+    loaded: impl Fn(&str) -> bool,
+) -> bool {
+    let (Some(overlay), Some(old), Some(new)) = (overlay, old, new) else {
+        return false;
+    };
+    if std::ptr::eq(old, new) {
+        return false;
+    }
+    old.iter()
+        .zip(new)
+        .enumerate()
+        .any(|(row, (before, after))| {
+            before != after
+                && icon_replaces_label(overlay, row)
+                && before.as_deref().is_some_and(&loaded) != after.as_deref().is_some_and(&loaded)
+        })
+}
+
+/// Which parts of the currently displayed panel change on upload or eviction.
+/// App names have a reserved icon column even before their image arrives.
+/// Window and clipboard rows lose a fallback glyph, cards and the media tile
+/// lose a painted placeholder. Those changes need new text pixels as well.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct IconChange {
+    pub redraw: bool,
+    pub text: bool,
+}
+
+pub(crate) fn icon_change(
+    overlay: Option<&SystemUiOverlay>,
+    icons: Option<&[Option<String>]>,
+    uploaded: &str,
+    evicted: Option<&str>,
+) -> IconChange {
+    let mut change = IconChange::default();
+    let Some((overlay, icons)) = overlay.zip(icons) else {
+        return change;
+    };
+    for (row, icon) in icons.iter().enumerate() {
+        let Some(path) = icon.as_deref() else {
+            continue;
+        };
+        if path != uploaded && Some(path) != evicted {
+            continue;
+        }
+        change.redraw = true;
+        if icon_replaces_label(overlay, row) {
+            change.text = true;
+            break;
+        }
+    }
+    change
+}
+
 /// Changing the highlight must not invalidate the list, hit map, or
 /// search-field textures. Empty slots retire superseded details.
 pub(crate) fn updates<F: Fn(&str) -> bool>(
@@ -387,7 +461,8 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
     } else {
         (size, size, size)
     };
-    let mut content_width = panel::max_content_width(viewport[2]);
+    let available_width = panel::max_content_width(viewport[2]);
+    let mut content_width = available_width;
     let mut film_title = None;
     let film_caption = overlay.filmstrip.as_ref().and_then(|strip| {
         let geometry =
@@ -416,22 +491,24 @@ pub(crate) fn rasterize<F: Fn(&str) -> bool>(
         && overlay.shortcuts.len() == overlay.items.len()
         && !overlay.locked)
         .then(|| panel::ShortcutLayout::new([viewport[2], viewport[3]], size));
-    let mut query_width = panel::max_query_text_width(viewport[2]);
     if let Some(layout) = &guide {
         content_width = layout.width as u32;
-        query_width = query_width.min(content_width.saturating_sub(24));
     }
     if let Some(board) = overlay.notices() {
         content_width = board.metrics.content_width() as u32;
-        query_width = query_width.min(content_width.saturating_sub(24));
     }
     if !overlay.wallpaper_rows.is_empty() || wallpapers::has_tabs(overlay) {
         // Keep the frame still as the highlighted image and its badges change.
         let tabs = overlay.search_tabs.map_or(0., |t| t.size.0);
         content_width = panel::timeline::content_width(content_width, size, tabs);
-        query_width = query_width.min(content_width.saturating_sub(24));
     }
-    let clear = has_clear(overlay) && content_width >= 2 * panel::QUERY_CLEAR_SLOT as u32;
+    let mut query_width = panel::query_text_width(content_width.min(available_width));
+    // Reserve an actionable clear target only when the text still has
+    // room. The masked password field keeps its dedicated lock affordance.
+    let clear = has_clear(overlay)
+        && content_width >= 2 * panel::QUERY_CLEAR_SLOT as u32
+        && (overlay.password_prompt.is_some()
+            || query_width >= panel::QUERY_CLEAR_SLOT as u32 + search::text_reserve(query_size));
     if clear {
         query_width = query_width.saturating_sub(panel::QUERY_CLEAR_SLOT as u32);
     }
@@ -797,6 +874,124 @@ mod tests {
     use crate::backend::api::SystemUiListViewport;
 
     #[test]
+    fn unchanged_window_labels_track_missing_failed_and_cached_icons() {
+        let overlay = SystemUiOverlay {
+            items: vec![
+                format!("{}Report", row_icons::WINDOW_ROW_GLYPH),
+                "Browser".into(),
+            ],
+            ..Default::default()
+        };
+        let loaded = |path: &str| matches!(path, "ready" | "cached");
+        let names = [
+            Some("ready".to_string()),
+            Some("cached".into()),
+            Some("failed".into()),
+            None,
+        ];
+        for slot in 0..2 {
+            for old in &names {
+                for new in &names {
+                    let mut before = [Some("ready".into()), Some("ready".into())];
+                    before[slot] = old.clone();
+                    let mut after = before.clone();
+                    after[slot] = new.clone();
+                    let changed =
+                        icon_band_changes_text(Some(&overlay), Some(&before), Some(&after), loaded);
+                    let text = |band: &[Option<String>]| {
+                        row_icons::items_text(&overlay.items, Some(band), loaded)
+                    };
+                    assert_eq!(changed, text(&before) != text(&after));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn icon_changes_only_rebuild_labels_whose_fallback_pixels_change() {
+        use row_icons::{CLIPBOARD_PNG_GLYPH, WINDOW_ROW_GLYPH};
+        let mut overlay = SystemUiOverlay {
+            items: vec![
+                "Browser".into(),
+                format!("{WINDOW_ROW_GLYPH}Report"),
+                format!("{CLIPBOARD_PNG_GLYPH}Image"),
+                "Editor".into(),
+            ],
+            ..Default::default()
+        };
+        let mut icons = [
+            Some("browser".to_string()),
+            Some("report".into()),
+            Some("image".into()),
+            None,
+        ];
+        // A repeated path can replace a later glyph as well as a plain app icon.
+        for report in ["report", "browser"] {
+            icons[1] = Some(report.into());
+            for new in ["browser", "report", "image", "background"] {
+                for cold in [None, Some("browser"), Some("image"), Some("old")] {
+                    if cold == Some(new) {
+                        continue;
+                    }
+                    let before =
+                        row_icons::items_text(&overlay.items, Some(&icons), |p| Some(p) == cold);
+                    let after = row_icons::items_text(&overlay.items, Some(&icons), |p| p == new);
+                    let change = icon_change(Some(&overlay), Some(&icons), new, cold);
+                    let visible = icons
+                        .iter()
+                        .flatten()
+                        .any(|p| p == new || Some(p.as_str()) == cold);
+                    assert_eq!(change.redraw, visible);
+                    assert_eq!(change.text, before != after);
+                }
+            }
+        }
+        assert_eq!(
+            icon_change(Some(&overlay), None, "browser", None),
+            IconChange::default()
+        );
+        assert_eq!(
+            icon_change(None, Some(&icons), "browser", None),
+            IconChange::default()
+        );
+        icons[1] = None;
+        overlay.switcher = Some(Default::default());
+        let switch = icon_change(Some(&overlay), Some(&icons), "browser", None);
+        assert!(switch.redraw && switch.text);
+    }
+
+    #[test]
+    fn icon_changes_preserve_the_hub_cover_placeholder() {
+        use panel::hub::{HubGrid, Role, Tile, Transport};
+        let controls = Transport {
+            playing: true,
+            previous: true,
+            next: true,
+            multiple: false,
+            position: None,
+            time_width: 0.,
+            progress: None,
+            button: 28.,
+        };
+        let grid = HubGrid::results(
+            vec![Tile::new(Role::Media(controls), "Player", "Playing")],
+            [1024., 768.],
+            1.,
+            16.,
+        )
+        .unwrap();
+        let overlay = SystemUiOverlay {
+            control_center: true,
+            items: vec!["Player".into()],
+            hub_grid: Some(std::sync::Arc::new(grid)),
+            ..Default::default()
+        };
+        let icons = [Some("cover".into())];
+        let change = icon_change(Some(&overlay), Some(&icons), "cover", None);
+        assert!(change.redraw && change.text);
+    }
+
+    #[test]
     fn filmstrip_labels_refit_on_selection_but_not_countdown_ticks() {
         use crate::backend::api::{LayoutFilmCell, LayoutFilmstrip};
         let old = SystemUiOverlay {
@@ -955,6 +1150,98 @@ mod tests {
             );
             let [cx, _, cw, _] = panel::query_clear_rect(layout.query_field.unwrap()).unwrap();
             assert_eq!(hit(cx + cw / 2.), Target::QueryClear);
+        }
+    }
+
+    #[test]
+    fn compact_search_keeps_keyboard_focus_and_exposes_only_painted_clear_targets() {
+        use crate::backend::api::{SystemUiHitTarget as Target, SystemUiQueryCursor};
+        use ui_theme::UiTheme;
+        use xbar_core::components::Interaction;
+        for (width, can_clear, theme) in [
+            (100., false, UiTheme::Glass),
+            (190., true, UiTheme::GlassDark),
+            (320., true, UiTheme::Paper),
+        ] {
+            let style = panel::ControlStyle {
+                ui: theme.palette(),
+                accent: [0.1, 0.4, 0.9, 1.],
+                opacity: 1.,
+            };
+            for scale in [1., 1.25, 1.5, 2., 4.] {
+                let mut clock = CaretClock::default();
+                let mut line = QueryLayout::default();
+                let mut previous = None;
+                for filled in [true, false] {
+                    let overlay = SystemUiOverlay {
+                        query: Some(if filled {
+                            "A".repeat(80)
+                        } else {
+                            String::new()
+                        }),
+                        query_prompt: Some("Search"),
+                        query_cursor: filled.then_some(SystemUiQueryCursor {
+                            anchor: 40,
+                            caret: 40,
+                        }),
+                        ..Default::default()
+                    };
+                    let sections: Vec<_> = rasterize(
+                        &overlay,
+                        [0., 0., width, 360.],
+                        scale,
+                        None,
+                        |_| false,
+                        &mut line,
+                    )
+                    .collect();
+                    let dims =
+                        |i: usize| (sections[i].1 as f32 / scale, sections[i].2 as f32 / scale);
+                    let sizes = panel::SectionSizes {
+                        query: (
+                            field_width(&overlay, dims(1).0, dims(TRAILING).0),
+                            dims(1).1,
+                        ),
+                        ..Default::default()
+                    };
+                    let (w, h) = panel::target_size(&sizes, width, 0.);
+                    let card = [0., 0., w, h];
+                    let layout = panel::contents(card, &sizes, 0, None, None);
+                    clock.reset_on_edit(previous.as_ref(), Some(&overlay));
+                    let field = SearchField::new(
+                        &layout,
+                        &overlay,
+                        &style,
+                        dims(1),
+                        dims(TRAILING),
+                        &line,
+                        &mut clock,
+                    );
+                    assert_eq!(field.clear, filled && can_clear, "{width} {scale}");
+                    assert!(clock.next_wakeup(std::time::Instant::now()).is_some());
+                    let [caret, y, _, height] = field.caret.as_ref().unwrap().rect;
+                    let geometry =
+                        panel::HitGeometry::new(card, &layout, 0).with_query_clear(field.clear);
+                    let hit = |x: f32| {
+                        geometry.target(x.into(), (y + height / 2.).into(), Some(&overlay), &line)
+                    };
+                    let rect = panel::query_clear_rect(layout.query_field.unwrap()).unwrap();
+                    let [cx, _, cw, _] = rect;
+                    let hover = field.clear_control(&layout, &style, Interaction::Hover);
+                    assert_eq!(
+                        hover.map(|control| control.rect),
+                        field.clear.then_some(rect)
+                    );
+                    assert_eq!(hit(cx + cw / 2.) == Target::QueryClear, field.clear);
+                    if filled {
+                        assert!(line.nearest(0.).unwrap() < line.nearest(dims(1).0).unwrap());
+                        assert_eq!(hit(caret), Target::QueryAt(40));
+                    } else {
+                        assert_eq!(hit(caret), Target::Query);
+                    }
+                    previous = Some(overlay);
+                }
+            }
         }
     }
 

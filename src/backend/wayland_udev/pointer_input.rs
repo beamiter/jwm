@@ -96,16 +96,29 @@ pub(super) fn motion(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ButtonSource<'a> {
+    Local(&'a str),
+    Desktop,
+}
+
 pub(super) fn button(
     state: &mut JwmWaylandState,
     shared: &Arc<Mutex<SharedState>>,
     toast_swallowed: &mut HashSet<u32>,
-    device: &str,
+    source: ButtonSource<'_>,
     code: u32,
     edge: ButtonState,
     time: InputTime,
 ) -> Option<BackendEvent> {
     let pressed = edge == ButtonState::Pressed;
+    if pressed || matches!(source, ButtonSource::Desktop) {
+        state.cancel_popup_click();
+    }
+    let device = match source {
+        ButtonSource::Local(name) => name,
+        ButtonSource::Desktop => desktop_input::DEVICE,
+    };
     let detail = pointer_button_detail(code);
     let (x, y, output, mods, modal, scroll_capture, on_toast_card) = {
         let s = shared.lock_safe();
@@ -223,15 +236,18 @@ pub(super) fn button(
                     time,
                 },
             );
-            pointer.button(
-                state,
-                &ButtonEvent {
-                    serial: SCOUNTER.next_serial(),
-                    time,
-                    button: code,
-                    state: edge,
-                },
-            );
+            let event = ButtonEvent {
+                serial: SCOUNTER.next_serial(),
+                time,
+                button: code,
+                state: edge,
+            };
+            match source {
+                ButtonSource::Local(name) => {
+                    state.local_pointer_button(pointer, &event, Some(name))
+                }
+                ButtonSource::Desktop => pointer.button(state, &event),
+            }
             pointer.frame(state);
         }
         // A second press in an existing client drag still goes to that
@@ -301,6 +317,7 @@ mod tests {
         server: Server,
         shared: Arc<Mutex<SharedState>>,
         app: App,
+        seat: u32,
         pointer: u32,
         toast: HashSet<u32>,
     }
@@ -317,6 +334,7 @@ mod tests {
                 server,
                 shared: Default::default(),
                 app,
+                seat,
                 pointer,
                 toast: Default::default(),
             };
@@ -337,12 +355,21 @@ mod tests {
 
         fn edge(&mut self, code: u32, edge: ButtonState, mods: Mods) -> Option<BackendEvent> {
             self.shared.lock_safe().mods_state = mods.bits();
+            self.edge_from(ButtonSource::Local("event5"), code, edge)
+        }
+
+        fn edge_from(
+            &mut self,
+            source: ButtonSource<'_>,
+            code: u32,
+            edge: ButtonState,
+        ) -> Option<BackendEvent> {
             reconcile_button_routes(&mut self.server.state, &self.shared);
             button(
                 &mut self.server.state,
                 &self.shared,
                 &mut self.toast,
-                "event5",
+                source,
                 code,
                 edge,
                 InputTime::from_millis(51),
@@ -371,6 +398,74 @@ mod tests {
                 .collect()
         }
 
+        fn button_serial(
+            &mut self,
+            source: ButtonSource<'_>,
+            code: u32,
+            state: ButtonState,
+        ) -> u32 {
+            self.edge_from(source, code, state);
+            self.server.roundtrip();
+            self.app
+                .client
+                .events()
+                .into_iter()
+                .find(|e| {
+                    e.sender == self.pointer
+                        && e.opcode == 3
+                        && e.args[2] == code
+                        && e.args[3] == u32::from(state == Pressed)
+                })
+                .expect("button reached the app")
+                .args[0]
+        }
+
+        // Send a real xdg_popup.grab and the first commit at which Smithay
+        // processes it. A denied request must get popup_done on the wire.
+        fn request_popup(&mut self, serial: u32, expected: bool) {
+            let client = &mut self.app.client;
+            let compositor = client.bind("wl_compositor", 6);
+            let shell = client.bind("xdg_wm_base", 6);
+            let positioner = client.new_id();
+            client.request(shell, 1, &[positioner]);
+            client.request(positioner, 1, &[40, 40]);
+            client.request(positioner, 2, &[0, 0, 40, 40]);
+            let surface = client.new_id();
+            client.request(compositor, 0, &[surface]);
+            let xdg = client.new_id();
+            client.request(shell, 2, &[xdg, surface]);
+            let popup = client.new_id();
+            client.request(xdg, 2, &[popup, self.app.xdg, positioner]);
+            client.request(popup, 1, &[self.seat, serial]);
+            client.request(surface, 6, &[]);
+            self.server.roundtrip();
+            let events = client.events();
+            assert!(!events.iter().any(|e| e.sender == 1 && e.opcode == 0));
+            assert_eq!(
+                events.iter().any(|e| e.sender == popup && e.opcode == 1),
+                !expected
+            );
+            assert_eq!(
+                self.server.state.popup_grab_toplevel,
+                expected.then_some(self.app.window)
+            );
+            assert_eq!(
+                self.server.state.seat.get_keyboard().unwrap().is_grabbed(),
+                expected
+            );
+            client.request(popup, 0, &[]);
+            client.request(xdg, 0, &[]);
+            client.request(surface, 0, &[]);
+            client.request(positioner, 0, &[]);
+            self.server.roundtrip();
+            assert!(
+                !client
+                    .events()
+                    .iter()
+                    .any(|e| e.sender == 1 && e.opcode == 0)
+            );
+        }
+
         fn lock_pointer(&mut self, lifetime: u32) -> u32 {
             let manager = self.app.client.bind("zwp_pointer_constraints_v1", 1);
             let locked = self.app.client.new_id();
@@ -391,6 +486,108 @@ mod tests {
                 .filter(|e| e.sender == locked)
                 .map(|e| e.opcode)
                 .collect()
+        }
+    }
+
+    #[test]
+    fn popup_click_on_release_is_one_use_and_does_not_recreate_a_pointer_grab() {
+        for code in [272, 273] {
+            let mut seat = Seat::new();
+            seat.server.state.focus_policy_window(Some(seat.app.window));
+            let device = ButtonSource::Local("event5");
+            let down = seat.button_serial(device, code, Pressed);
+            let up = seat.button_serial(device, code, Released);
+            let pointer = seat.server.state.seat.get_pointer().unwrap();
+            assert!(!pointer.has_grab(down.into()));
+            seat.request_popup(down, true);
+            assert!(!pointer.is_grabbed());
+            seat.request_popup(down, false);
+            seat.request_popup(up, false);
+        }
+    }
+
+    #[test]
+    fn popup_click_cannot_reuse_press_time_grabs_or_interrupted_input() {
+        let local = ButtonSource::Local("event5");
+        for code in [272, 273] {
+            for case in [
+                "held",
+                "focus",
+                "drag",
+                "intervening",
+                "desktop",
+                "mixed",
+                "chord",
+                "epoch",
+                "overlay",
+                "hidden",
+            ] {
+                let mut seat = Seat::new();
+                seat.server.state.focus_policy_window(Some(seat.app.window));
+                let device = if case == "desktop" {
+                    ButtonSource::Desktop
+                } else {
+                    local
+                };
+                let down = seat.button_serial(device, code, Pressed);
+                match case {
+                    "held" => seat.request_popup(down, true),
+                    "chord" => {
+                        let other = if code == 272 { 273 } else { 272 };
+                        seat.button_serial(device, other, Pressed);
+                        seat.button_serial(device, other, Released);
+                    }
+                    "drag" => {
+                        seat.move_to(45., 35.);
+                        seat.move_to(10., 10.);
+                    }
+                    _ => {}
+                }
+                let release = if case == "mixed" {
+                    ButtonSource::Local("event6")
+                } else {
+                    device
+                };
+                seat.button_serial(release, code, Released);
+                match case {
+                    "focus" => {
+                        seat.server.state.focus_policy_window(None);
+                        seat.server.state.focus_policy_window(Some(seat.app.window));
+                    }
+                    "intervening" => {
+                        seat.button_serial(local, 272, Pressed);
+                        seat.button_serial(local, 272, Released);
+                    }
+                    "epoch" => seat.server.state.reset_vt_keyboard_delivery(false),
+                    "hidden" => {
+                        for mapped in [false, true] {
+                            seat.server
+                                .state
+                                .set_manager_window_mapped(seat.app.window, mapped);
+                        }
+                    }
+                    "overlay" => {
+                        for active in [true, false] {
+                            seat.shared.lock_safe().system_ui_grab_active = active;
+                            reconcile_button_routes(&mut seat.server.state, &seat.shared);
+                        }
+                    }
+                    _ => {}
+                }
+                seat.request_popup(down, false);
+            }
+        }
+    }
+
+    #[test]
+    fn completed_middle_and_side_clicks_do_not_start_menus() {
+        for code in [274, 275, 276] {
+            let mut seat = Seat::new();
+            seat.server.state.focus_policy_window(Some(seat.app.window));
+            let device = ButtonSource::Local("event5");
+            let down = seat.button_serial(device, code, Pressed);
+            seat.button_serial(device, code, Released);
+            seat.request_popup(down, false);
         }
     }
 

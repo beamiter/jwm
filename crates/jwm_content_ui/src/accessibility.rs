@@ -84,11 +84,27 @@ pub fn set_text(widget: &impl IsA<gtk::Widget>, label: &str, description: Option
 /// Mark a selectable control (such as an active tab button) as selected in
 /// GTK 4.0+ AT-SPI trees without requiring the GTK 4.10 wrapper API.
 pub fn set_selected(widget: &impl IsA<gtk::Widget>, selected: bool) {
+    // GTK encodes optional booleans as gint: -1 undefined, 0 false, 1 true.
+    set_state(
+        widget,
+        ffi::GTK_ACCESSIBLE_STATE_SELECTED,
+        i32::from(selected).to_value(),
+    );
+}
+
+/// Announce whether this region is still computing its displayed contents.
+/// Busy uses a regular gboolean, unlike GTK's optional Selected state.
+pub fn set_busy(widget: &impl IsA<gtk::Widget>, busy: bool) {
+    set_state(widget, ffi::GTK_ACCESSIBLE_STATE_BUSY, busy.to_value());
+}
+
+fn set_state(
+    widget: &impl IsA<gtk::Widget>,
+    mut state: ffi::GtkAccessibleState,
+    value: glib::Value,
+) {
     use glib::translate::ToGlibPtr;
 
-    let mut state = ffi::GTK_ACCESSIBLE_STATE_SELECTED;
-    // GTK encodes optional booleans as gint: -1 undefined, 0 false, 1 true.
-    let value = i32::from(selected).to_value();
     // SAFETY: widget implements GtkAccessible and stays live. Both arrays
     // have exactly one valid value; GTK borrows them for the call only.
     unsafe {

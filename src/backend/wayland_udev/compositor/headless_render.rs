@@ -1233,6 +1233,16 @@ fn x11_shaders() -> Vec<(&'static str, Stage, &'static str)> {
     vec![
         ("VERTEX_SHADER", V, s::VERTEX_SHADER),
         ("FRAGMENT_SHADER", F, s::FRAGMENT_SHADER),
+        (
+            "FILTERED_PREVIEW_FRAGMENT_SHADER",
+            F,
+            s::FILTERED_PREVIEW_FRAGMENT_SHADER,
+        ),
+        (
+            "FILTERED_HUD_TEXT_FRAGMENT_SHADER",
+            F,
+            s::FILTERED_HUD_TEXT_FRAGMENT_SHADER,
+        ),
         ("SHADOW_VERTEX_SHADER", V, s::SHADOW_VERTEX_SHADER),
         ("SHADOW_FRAGMENT_SHADER", F, s::SHADOW_FRAGMENT_SHADER),
         ("BLUR_DOWN_VERTEX", V, s::BLUR_DOWN_VERTEX),
@@ -9006,7 +9016,7 @@ fn x11_hdr_pass_does_not_dim_an_sdr_desktop() {
     )
     .unwrap_or_else(|log| panic!("{what}: postprocess must link:\n{log}"));
 
-    let sample = |input: [u8; 4], hdr: bool, tone_mapping: i32| -> [u8; 4] {
+    let sample = |input: [u8; 4], hdr: bool, tone_mapping: i32, mode: i32| -> [u8; 4] {
         render_quad(gl, prog, input, W, H, |gl| unsafe {
             let u = |n: &str| gl.get_uniform_location(prog, n);
             gl.uniform_matrix_4_f32_slice(
@@ -9026,7 +9036,7 @@ fn x11_hdr_pass_does_not_dim_an_sdr_desktop() {
             gl.uniform_2_f32(u("u_magnifier_center").as_ref(), 0.5, 0.5);
             gl.uniform_1_f32(u("u_magnifier_radius").as_ref(), 0.0);
             gl.uniform_1_f32(u("u_magnifier_zoom").as_ref(), 1.0);
-            gl.uniform_1_i32(u("u_colorblind_mode").as_ref(), 0);
+            gl.uniform_1_i32(u("u_colorblind_mode").as_ref(), mode);
             gl.uniform_1_i32(u("u_hdr_enabled").as_ref(), i32::from(hdr));
             gl.uniform_1_f32(u("u_hdr_peak_nits").as_ref(), 400.0);
             gl.uniform_1_i32(u("u_tone_mapping_method").as_ref(), tone_mapping);
@@ -9042,15 +9052,38 @@ fn x11_hdr_pass_does_not_dim_an_sdr_desktop() {
         [128, 128, 128, 255],
         [255, 255, 255, 255],
     ] {
-        let off = sample(input, false, 0);
+        let off = sample(input, false, 0, 0);
         assert_pixel(off, input, 2, "hdr off is a passthrough");
         // Tolerance covers the pow(2.2)/pow(1/2.2) round trip at 8 bits.
-        assert_pixel(sample(input, true, 0), off, 3, "hdr on, no tone curve");
+        assert_pixel(sample(input, true, 0, 0), off, 3, "hdr on, no tone curve");
+        for mode in 1..=3 {
+            assert_pixel(
+                sample(input, false, 0, mode),
+                off,
+                1,
+                "neutral color correction",
+            );
+        }
+    }
+
+    // Pin the desktop's full LMS projection against the same swatch
+    // as the modal foreground's reduced transform.
+    for (mode, expected) in [
+        (1, [212, 65, 102, 255]),
+        (2, [212, 112, 117, 255]),
+        (3, [212, 43, 0, 255]),
+    ] {
+        assert_pixel(
+            sample([212, 42, 18, 255], false, 0, mode),
+            expected,
+            1,
+            "desktop color correction",
+        );
     }
 
     // With a tone curve the midtones may move, but white must stay white:
     // an SDR desktop's peak is the display's peak.
-    let white = sample([255, 255, 255, 255], true, 2);
+    let white = sample([255, 255, 255, 255], true, 2, 0);
     assert!(
         white[0] >= 250,
         "{what}: ACES crushed white to {white:?}, the screen would read as grey"
@@ -10104,6 +10137,8 @@ fn wayland_smart_borders_ring_focused_and_unfocused_windows() {
 /// completes after warm-up + target frames, and reports this GL context.
 #[test]
 fn wayland_benchmark_samples_rendered_frames_to_completion() {
+    use smithay::backend::renderer::gles::ffi;
+
     let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
         eprintln!("headless GL unavailable - skipping Wayland benchmark test");
         return;
@@ -10119,6 +10154,12 @@ fn wayland_benchmark_samples_rendered_frames_to_completion() {
             !compositor.benchmark_start(0, 0),
             "an empty request is refused"
         );
+        // A declined benchmark still has a live renderer. The recorder must
+        // be able to identify it before any frames have been sampled.
+        let live_system = compositor.benchmark_system();
+        assert_eq!(live_system.gpu, super::gl_string(&gl, ffi::RENDERER));
+        assert_eq!(live_system.driver, super::gl_string(&gl, ffi::VERSION));
+        assert!(!live_system.driver.is_empty());
         compositor.pointer_latency.pending = Some(std::time::Instant::now());
         assert!(compositor.benchmark_start(3, 2));
         assert!(compositor.pointer_latency.pending.is_none());
@@ -10149,6 +10190,7 @@ fn wayland_benchmark_samples_rendered_frames_to_completion() {
         assert_eq!(metrics.input_latency_samples, 3);
         assert!(metrics.input_latency_avg_ms > 0.0);
         assert!(report["frame_time"]["avg_ms"].as_f64().unwrap() > 0.0);
+        assert_eq!(report["system"], serde_json::json!(live_system));
         assert_eq!(report["system"]["resolution"], "64x48");
         assert!(
             !report["system"]["gpu"].as_str().unwrap().is_empty(),
@@ -11692,6 +11734,157 @@ fn wayland_fractional_list_moves_pixels_inside_its_viewport_only() {
             compositor
                 .release_gpu_resources(&gl, super::CompositorOutputTextureOwnership::RawCompositor)
         );
+    }
+}
+
+/// Sample an actual theme swatch. The lens must not move a clickable card or
+/// leave its original colour over the filtered desktop. The dedicated capture
+/// view on a deferred route must agree with the sRGB scanout.
+#[test]
+fn wayland_modal_color_filters_reach_both_scanout_and_capture() {
+    use crate::backend::api::{SystemUiOverlay, SystemUiThemeSwatch, SystemUiViewport};
+    use crate::backend::compositor_common::system_ui_panel as panel;
+    use crate::backend::wayland_udev::color_pipeline::{
+        IDENTITY_CTM, OutputColorRegion, OutputToneMapPlan, TransferKind,
+    };
+    let Some(_headless) = HeadlessGl::new(GlApi::Gles3) else {
+        return;
+    };
+    let gl = smithay::backend::renderer::gles::ffi::Gles2::load_with(|symbol| {
+        egl::get_proc_address(symbol) as *const c_void
+    });
+    const W: i32 = 640;
+    const H: i32 = 400;
+    let region = OutputColorRegion {
+        rect: [0, 0, W, H],
+        output_tf: TransferKind::Srgb,
+        working_to_output_row_major: IDENTITY_CTM,
+        tone_map: OutputToneMapPlan::IDENTITY,
+    };
+    for linear in [false, true] {
+        unsafe {
+            let mut c = super::WaylandCompositor::new(&gl, W as u32, H as u32, false).unwrap();
+            c.scene_linear_requested = linear;
+            c.sync_scene_linear_target(&gl);
+            // Even a translucent window must leave the composed lens opaque.
+            let pixels = [12u8, 31, 56, 96].repeat((W * H) as usize);
+            let tex = create_element_texture(&gl, W, H, &pixels);
+            insert_opaque_test_window(&mut c, 1, tex, W as u32, H as u32);
+            c.windows.get_mut(&1).unwrap().has_alpha = true;
+            let scene = [(1u64, 0, 0, W as u32, H as u32)];
+            let swatch = |row, color| SystemUiThemeSwatch {
+                row,
+                label_width: 46,
+                surface: color,
+                accent: color,
+                ink: color,
+                is_current: false,
+                is_glass: false,
+            };
+            c.set_system_ui(Some(SystemUiOverlay {
+                title: "Themes".into(),
+                items: vec!["Vivid".into(), "Ember".into(), "Neutral".into()],
+                theme_swatches: vec![
+                    swatch(0, [1., 0., 1., 1.]),
+                    swatch(1, [212. / 255., 42. / 255., 18. / 255., 1.]),
+                    swatch(2, [128. / 255., 128. / 255., 128. / 255., 1.]),
+                ],
+                viewport: SystemUiViewport::fullscreen(W, H),
+                ..Default::default()
+            }));
+            let draw = |c: &mut super::WaylandCompositor| {
+                c.force_full_redraw();
+                let regions = linear.then_some(std::slice::from_ref(&region));
+                let safe = c.linear_tail_status().linear_tail_safe();
+                assert_eq!(safe, linear);
+                assert!(c.render_frame(&gl, &scene, Some(1), safe, false, false, regions, true));
+                assert_eq!(
+                    matches!(
+                        c.capture_view(),
+                        super::CompositorCaptureView::Dedicated { .. }
+                    ),
+                    linear
+                );
+            };
+            draw(&mut c);
+            // Settle the spring at the measured card size before sampling.
+            let dims = |slot: usize| {
+                let (_, w, h) = c.sysui_textures[slot].unwrap();
+                (w as f32, h as f32)
+            };
+            let sizes = panel::SectionSizes {
+                title: dims(0),
+                items: dims(2),
+                ..Default::default()
+            };
+            let (width, height) = panel::target_size(&sizes, W as f32, 0.);
+            c.system_ui_island
+                .advance_with_motion(std::time::Instant::now(), width, height, false);
+            draw(&mut c);
+            let frame = read_fbo_frame(&gl, c.output_fbo, W, H);
+            // The linear route may round anti-aliased edges differently.
+            // Require an interior pixel with the requested source colour.
+            let solid = |rgb: [u8; 4]| {
+                let hit = |x, y| frame_pixel(&frame, W as usize, H as usize, x, y) == rgb;
+                (2..H as usize - 2)
+                    .find_map(|y| {
+                        (2..W as usize - 2).find_map(|x| {
+                            (hit(x, y)
+                                && (y - 2..=y + 2).all(|v| (x - 2..=x + 2).all(|u| hit(u, v))))
+                            .then_some((x, y))
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("missing swatch {rgb:?}"))
+            };
+            let vivid = solid([255, 0, 255, 255]);
+            let ember = solid([212, 42, 18, 255]);
+            let (gx, gy) = solid([128, 128, 128, 255]);
+            for (mode, lens, invert, grayscale, expected) in [
+                ("", true, true, false, [0, 255, 0, 255]),
+                ("", true, false, true, [73, 73, 73, 255]),
+                ("", true, true, true, [182, 182, 182, 255]),
+                ("", true, false, false, [255, 0, 255, 255]),
+                ("deuteranopia", false, false, false, [212, 65, 102, 255]),
+                ("protanopia", false, false, false, [212, 112, 117, 255]),
+                ("tritanopia", false, false, false, [212, 43, 0, 255]),
+                ("deuteranopia", true, false, false, [212, 65, 102, 255]),
+                ("protanopia", true, false, false, [212, 112, 117, 255]),
+                ("tritanopia", true, false, false, [212, 43, 0, 255]),
+                ("deuteranopia", true, true, false, [43, 190, 153, 255]),
+                ("protanopia", true, false, true, [133, 133, 133, 255]),
+                ("tritanopia", true, true, true, [179, 179, 179, 255]),
+                ("", false, false, false, [255, 0, 255, 255]),
+            ] {
+                let (x, y) = if mode.is_empty() { vivid } else { ember };
+                c.set_mouse_position(x as f32 - 18., y as f32);
+                c.set_magnifier(lens);
+                c.set_colorblind_mode(mode);
+                c.set_invert_colors(invert);
+                c.set_grayscale(grayscale);
+                draw(&mut c);
+                for fbo in [c.output_fbo, c.capture_readback_fbo().unwrap()] {
+                    let frame = read_fbo_frame(&gl, fbo, W, H);
+                    assert!(frame.chunks_exact(4).all(|p| p[3] == 255));
+                    assert_pixel(
+                        frame_pixel(&frame, W as usize, H as usize, x, y),
+                        expected,
+                        2,
+                        "accessible theme swatch",
+                    );
+                    let gray = if invert { 127 } else { 128 };
+                    assert_pixel(
+                        frame_pixel(&frame, W as usize, H as usize, gx, gy),
+                        [gray, gray, gray, 255],
+                        1,
+                        "neutral theme swatch",
+                    );
+                }
+            }
+            assert!(c.release_gpu_resources(
+                &gl,
+                super::CompositorOutputTextureOwnership::RawCompositor
+            ));
+        }
     }
 }
 

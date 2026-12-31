@@ -360,6 +360,12 @@ macro_rules! delegate_compositor_capabilities {
                     .map(|compositor| compositor.get_metrics())
             }
 
+            fn compositor_benchmark_system(
+                &self,
+            ) -> Option<crate::backend::compositor_common::benchmark::SystemInfo> {
+                self.compositor.as_ref().map(|c| c.benchmark_system())
+            }
+
             fn compositor_blur_status(&self) -> Option<crate::backend::api::BlurStatus> {
                 self.compositor
                     .as_ref()

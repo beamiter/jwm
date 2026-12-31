@@ -5,7 +5,7 @@ use crate::{
     remote_location::{RemoteEntry, RemoteEntryKind, RemoteLocation},
     remote_workspace::Workspace,
     row_model::FileRowModel,
-    selection,
+    selection::{self, PrimarySelectionExt},
 };
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -497,9 +497,9 @@ pub(super) fn install(
 ) {
     let action = gio::SimpleAction::new("item-properties", None);
     let read = Rc::new(RefCell::new(None));
-    selection.connect_selection_changed({
+    selection.connect_selected_notify({
         let read = read.clone();
-        move |_, _, _| cancel_read(&read)
+        move |_| cancel_read(&read)
     });
     window.connect_destroy({
         let read = read.clone();

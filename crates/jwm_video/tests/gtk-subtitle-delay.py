@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from chooser_entry import paste_exact_fixture
+from chooser_entry import focused_location, paste_exact_fixture
 from subtitle_pixel_region import fixture_filter, screenshot_clock, subtitle_pixels
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -42,7 +42,9 @@ if not args.private_bus_child:
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         raise SystemExit(result)
 
+import gi
 import pyatspi
+gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gio, GLib, GdkPixbuf
 with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     root=Path(temporary);runtime=root/"runtime";runtime.mkdir(mode=0o700)
@@ -50,7 +52,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     for name in ("PULSE_SERVER","WAYLAND_DISPLAY","WAYLAND_SOCKET"):env.pop(name,None)
     video=root/"fixture.mp4";cue=root/"cue.srt";cue.write_text("1\n00:00:02,000 --> 00:00:03,000\nTIMING MARKER\n\n")
     subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i",fixture_filter(),"-t","8","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",str(video)],check=True)
-    log=(root/"video.log").open("w+");process=subprocess.Popen([str(args.binary),"--",str(video)],env=env,stdout=log,stderr=log)
+    # Queue the same path twice so a pathname lookup cannot pass the
+    # stale-chooser check on its own.
+    log=(root/"video.log").open("w+");process=subprocess.Popen([str(args.binary),"--",str(video),str(video)],env=env,stdout=log,stderr=log)
     bus=Gio.bus_get_sync(Gio.BusType.SESSION,None);destination="org.mpris.MediaPlayer2.jwm_video";path="/org/mpris/MediaPlayer2";interface="org.mpris.MediaPlayer2.Player"
     def call(iface,method,parameters=None):return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
     def value(name):return call("org.freedesktop.DBus.Properties","Get",GLib.Variant("(ss)",(interface,name))).get_child_value(0).get_variant()
@@ -93,10 +97,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         def location():
             for node in nodes():
                 try:
-                    state=node.getState()
-                    if (state.contains(pyatspi.STATE_FOCUSED)
-                        and state.contains(pyatspi.STATE_EDITABLE)
-                        and state.contains(pyatspi.STATE_SHOWING)
+                    if (focused_location(node, pyatspi, dialog)
                         and shows_under(node,"Load subtitles")):
                         return node
                 except (GLib.Error,NotImplementedError):
@@ -128,8 +129,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
             return (selected,output) if selected and output else None
         selected,output=wait(details,timeout=3)
         print(f"NATIVE_SUBTITLE_FAILURE {selected}; negotiated={output}",flush=True)
+    def track_id():return value("Metadata").lookup_value("mpris:trackid",None).unpack()
     def seek(seconds):
-        track=value("Metadata").lookup_value("mpris:trackid",None).unpack();call(interface,"SetPosition",GLib.Variant("(ox)",(track,int(seconds*1_000_000))))
+        call(interface,"SetPosition",GLib.Variant("(ox)",(track_id(),int(seconds*1_000_000))))
         wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused");time.sleep(.12)
     def capture(name, expected_frame="in-cue", *, since=None):
         main=wait(lambda:windows("^JWM Video$"))[0]
@@ -157,6 +159,28 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         # gate. The default 960x640 window left only a 507x283 video area.
         main=wait(lambda:windows("^JWM Video$"))[0]
         subprocess.run(["xdotool","windowsize","--sync",main,"1440","960"],check=True,timeout=5)
+        seek(2.4)
+        plain=capture("plain")
+        first=track_id()
+        assert value("CanGoNext").unpack()
+        click("Load subtitles…")
+        dialog=wait(lambda:windows("^Load subtitles$"))[0]
+        assert int(subprocess.check_output(["xdotool","getwindowpid",dialog],timeout=3))==process.pid
+        call(interface,"Next")
+        wait(lambda:track_id()!=first and value("PlaybackStatus").unpack()=="Playing")
+        second=track_id()
+        assert value("Metadata").lookup_value("xesam:url",None).unpack()==video.as_uri()
+        call(interface,"Pause")
+        wait(lambda:value("PlaybackStatus").unpack()=="Paused" and value("CanSeek").unpack())
+        assert windows("^Load subtitles$")==[dialog]
+        file_dialog("^Load subtitles$",cue)
+        wait(lambda:value("CanSeek").unpack() and value("PlaybackStatus").unpack()=="Paused")
+        time.sleep(.2)
+        seek(2.4)
+        stale=capture("stale")
+        assert track_id()==second and abs(stale-plain)<=10,(first,second,plain,stale)
+        wait(lambda:any(n.name=="Video changed. Choose subtitles for the current video." for n in nodes()))
+        print("PASS previous subtitle chooser cannot affect the next occurrence of the same file")
         click("Load subtitles…");file_dialog("^Load subtitles$",cue)
         delay=wait(lambda:next((n for n in nodes() if n.getRoleName()=="spin button" and n.queryValue().minimumValue==-60. and n.getState().contains(pyatspi.STATE_SENSITIVE)),None))
         wait(lambda:value("CanSeek").unpack() and value("PlaybackStatus").unpack()=="Paused")
@@ -172,6 +196,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         assert pending_text=="-",f"status refresh overwrote an uncommitted signed edit: {pending_text!r}"
         subprocess.run(["xdotool","key","ctrl+a"],check=True);subprocess.run(["xdotool","type","--clearmodifiers","0"],check=True);subprocess.run(["xdotool","key","Return"],check=True)
         baseline=capture("base")
+        assert track_id()==second and baseline-plain>=20,(second,baseline,plain)
         delay.queryValue().currentValue=.8;wait(lambda:abs(delay.queryValue().currentValue-.8)<.001);time.sleep(.15)
         later=capture("later");assert baseline-later>=20,(baseline,later)
         main=wait(lambda:windows("^JWM Video$"))[0];subprocess.run(["xdotool","windowfocus","--sync",main,"key","ctrl+k"],check=True);dialog=wait(lambda:windows("^Command palette$"))[0]
@@ -219,7 +244,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     finally:
         if args.evidence_dir is not None:
             args.evidence_dir.mkdir(parents=True,exist_ok=True)
-            for stage in ("base","later","reset","reset-followup","before-earlier","earlier"):
+            for stage in ("plain","stale","base","later","reset","reset-followup","before-earlier","earlier"):
                 image=root/(stage+".png")
                 if image.is_file():
                     shutil.copyfile(image,args.evidence_dir/image.name)

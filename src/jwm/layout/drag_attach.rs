@@ -1022,16 +1022,16 @@ impl Jwm {
                     .unwrap_or(1.0);
                 self.attach_dragged_client(backend, drag_key, mon_key, |_| None);
                 if let Some(state) = self.scrolling_state_for_monitor_mut_or_default(mon_key) {
-                    state.ensure_column_metadata();
-                    for col in &mut state.columns {
-                        col.retain(|&k| k != drag_key);
+                    for col in (0..state.columns.len()).rev() {
+                        for row in (0..state.columns[col].len()).rev() {
+                            if state.columns[col][row] == drag_key {
+                                state.take_tile(col, row);
+                            }
+                        }
                     }
                     state.retain_non_empty_columns();
                     let index = column_index.min(state.columns.len());
-                    state.columns.insert(index, vec![drag_key]);
-                    state.column_width_factors.insert(index, width_factor);
-                    state.focused_clients.insert(index, Some(drag_key));
-                    state.focused_column = Some(index);
+                    state.insert_column(index, drag_key, width_factor);
                     self.arrange(backend, Some(mon_key));
                 }
             }

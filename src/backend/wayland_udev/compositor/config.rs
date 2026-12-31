@@ -443,7 +443,15 @@ impl WaylandCompositor {
         // decode when the player replaces its path without changing the title.
         let cover_changed = overlay.as_ref().is_some_and(|ui| ui.hub().is_some())
             && self.system_ui_row_icons != next_icons;
-        self.sysui_text_dirty |= cover_changed;
+        if !self.sysui_text_dirty {
+            self.sysui_text_dirty = cover_changed
+                || crate::backend::compositor_common::panel_text::icon_band_changes_text(
+                    overlay.as_ref(),
+                    self.system_ui_row_icons.as_deref(),
+                    next_icons.as_deref(),
+                    |path| self.system_ui_row_icon_cache.get(path).is_some(),
+                );
+        }
         if overlay.is_none() || identity_changed || cover_changed {
             self.retired_system_ui_row_icons.extend(
                 self.system_ui_row_icon_cache
@@ -459,9 +467,8 @@ impl WaylandCompositor {
             self.sysui_text_dirty = true;
             self.system_ui_hit_geometry = None;
         }
-        if let Some(icons) = self.system_ui_row_icons.as_deref() {
-            self.system_ui_row_icon_cache.sync(icons);
-        }
+        self.system_ui_row_icon_cache
+            .sync(self.system_ui_row_icons.as_deref().unwrap_or_default());
         // The wallpaper picker's side preview follows the payload's path.
         // Latest wins: a new highlight supersedes the in-flight decode (a
         // superseded worker still waiting for a decode permit leaves at once,

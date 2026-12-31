@@ -5,7 +5,7 @@ use super::{
     remote_sources::search as remote_search,
     source_browser::catalog::{self, FileCategory, SourceFile},
 };
-use crate::remote_location::RemoteLocation;
+use crate::{local_cancellation::LocalCancellation, remote_location::RemoteLocation};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, open_indexed_preview, validate_indexed_regular};
 use jwm_knowledge::store::{AssetLabel, RemoteMark, Root, SourceMark, SpaceId, Store};
@@ -168,6 +168,18 @@ pub(super) struct Request {
     pub sort: Sort,
     pub mark: MarkFilter,
     pub browse: Browse,
+}
+
+impl Request {
+    pub(super) fn validate_input(&self) -> Result<(), &'static str> {
+        if self.query.len() > 4096 || !KINDS.iter().any(|(kind, _)| *kind == self.kind) {
+            return Err("统一检索条件无效。");
+        }
+        if self.mode == Mode::Content && self.query.trim().is_empty() {
+            return Err("请输入正文关键词。");
+        }
+        Ok(())
+    }
 }
 
 impl Default for Request {
@@ -599,12 +611,7 @@ pub(super) async fn scan_with_progress(
     cache: &Cache,
     mut progress: impl FnMut(Outcome, usize),
 ) -> Result<Outcome, String> {
-    if request.query.len() > 4096 || !KINDS.iter().any(|(kind, _)| *kind == request.kind) {
-        return Err("统一检索条件无效。".into());
-    }
-    if request.mode == Mode::Content && request.query.trim().is_empty() {
-        return Err("请输入正文关键词。".into());
-    }
+    request.validate_input()?;
     let mut outcome = Outcome::default();
     let source_list = sources(space).await?;
     if !request.browse.validate(&source_list) {
@@ -743,7 +750,7 @@ impl ScanContext<'_> {
                 let root = root.clone();
                 let request = request.clone();
                 let cancellation = LocalCancellation::new(cancel);
-                let local = cancellation.local.clone();
+                let local = cancellation.token();
                 let result = glib::future_with_timeout(
                     remaining,
                     gio::spawn_blocking(move || scan_local(space, root, request, &local)),
@@ -1169,12 +1176,6 @@ async fn remote_content_result(
     Ok((hits, coverage))
 }
 
-struct LocalCancellation {
-    caller: gio::Cancellable,
-    handler: Option<gio::CancelledHandlerId>,
-    local: Cancellation,
-}
-
 struct RemoteCancellation {
     caller: gio::Cancellable,
     child: gio::Cancellable,
@@ -1200,31 +1201,6 @@ impl RemoteCancellation {
 impl Drop for RemoteCancellation {
     fn drop(&mut self) {
         self.child.cancel();
-        if let Some(handler) = self.handler.take() {
-            self.caller.disconnect_cancelled(handler);
-        }
-    }
-}
-
-impl LocalCancellation {
-    fn new(caller: &gio::Cancellable) -> Self {
-        let local = Cancellation::default();
-        if caller.is_cancelled() {
-            local.cancel();
-        }
-        let watcher = local.clone();
-        let handler = caller.connect_cancelled(move |_| watcher.cancel());
-        Self {
-            caller: caller.clone(),
-            handler,
-            local,
-        }
-    }
-}
-
-impl Drop for LocalCancellation {
-    fn drop(&mut self) {
-        self.local.cancel();
         if let Some(handler) = self.handler.take() {
             self.caller.disconnect_cancelled(handler);
         }

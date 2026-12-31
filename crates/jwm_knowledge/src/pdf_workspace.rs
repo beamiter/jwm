@@ -285,20 +285,50 @@ pub fn read_page(
         Some(opened),
         cancel,
         |store, pdf| {
+            let layout = pdf.layout(page, &|| cancel.check().is_err())?;
+            pdf.open_page(store, opened, layout, render_dimension, cancel)
+        },
+    )
+}
+
+/// Searches the other pages of the displayed revision once, in reading or
+/// reverse order, wrapping at the document boundary. The caller has already
+/// checked the displayed page. Only the chosen page needs a rendering.
+/// A changed revision, cancellation or an unreadable page is not a miss.
+pub fn find_other_page<T>(
+    store: &mut Store,
+    displayed: &OpenPdfPage,
+    backwards: bool,
+    render_dimension: u32,
+    cancel: &Cancellation,
+    mut choose: impl FnMut(&str) -> Option<T>,
+) -> Result<Option<(OpenPdfPage, T)>> {
+    let opened = displayed.document();
+    with_saved(
+        store,
+        opened.space,
+        opened.document_id(),
+        Some(opened),
+        cancel,
+        |store, pdf| {
             let cancelled = || cancel.check().is_err();
-            let layout = pdf.labeled_layout(page, &cancelled)?;
-            let rendered = pdf.rendered(&layout, render_dimension, &cancelled)?;
-            let document = pdf.publish(store, opened.space, opened.document_id(), cancel)?;
-            if document.version() != opened.version() {
-                return Err(PdfWorkspaceError::Unavailable(
-                    SourceUnavailable::Unverified,
-                ));
+            let count = opened.page_count();
+            let mut page = displayed.page_number();
+            for _ in 1..count {
+                page = match (backwards, page) {
+                    (true, 1) => count,
+                    (true, n) => n - 1,
+                    (false, n) if n == count => 1,
+                    (false, n) => n + 1,
+                };
+                let layout = pdf.layout(page, &cancelled)?;
+                if let Some(hit) = choose(&layout.text) {
+                    let page = pdf.open_page(store, opened, layout, render_dimension, cancel)?;
+                    return Ok(Some((page, hit)));
+                }
             }
-            Ok(OpenPdfPage {
-                document,
-                layout,
-                rendered,
-            })
+            pdf.pinned.verify(cancel)?;
+            Ok(None)
         },
     )
 }
@@ -560,6 +590,30 @@ impl<'a> VerifiedPdf<'a> {
         let version = store.register_document_version(space, document, self.observation())?;
         self.pinned.verify(cancel)?;
         Ok(self.opened(space, document.to_owned(), version))
+    }
+
+    fn open_page(
+        &self,
+        store: &mut Store,
+        opened: &OpenPdf,
+        mut layout: PageLayout,
+        render_dimension: u32,
+        cancel: &Cancellation,
+    ) -> Result<OpenPdfPage> {
+        let cancelled = || cancel.check().is_err();
+        layout.display_label = self.pdf.page_label(layout.page, &cancelled)?;
+        let rendered = self.rendered(&layout, render_dimension, &cancelled)?;
+        let document = self.publish(store, opened.space, opened.document_id(), cancel)?;
+        if document.version() != opened.version() {
+            return Err(PdfWorkspaceError::Unavailable(
+                SourceUnavailable::Unverified,
+            ));
+        }
+        Ok(OpenPdfPage {
+            document,
+            layout,
+            rendered,
+        })
     }
 
     fn layout(&self, page: u32, cancelled: &impl Fn() -> bool) -> Result<PageLayout> {
@@ -896,6 +950,34 @@ mod tests {
         let scanned = read_page(&mut store, &opened, 3, 320, &cancel).unwrap();
         assert!(scanned.text().is_empty());
         assert!(!scanned.rendered().png.is_empty());
+
+        let (found, at) = find_other_page(&mut store, &rotated, false, 320, &cancel, |text| {
+            text.find("Café")
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.page_number(), 1);
+        assert_eq!(found.document().version(), opened.version());
+        assert_eq!(found.text(), first.text());
+        assert_eq!(found.words(), first.words());
+        assert!(found.text()[at..].starts_with("Café"));
+        let mut seen = Vec::new();
+        let hit = find_other_page(&mut store, &first, true, 320, &cancel, |text| {
+            seen.push(text.to_owned());
+            None::<()>
+        })
+        .unwrap();
+        assert!(hit.is_none());
+        assert_eq!(seen, [scanned.text(), rotated.text()]);
+        let cancelled = Cancellation::default();
+        let mut visits = 0;
+        let interrupted = find_other_page(&mut store, &first, true, 320, &cancelled, |_| {
+            visits += 1;
+            cancelled.cancel();
+            None::<()>
+        });
+        assert!(interrupted.is_err());
+        assert_eq!(visits, 1);
         assert!(matches!(
             capture_selection(
                 &mut store,
@@ -947,6 +1029,14 @@ mod tests {
             .unwrap();
         assert!(matches!(
             read_page(&mut store, &opened, 1, 320, &cancel),
+            Err(PdfWorkspaceError::Unavailable(
+                SourceUnavailable::Unverified
+            ))
+        ));
+        assert!(matches!(
+            find_other_page(&mut store, &first, false, 320, &cancel, |_| -> Option<()> {
+                panic!("changed PDF must not be searched")
+            }),
             Err(PdfWorkspaceError::Unavailable(
                 SourceUnavailable::Unverified
             ))

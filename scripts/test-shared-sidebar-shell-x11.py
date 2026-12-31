@@ -27,10 +27,12 @@ import subprocess
 import tempfile
 import time
 from fixtures import frame_feedback_probe, dock_configure_check
+from fixtures.shared_shell_agents import AgentHeader
 from fixtures.shell_screenshots import pixel_data, screenshot_path
-from fixtures.status_bar_selection import generated_status_bar
+from fixtures.status_bar_selection import check_shell_theme, generated_status_bar, select_shell_theme
 from fixtures.media_command_probe import invocations, new_invocation, successful_result
 from fixtures.mpv_syscall_probe import launcher_prefix
+from fixtures.xvfb import desktop_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -211,20 +213,13 @@ def main():
     service_identities = []
     with tempfile.TemporaryDirectory(prefix="jwm-shared-shell-") as directory:
         work = Path(directory)
-        env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11",
+        env = dict(desktop_environment(work, file_logs=args.bar.startswith("tauri_")),
+                   LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11",
                    JWM_COMPOSITOR_API="glx", JWM_SHELL_BIN=str(args.shell_bin.resolve()))
         if args.agent_summary:
             # Both the header and sidebar report summary transitions at info.
             env["RUST_LOG"] = "info"
         frame_feedback_probe.enable(env, args.bar)
-        for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
-                    "JWM_SOCKET", "JWM_BACKEND", "JWM_DESKTOP_SHELL", "JWM_BAR_LAYOUT"):
-            env.pop(key, None)
-        for key, name in (("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
-                          ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"),
-                          ("XDG_RUNTIME_DIR", "runtime"), ("XDG_PICTURES_DIR", "pictures")):
-            (work / name).mkdir(mode=0o700)
-            env[key] = str(work / name)
         if pulse_server := os.environ.get("JWM_TEST_PULSE_SERVER"):
             assert pulse_server.startswith("unix:"), "the hardware probe requires an explicitly selected local PulseAudio socket"
             assert Path(pulse_server[len("unix:"):]).is_socket(), pulse_server
@@ -625,10 +620,10 @@ def main():
             fields = dict(re.findall(r"^(\w+)=(\S+)$", run("xdotool", "getwindowgeometry", "--shell", window), re.M))
             return tuple(int(fields[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
 
-        def click(x, y):
+        def click(x, y, *, button=1):
             run("xdotool", "mousemove", x, y)
             time.sleep(0.15)
-            run("xdotool", "click", "1")
+            run("xdotool", "click", str(button))
             time.sleep(0.15)
             run("xdotool", "mousemove", width // 2, height // 2)
 
@@ -666,17 +661,10 @@ def main():
             def publish(status, revision):
                 entry["status"], entry["revision"] = status, revision
                 return msg("register_agent_session", {"wm_instance_id":context["wm_instance_id"], "session":entry})
-            publish("running", 1)
-            wait_for(lambda: "agent summary: Agents 1 run" in (evidence / "session.log").read_text(), "actual running summary reaches default header")
-            publish("waiting", 2)
-            summary = wait_for(lambda: (summary if (summary := msg("get_agent_summary"))["waiting"] == 1 else None), "registered waiting transition")
+            header = AgentHeader(args.bar, evidence, lambda name: capture(name, final_display=True), msg, wait_for)
+            target_point, notice_id = header.publish_and_locate(publish, width)
+            summary = msg("get_agent_summary")
             assert summary.get("picker_available"), summary
-            wait_for(lambda: "shared agents: Agents 0 run · 1 wait" in (evidence / "session.log").read_text(), "waiting summary reaches sidebar")
-            notices = [notice for notice in msg("get_notifications")["notifications"] if notice["app"] == "JWM Agents"]
-            assert len(notices) == 1, notices
-            publish("waiting", 3)
-            assert [notice["id"] for notice in msg("get_notifications")["notifications"] if notice["app"] == "JWM Agents"] == [notices[0]["id"]]
-            capture("agent-summary-waiting", final_display=True)
             toggle = wait_for(lambda: panel_control("left", "agent_toggle"), "collapsed Agent entry")
             assert panel_control("left", "agent_sessions") is None, "Agent section must begin collapsed"
             click(toggle[0], toggle[1])
@@ -688,18 +676,12 @@ def main():
             run("xdotool", "key", "Escape")
             wait_for(lambda: not msg("get_system_ui")["active"], "session picker releases modal focus")
             click(toggle[0], toggle[1])
-            # Xilem puts the summary on the centered client title. At 30%
-            # the nine-workspace header still has clickable tag buttons.
-            click(width // 2 if args.bar == "xilem_bar" else int(width * 0.30), 25)
-            wait_for(lambda: msg("get_system_ui")["kind"] == "launcher", "header summary opens the same canonical picker")
-            capture("agent-header-picker", final_display=True)
-            run("xdotool", "key", "Escape")
-            wait_for(lambda: not msg("get_system_ui")["active"], "header picker releases modal focus")
+            header.exercise(target_point, click, lambda key: run("xdotool", "key", key), "agent-header-picker")
             publish("running", 4)
             msg("unregister_agent_session", {"wm_instance_id":context["wm_instance_id"], "session_id":entry["session_id"], "host_id":entry["host_id"], "host_incarnation":entry["host_incarnation"]})
             client.terminate()
             client.wait(timeout=5)
-            result["agent_summary_fixture"] = {"kind":"synthetic registered metadata bound to a real X11 window; no provider reveal claim", "waiting_notice_id":notices[0]["id"]}
+            result["agent_summary_fixture"] = {"kind":"synthetic registered metadata bound to a real X11 window; no provider reveal claim", "waiting_notice_id":notice_id}
             record("real compositor Agent summary/sidebar routes open the same picker; waiting heartbeat preserves one notification")
 
         def exercise_workarea():
@@ -823,8 +805,7 @@ def main():
             if args.ui_font:
                 text = re.sub(r'(?m)^system_ui_font = .*$', 'system_ui_font = ' + json.dumps(args.ui_font), text)
                 result["ui_font"] = args.ui_font
-            ui_theme = "glass-dark" if args.theme == "dark" else "glass"
-            text = re.sub(r'(?m)^ui_theme = .*$', 'ui_theme = "' + ui_theme + '"', text)
+            text, ui_theme = select_shell_theme(text, args.theme)
             config.write_text(text)
             if args.generated_status_bar:
                 assert generated_status_bar(config.read_text(), args.bar) == original_status_bar
@@ -832,6 +813,7 @@ def main():
             run(args.bin_dir / "jwm", "--backend", args.backend, "--check-config")
             wm = spawn("dbus-run-session", "--", args.bin_dir / "jwm", "--backend", args.backend)
             initial = wait_for(panels_ready, "three registered/mapped panels", timeout=60)
+            result["initial_ui_theme"] = check_shell_theme(msg, wait_for, ui_theme)
             if args.legacy_four_edge:
                 assert initial["source"] == "legacy_four_edge", initial
                 record("legacy four-edge layout selects one shared pinned shell")
@@ -851,7 +833,8 @@ def main():
             wm_identity = legacy.process_identity(wm_pid)
             if args.bar.startswith("tauri_"):
                 try:
-                    native_logs = frame_feedback_probe.pin_logs(wm_pid, args.bin_dir / "jwm", started_at)
+                    native_logs = frame_feedback_probe.pin_logs(
+                        wm_pid, args.bin_dir / "jwm", started_at, directory=env["JWM_LOG_DIR"])
                 except Exception as error:
                     result["frame_feedback_native_log_error"] = str(error)
             result["fixture_sha256"] = FIXTURE_SHA256

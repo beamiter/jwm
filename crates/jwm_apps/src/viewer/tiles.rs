@@ -57,7 +57,7 @@ impl Drop for Job {
 pub(super) struct Tiles {
     source: Source,
     credit: ByteBudget,
-    wake: Option<RegionWake>,
+    wake: Option<ImageWake>,
     cells: VecDeque<Cell>,
     visible: Vec<Plan>,
     wanted: usize,
@@ -89,7 +89,7 @@ impl Tiles {
             check: None,
         }
     }
-    pub fn set_wake(&mut self, wake: Option<RegionWake>) {
+    pub fn set_wake(&mut self, wake: Option<ImageWake>) {
         self.wake = wake;
     }
     pub fn extent(&self) -> (u32, u32) {
@@ -434,7 +434,7 @@ fn publish_region_result<T>(
     sender: mpsc::Sender<T>,
     result: T,
     cancelled: &AtomicBool,
-    wake: Option<RegionWake>,
+    wake: Option<ImageWake>,
 ) {
     if sender.send(result).is_ok()
         && !cancelled.load(Ordering::Relaxed)
@@ -481,7 +481,7 @@ mod tests {
     fn region_completion_wakes_only_after_live_publication() {
         let cancelled = AtomicBool::new(false);
         let (events, received) = mpsc::channel();
-        let wake: RegionWake = Arc::new(move || {
+        let wake: ImageWake = Arc::new(move || {
             let _ = events.send(());
         });
 

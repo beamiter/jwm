@@ -637,6 +637,17 @@ impl WMController for Jwm {
         if self.release_tags_overview_escape(backend, keycode) {
             return;
         }
+        if let Some((held, owner)) = self.features.system_ui_escape {
+            if self.features.system_ui.escape_release_owner() != Some(owner) {
+                self.features.system_ui_escape = None;
+            } else if held == keycode {
+                // Classic X11 repeat pairs release and press while still down.
+                if !backend.key_ops().modal_key_still_down(keycode) {
+                    self.close_system_ui(backend);
+                }
+                return;
+            }
+        }
         if self.switcher_decision_release(backend, keycode) {
             return;
         }
@@ -683,6 +694,7 @@ impl WMController for Jwm {
         detail: u8,
         time: u32,
     ) {
+        self.features.system_ui_escape = None;
         let disposition = self.dispatch_pointer_press(backend, target, state, detail, time);
         // Resolve a synchronous focus grab exactly once, including
         // consumed/error/early-return paths. A second thaw after a
@@ -1885,6 +1897,16 @@ impl WMController for Jwm {
     }
 
     fn on_client_message(&mut self, backend: &mut dyn Backend, win: WindowId) {
+        // A toolkit can ask for activation when it first presents a bar.
+        // Decline this unsolicited request before entering the application
+        // reveal path. Explicit focus commands still report an invalid target.
+        if self
+            .wintoclient(win)
+            .is_some_and(|key| !self.is_application_focus_eligible(key))
+        {
+            debug!("Ignoring activation request from shell surface {win:?}");
+            return;
+        }
         // 对应 _NET_ACTIVE_WINDOW: activate (focus + raise) the requested window.
         // `focus` deliberately falls back to another client when its target is
         // hidden, on another tag, or on another monitor.  Activation means the
@@ -12900,6 +12922,28 @@ mod tests {
         jwm.attach_to_monitor(target_client, target_monitor);
 
         (jwm, target_client, target_window, source_client)
+    }
+
+    #[test]
+    fn net_active_window_ignores_shell_surfaces_without_revealing_their_tag() {
+        for dock in [true, false] {
+            let (mut jwm, target, window) = jwm_with_hidden_activation_target();
+            let mut backend = RenderSpyBackend::new();
+            let state = &mut jwm.state.clients[target].state;
+            state.is_dock = dock;
+            state.is_desktop = !dock;
+            let monitor = jwm.state.sel_mon.unwrap();
+            let selected = jwm.state.monitors[monitor].sel;
+
+            jwm.handle_event(&mut backend, BackendEvent::ActiveWindowMessage { window })
+                .unwrap();
+
+            assert_eq!(jwm.state.monitors[monitor].get_active_tags(), 0b01);
+            assert_eq!(jwm.state.monitors[monitor].sel, selected);
+            assert!(jwm.state.clients[target].state.is_hidden);
+            assert_eq!(jwm.state.clients[target].state.minimized_order, 7);
+            assert!(jwm.reveal_and_focus(&mut backend, window).is_err());
+        }
     }
 
     #[test]

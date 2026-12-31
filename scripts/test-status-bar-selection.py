@@ -2,7 +2,7 @@
 """The default-selection probe must not synthesize a successful default."""
 import unittest
 
-from fixtures.status_bar_selection import generated_status_bar
+from fixtures.status_bar_selection import check_shell_theme, generated_status_bar, select_shell_theme
 
 
 GENERATED = '''[appearance]
@@ -21,6 +21,37 @@ enabled = true
 
 
 class GeneratedStatusBarTest(unittest.TestCase):
+    def test_theme_fixture_updates_only_global_appearance(self):
+        extra = '\n[other]\nui_theme = "paper"\n'
+        dark, theme = select_shell_theme(GENERATED + extra, "dark")
+        self.assertEqual(theme, "glass-dark")
+        self.assertEqual(dark, GENERATED.replace('"glass"', '"glass-dark"') + extra)
+        self.assertEqual(select_shell_theme(dark, "light"), (GENERATED + extra, "glass"))
+        with self.assertRaises(RuntimeError):
+            select_shell_theme(GENERATED.replace("[appearance]", "[other]"), "dark")
+
+    def test_theme_probe_rejects_a_mislabeled_global_or_stale_output(self):
+        global_state = {"theme": "glass-dark", "source": "global_default"}
+        light = {"snapshot": {"theme": "Light"}}
+        dark = {"snapshot": {"theme": "Dark"}}
+        outputs = [dark, dark]
+
+        def msg(query):
+            return {"get_ui_theme": global_state, "get_desktop_shell": {"outputs": outputs}}[query]
+
+        def wait_for(check, label):
+            self.assertTrue(check(), label)
+
+        self.assertEqual(check_shell_theme(msg, wait_for, "glass-dark"), "glass-dark")
+        with self.assertRaises(AssertionError):
+            check_shell_theme(msg, wait_for, "glass")
+        outputs[1] = light
+        with self.assertRaises(AssertionError):
+            check_shell_theme(msg, wait_for, "glass-dark")
+        outputs.clear()
+        with self.assertRaises(AssertionError):
+            check_shell_theme(msg, wait_for, "glass-dark")
+
     def test_valid_default_and_unrelated_fixture_changes(self):
         before = generated_status_bar(GENERATED, "winit_softbuffer_bar")
         altered = GENERATED.replace('ui_theme = "glass"', 'ui_theme = "glass-dark"')

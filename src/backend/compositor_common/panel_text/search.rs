@@ -153,7 +153,12 @@ impl QueryLayout {
         self.size = pixel_size(size);
         self.scale = scale;
         self.max_width = max_width.min(MAX_WIDTH);
-        let slot = icon_slot(self.size, self.max_width);
+        // On a magnified or very narrow output, give up the decorative
+        // magnifier before losing the clear control or the editable text.
+        let mut slot = icon_slot(self.size, self.max_width);
+        if self.max_width.saturating_sub(slot) < text_reserve(self.size) {
+            slot = 0;
+        }
         let available = self.max_width.saturating_sub(slot) as f32;
         let mut stops = font::ui_caret_stops(query, description, self.size, scale);
         let mut display = std::borrow::Cow::Borrowed(query);
@@ -166,35 +171,46 @@ impl QueryLayout {
         if clipped {
             // Center an off-screen caret, biasing toward the ends when
             // needed. A single over-wide cluster is never sliced in half.
-            let dot = font::measure_ui_text_width("…", description, self.size) as f32;
+            let dot = font::ui_caret_stops("…", description, self.size, scale)
+                .last()
+                .map_or(0., |&(_, x)| (x + pad).ceil());
             let caret = Self::caret(overlay).min(query.len());
             let center = stops
                 .partition_point(|&(i, _)| i < caret)
                 .min(stops.len() - 1);
             let at_edge = center == 0 || center == stops.len() - 1;
             let marks = if at_edge { dot } else { 2. * dot };
-            let budget = (available - marks - 2. * pad).max(0.);
-            let left = (stops[center].1 - pad - budget / 2.)
-                .clamp(0., (width - 2. * pad - budget).max(0.));
-            let start = stops.partition_point(|&(_, x)| x < left + pad).min(center);
-            let max_x = stops[start].1 + budget;
-            let end = stops
-                .partition_point(|&(_, x)| x <= max_x)
-                .saturating_sub(1)
-                .max(center);
+            let fit = |marks: f32| {
+                let budget = (available - marks - 2. * pad).max(0.);
+                let left = (stops[center].1 - pad - budget / 2.)
+                    .clamp(0., (width - 2. * pad - budget).max(0.));
+                let mut start = stops.partition_point(|&(_, x)| x < left + pad).min(center);
+                let max_x = stops[start].1 + budget;
+                let end = stops
+                    .partition_point(|&(_, x)| x <= max_x)
+                    .saturating_sub(1)
+                    .max(center);
+                if start == end && start > 0 && stops[end].1 - stops[start - 1].1 <= budget {
+                    start -= 1;
+                }
+                (start, end)
+            };
+            let (mut start, mut end) = fit(marks);
+            // An ellipsis on each side of an otherwise blank input gives
+            // no indication of the letter being edited. In that case fit
+            // the text first and spend only the remainder on ellipses.
+            if start == end {
+                (start, end) = fit(0.);
+            }
+            let spare = available - (stops[end].1 - stops[start].1);
             let (start, end) = (stops[start].0, stops[end].0);
-            let prefix = if start > 0 && available >= dot {
-                "…"
-            } else {
-                ""
-            };
-            let suffix = if end < query.len()
-                && available >= dot * if prefix.is_empty() { 1. } else { 2. }
-            {
-                "…"
-            } else {
-                ""
-            };
+            let prefix = if start > 0 && spare >= dot { "…" } else { "" };
+            let suffix =
+                if end < query.len() && spare >= dot * if prefix.is_empty() { 1. } else { 2. } {
+                    "…"
+                } else {
+                    ""
+                };
             let fitted = format!("{prefix}{}{suffix}", &query[start..end]);
             // Re-resolve the bounded visible string so the boundary kerning
             // next to an ellipsis agrees with the actual rendered glyphs.
@@ -219,11 +235,7 @@ impl QueryLayout {
             self.scale,
             self.max_width,
             ink,
-            if clipped {
-                Field::Scrolling
-            } else {
-                Field::Search
-            },
+            Field::Editable { slot, clipped },
         )
     }
 }
@@ -275,6 +287,12 @@ fn pixel_size(size: f32) -> f32 {
     } else {
         16.0
     }
+}
+
+/// Keep two ems for editing before reserving optional controls. This
+/// depends on the configured font size, never the currently visible slice.
+pub(super) fn text_reserve(size: f32) -> u32 {
+    (pixel_size(size) * 2.).ceil() as u32
 }
 
 /// Logical advance including the clear gap after the magnifying glass.
@@ -343,7 +361,7 @@ pub(super) fn field(
 
 enum Field {
     Search,
-    Scrolling,
+    Editable { slot: u32, clipped: bool },
     Password,
 }
 
@@ -356,7 +374,10 @@ fn draw(
     ink: [u8; 4],
     field: Field,
 ) -> Bitmap {
-    let slot = icon_slot(size, max_width);
+    let slot = match field {
+        Field::Editable { slot, .. } => slot,
+        _ => icon_slot(size, max_width),
+    };
     let (text, tw, th) = if fitted.is_empty() {
         (Vec::new(), 0, 0)
     } else {
@@ -367,7 +388,7 @@ fn draw(
     // starts with a wider glyph. Its clear button and row hits stay put.
     let limit = (max_width as f32 * scale).ceil() as u32;
     let width = match field {
-        Field::Scrolling => limit,
+        Field::Editable { clipped: true, .. } => limit,
         _ => offset.saturating_add(tw).min(limit),
     };
     let password = matches!(field, Field::Password);
@@ -499,6 +520,41 @@ mod tests {
                         Some(line.stops.last().unwrap().0)
                     );
                     assert_eq!(line.nearest(f32::NAN), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_fields_keep_real_letters_and_whitespace_stops_at_large_font_sizes() {
+        use crate::backend::api::SystemUiQueryCursor;
+        let bitmap_font = "x".repeat(2048);
+        let mut line = QueryLayout::default();
+        for description in ["Sans", &bitmap_font] {
+            for scale in [1., 1.25, 1.5, 2., 4.] {
+                for size in [16.0_f32, 35.] {
+                    let width = (size * 1.5).ceil() as u32;
+                    for ch in ['W', ' '] {
+                        let overlay = SystemUiOverlay {
+                            query: Some(ch.to_string().repeat(18)),
+                            query_prompt: Some("Search"),
+                            query_cursor: Some(SystemUiQueryCursor {
+                                anchor: 9,
+                                caret: 9,
+                            }),
+                            ..Default::default()
+                        };
+                        let (pixels, w, h) =
+                            line.rasterize(&overlay, description, size, scale, width, [255; 4]);
+                        assert_eq!(w, (width as f32 * scale).ceil() as u32);
+                        assert_eq!(pixels.len(), (w * h * 4) as usize);
+                        assert!(line.stops.len() > 1, "{description} {scale} {size}");
+                        assert_eq!(line.nearest(line.x(9).unwrap()), Some(9));
+                        assert!(line.stops.iter().all(|&(_, x)| x <= width as f32));
+                        if ch == 'W' {
+                            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+                        }
+                    }
                 }
             }
         }

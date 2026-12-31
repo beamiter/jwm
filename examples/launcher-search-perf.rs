@@ -51,6 +51,48 @@ fn percentile(sorted: &[f64], numerator: usize) -> f64 {
     sorted[index.min(sorted.len() - 1)]
 }
 
+// Update one provider row with the complete query still on screen. Prepare
+// the decoded snapshot outside the timer, as for the initial index build.
+fn measure_refresh(state: &mut SystemUiState, mut snapshot: Value, samples: usize) -> Value {
+    let selected = state
+        .selected_agent_session()
+        .map(|row| row.session_id.clone());
+    let mut durations = Vec::with_capacity(samples);
+    for iteration in 0..(samples + WARMUP) {
+        let revision = iteration as u64 + 2;
+        let status = if iteration % 2 == 0 {
+            "waiting"
+        } else {
+            "running"
+        };
+        snapshot["sessions"][0]["revision"] = json!(revision);
+        snapshot["sessions"][0]["status"] = json!(status);
+        let started = Instant::now();
+        state.set_agent_sessions(black_box(&snapshot));
+        black_box(state.overlay_parts());
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let SystemUiState::Launcher { sessions, .. } = state else {
+            panic!("session update closed launcher");
+        };
+        assert_eq!(sessions[0].revision, revision);
+        assert_eq!(sessions[0].status, status);
+        assert_eq!(
+            state.selected_agent_session().map(|row| &row.session_id),
+            selected.as_ref()
+        );
+        if iteration >= WARMUP {
+            durations.push(elapsed_ms);
+        }
+    }
+    durations.sort_by(f64::total_cmp);
+    json!({
+        "p50_ms": percentile(&durations, 50),
+        "p95_ms": percentile(&durations, 95),
+        "p99_ms": percentile(&durations, 99),
+        "max_ms": durations[durations.len() - 1]
+    })
+}
+
 fn measure(case: &str, samples: usize) -> Value {
     let snapshot = snapshot(case);
     let build_started = Instant::now();
@@ -64,8 +106,7 @@ fn measure(case: &str, samples: usize) -> Value {
         "max_unicode_metadata" => format!("sessions:{}", "σ".repeat(247)),
         _ => "sessions:cplus".to_string(),
     };
-    // The final typed character, not construction/loading of the provider
-    // snapshot, is timed. This is the hot-index50ms target's intended boundary.
+    // Start the hot-index timer at the final typed character.
     let mut prefix = full_query.clone();
     let last = prefix.pop().unwrap();
     let mut state = SystemUiState::open_launcher(Arc::from([]), Vec::new(), false);
@@ -84,7 +125,8 @@ fn measure(case: &str, samples: usize) -> Value {
         // while excluding any renderer/presentation or provider I/O.
         black_box(state.overlay_parts());
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if let SystemUiState::Launcher { matches, .. } = &state {
+        if let SystemUiState::Launcher { query, matches, .. } = &state {
+            assert_eq!(query, &full_query);
             max_rows = max_rows.max(matches.len());
             assert!(matches.len() <= 128, "production result bound changed");
         }
@@ -94,7 +136,9 @@ fn measure(case: &str, samples: usize) -> Value {
     }
     durations.sort_by(f64::total_cmp);
     let p95 = percentile(&durations, 95);
+    let refresh = measure_refresh(&mut state, snapshot, samples);
     json!({"case":case,"index_size":INDEX_SIZE,"index_build_ms":index_build_ms,
+        "single_session_refresh":refresh,
         "typed_query_chars":full_query.chars().count(),"samples":samples,"warmup":WARMUP,
         "p50_ms":percentile(&durations,50),"p95_ms":p95,"p99_ms":percentile(&durations,99),
         "max_ms":durations[durations.len()-1],"max_returned_rows":max_rows,
@@ -108,7 +152,7 @@ fn main() {
         [flag, count] if flag == "--samples" => {
             count.parse::<usize>().expect("samples must be an integer")
         }
-        _ => panic!("usage: launcher-search-perf [--samples1..10000]"),
+        _ => panic!("usage: launcher-search-perf [--samples 1..10000]"),
     };
     assert!((1..=10_000).contains(&samples));
     let cases: Vec<_> = [
@@ -122,9 +166,9 @@ fn main() {
     .collect();
     println!("{}",serde_json::to_string_pretty(&json!({"format":1,
         "measurement_kind":"cpu_monotonic_typed_character_to_ranked_visible_rows",
-        "source":"production SystemUiState::push_char and overlay_parts",
+        "source":"production SystemUiState::push_char, set_agent_sessions and overlay_parts",
         "clock_domain":"rust_instant_monotonic","profile":if cfg!(debug_assertions){"debug"}else{"release"},
-        "scope":"isolated warm1000-session index; no provider/network/render/presentation time",
+        "scope":"warm 1,000-session index, excluding provider requests and rendering",
         "target_status":"candidate diagnostic, not a portable CI or physical acceptance gate",
         "cases":cases})).unwrap());
 }

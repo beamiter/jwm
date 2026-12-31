@@ -1,7 +1,42 @@
-//! Virtual, single-selection result lists. Hosts own their immutable records,
-//! filters and commands. GTK only materializes the visible rows and its cache.
+//! Result list controls and row identity checks for GTK hosts.
 use gtk::{gio, glib, prelude::*};
 use std::{cell::RefCell, collections::HashMap};
+
+/// Resolve a row from a selection or activation signal against its owner.
+/// GTK can still deliver signals for a row removed by filtering. GTK 4.6
+/// cannot safely read that row's sequence position after detachment.
+pub fn current_row_index(list: &gtk::ListBox, row: &gtk::ListBoxRow) -> Option<i32> {
+    if row.parent().as_ref() != Some(list.upcast_ref()) {
+        return None;
+    }
+    let index = row.index();
+    (index >= 0 && list.row_at_index(index).as_ref() == Some(row)).then_some(index)
+}
+
+/// Observe a single-selection or browse list, including a real deselection.
+/// A delayed row-selected signal must not clear a newer selection or revive
+/// a result that is still attached to the list but no longer selected.
+pub fn connect_single_selection(
+    list: &gtk::ListBox,
+    changed: impl Fn(Option<i32>) + 'static,
+) -> glib::SignalHandlerId {
+    list.connect_row_selected(move |list, row| {
+        if !matches!(
+            list.selection_mode(),
+            gtk::SelectionMode::Single | gtk::SelectionMode::Browse
+        ) || list.selected_row().as_ref() != row
+        {
+            return;
+        }
+        if let Some(row) = row {
+            if let Some(index) = current_row_index(list, row) {
+                changed(Some(index));
+            }
+        } else {
+            changed(None);
+        }
+    })
+}
 
 mod model {
     use super::*;

@@ -1,6 +1,6 @@
 //! Address completion runs one directory lookup at a time, outside GTK.
 use crate::{
-    Browser, Shared, TabId, device_release,
+    Shared, TabId, device_release,
     path_completion::{self, Matches, Query},
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
@@ -8,15 +8,26 @@ use jwm_file_core::{Cancellation, ScanId};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
-    rc::{Rc, Weak},
+    rc::Rc,
 };
 
 #[derive(Clone, PartialEq, Eq)]
-struct Scope {
-    tab: TabId,
+pub(super) struct Scope {
+    tab: Option<TabId>,
     scan: Option<ScanId>,
     epoch: u64,
     base: PathBuf,
+}
+
+impl Scope {
+    pub(super) fn comparison(base: PathBuf, scan: Option<ScanId>, epoch: u64) -> Self {
+        Self {
+            tab: None,
+            scan,
+            epoch,
+            base,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -54,10 +65,12 @@ struct State {
     feedback: Option<Feedback>,
 }
 
-struct Completion {
+type CurrentScope = dyn Fn(&str) -> Option<Scope>;
+
+pub(super) struct Completion {
     entry: glib::WeakRef<gtk::Entry>,
     status: glib::WeakRef<gtk::Label>,
-    browser: Weak<RefCell<Browser>>,
+    scope: Box<CurrentScope>,
     home: PathBuf,
     state: RefCell<State>,
     applying: Cell<bool>,
@@ -65,7 +78,7 @@ struct Completion {
 
 impl Completion {
     fn input(&self) -> Option<Input> {
-        let (entry, browser) = (self.entry.upgrade()?, self.browser.upgrade()?);
+        let entry = self.entry.upgrade()?;
         let focus =
             gtk::prelude::GtkWindowExt::focus(&entry.root().and_downcast::<gtk::Window>()?)?;
         if !entry.is_mapped()
@@ -78,20 +91,10 @@ impl Completion {
         if text.is_empty() || entry.position() as usize != text.chars().count() {
             return None;
         }
-        let browser = browser.borrow();
-        if browser.tabs.active().remote.is_some()
-            || crate::remote_location::RemoteLocation::parse(&text).is_some()
-        {
-            return None;
-        }
+        let scope = (self.scope)(&text)?;
         Some(Input {
             text: text.into(),
-            scope: Scope {
-                tab: browser.tabs.active_id(),
-                scan: browser.pending.as_ref().map(|(scan, _)| *scan),
-                epoch: browser.comparison_scan_epoch,
-                base: browser.requested_destination().path().to_path_buf(),
-            },
+            scope,
         })
     }
 
@@ -110,7 +113,7 @@ impl Completion {
         self.clear_feedback();
     }
 
-    fn feedback(&self, text: String) {
+    pub(super) fn feedback(&self, text: String) {
         let Some(status) = self.status.upgrade() else {
             return;
         };
@@ -298,10 +301,36 @@ impl Drop for Completion {
 }
 
 pub(super) fn install(entry: &gtk::Entry, browser: &Shared, home: &Path, status: &gtk::Label) {
+    let browser = Rc::downgrade(browser);
+    install_scoped(entry, home, status, move |text| {
+        let browser = browser.upgrade()?;
+        let browser = browser.try_borrow().ok()?;
+        if browser.tabs.active().remote.is_some()
+            || crate::remote_location::RemoteLocation::parse(text).is_some()
+        {
+            return None;
+        }
+        Some(Scope {
+            tab: Some(browser.tabs.active_id()),
+            scan: browser.pending.as_ref().map(|(scan, _)| *scan),
+            epoch: browser.comparison_scan_epoch,
+            base: browser.requested_destination().path().to_path_buf(),
+        })
+    });
+}
+
+/// Each pane supplies its own navigation identity. The controller owns the
+/// worker, cycle, focus and feedback lifetime for exactly one address field.
+pub(super) fn install_scoped(
+    entry: &gtk::Entry,
+    home: &Path,
+    status: &gtk::Label,
+    scope: impl Fn(&str) -> Option<Scope> + 'static,
+) -> Rc<Completion> {
     let completion = Rc::new(Completion {
         entry: entry.downgrade(),
         status: status.downgrade(),
-        browser: Rc::downgrade(browser),
+        scope: Box::new(scope),
         home: home.to_path_buf(),
         state: RefCell::new(State::default()),
         applying: Cell::new(false),
@@ -325,6 +354,7 @@ pub(super) fn install(entry: &gtk::Entry, browser: &Shared, home: &Path, status:
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     #[cfg(test)]
     keys.set_property("name", "jwm-files-location-completion-keys");
+    let controller = completion.clone();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
         let handled = if key == gdk::Key::Tab && modifiers.is_empty() {
@@ -343,4 +373,5 @@ pub(super) fn install(entry: &gtk::Entry, browser: &Shared, home: &Path, status:
         }
     });
     entry.add_controller(keys);
+    controller
 }

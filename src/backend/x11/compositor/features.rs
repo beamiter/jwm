@@ -8,6 +8,15 @@ use crate::backend::compositor_common::recording_nv12::{
 use glow::HasContext;
 use std::sync::Arc;
 
+/// A successful custom shader supersedes any built-in panel variant.
+/// Return the old variant for deletion and cache the fallback so that
+/// opening another panel cannot recreate a shader over the user's choice.
+fn override_panel_variant<T>(slot: &mut std::cell::OnceCell<Option<T>>) -> Option<T> {
+    std::mem::replace(slot, std::cell::OnceCell::from(None))
+        .into_inner()
+        .flatten()
+}
+
 /// Toast hover targets for a pointer at `(x, y)` against the card geometry of
 /// the last drawn frame: the hovered card (its timeout pauses) and, when the
 /// pointer sits on one of its chips, that card's action index (the chip
@@ -352,7 +361,15 @@ impl<C: CompositorConnection> Compositor<C> {
         // decode when the player replaces its path without changing the title.
         let cover_changed = overlay.as_ref().is_some_and(|ui| ui.hub().is_some())
             && self.system_ui_row_icons != next_icons;
-        self.sysui_text_dirty |= cover_changed;
+        if !self.sysui_text_dirty {
+            self.sysui_text_dirty = cover_changed
+                || crate::backend::compositor_common::panel_text::icon_band_changes_text(
+                    overlay.as_ref(),
+                    self.system_ui_row_icons.as_deref(),
+                    next_icons.as_deref(),
+                    |path| self.system_ui_row_icon_cache.get(path).is_some(),
+                );
+        }
         if overlay.is_none() || identity_changed || cover_changed {
             for (texture, _, _) in self.system_ui_row_icon_cache.clear() {
                 unsafe { self.gl.delete_texture(texture) };
@@ -365,9 +382,8 @@ impl<C: CompositorConnection> Compositor<C> {
             self.sysui_text_dirty = true;
             self.system_ui_hit_geometry = None;
         }
-        if let Some(icons) = self.system_ui_row_icons.as_deref() {
-            self.system_ui_row_icon_cache.sync(icons);
-        }
+        self.system_ui_row_icon_cache
+            .sync(self.system_ui_row_icons.as_deref().unwrap_or_default());
         // The tags overview's label cache belongs to the grid: an overlay
         // that is not a grid — or no overlay at all — must not leave its
         // textures behind. Freeing here rather than at the next paint keeps
@@ -1366,27 +1382,14 @@ impl<C: CompositorConnection> Compositor<C> {
                 unsafe {
                     match name {
                         "window" => {
-                            let uniforms = WindowUniforms {
-                                projection: self
-                                    .gl
-                                    .get_uniform_location(new_program, "u_projection"),
-                                rect: self.gl.get_uniform_location(new_program, "u_rect"),
-                                texture: self.gl.get_uniform_location(new_program, "u_texture"),
-                                opacity: self.gl.get_uniform_location(new_program, "u_opacity"),
-                                radius: self.gl.get_uniform_location(new_program, "u_radius"),
-                                size: self.gl.get_uniform_location(new_program, "u_size"),
-                                dim: self.gl.get_uniform_location(new_program, "u_dim"),
-                                desat: self.gl.get_uniform_location(new_program, "u_desat"),
-                                uv_rect: self.gl.get_uniform_location(new_program, "u_uv_rect"),
-                                ripple_progress: self
-                                    .gl
-                                    .get_uniform_location(new_program, "u_ripple_progress"),
-                                ripple_amplitude: self
-                                    .gl
-                                    .get_uniform_location(new_program, "u_ripple_amplitude"),
-                            };
+                            let uniforms = Self::window_uniforms(&self.gl, new_program);
                             let old_program = std::mem::replace(&mut self.program, new_program);
                             self.win_uniforms = uniforms;
+                            if let Some(variant) =
+                                override_panel_variant(&mut self.filtered_preview)
+                            {
+                                self.gl.delete_program(variant.program);
+                            }
                             self.gl.delete_program(old_program);
                         }
                         "shadow" => {
@@ -1531,17 +1534,13 @@ impl<C: CompositorConnection> Compositor<C> {
                             self.gl.delete_program(old_program);
                         }
                         "hud_text" => {
-                            let uniforms = HudTextUniforms {
-                                projection: self
-                                    .gl
-                                    .get_uniform_location(new_program, "u_projection"),
-                                rect: self.gl.get_uniform_location(new_program, "u_rect"),
-                                texture: self.gl.get_uniform_location(new_program, "u_texture"),
-                                opacity: self.gl.get_uniform_location(new_program, "u_opacity"),
-                            };
+                            let uniforms = Self::hud_text_uniforms(&self.gl, new_program);
                             let old_program =
                                 std::mem::replace(&mut self.hud_text_program, new_program);
                             self.hud_text_uniforms = uniforms;
+                            if let Some(variant) = override_panel_variant(&mut self.filtered_text) {
+                                self.gl.delete_program(variant.program);
+                            }
                             self.gl.delete_program(old_program);
                         }
                         "transition" => {
@@ -2642,6 +2641,20 @@ impl<C: CompositorConnection> Compositor<C> {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_custom_shader_retires_the_panel_variant_only_once() {
+    use std::cell::OnceCell;
+    for state in [None, Some(None), Some(Some(42))] {
+        let mut cache = state.map_or_else(OnceCell::new, OnceCell::from);
+        assert_eq!(override_panel_variant(&mut cache), state.flatten());
+        assert_eq!(
+            cache.get_or_init(|| panic!("overrode custom shader")),
+            &None
+        );
+        assert_eq!(override_panel_variant(&mut cache), None);
     }
 }
 

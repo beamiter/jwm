@@ -33,6 +33,12 @@ fn widget<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>, name: &str) -> T {
         .unwrap_or_else(|| panic!("missing widget {name}"))
 }
 
+fn citation_action(passage: &gtk::Label, name: &str) -> gtk::Button {
+    // Each citation has its own action row. A dialog-wide lookup could
+    // silently open the first reference instead of the passage just verified.
+    widget(&passage.next_sibling().expect("citation actions"), name)
+}
+
 fn until(reason: &str, seconds: u64, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while !ready() {
@@ -135,12 +141,28 @@ fn native_answer_from_selected_source_keeps_other_matches_out() {
     let results = widget::<gtk::ListBox>(&window, "jwm-knowledge-search-results");
     let options = widget::<gtk::MenuButton>(&window, "jwm-knowledge-search-answer-options");
     let submit = widget::<gtk::Button>(&window, "jwm-knowledge-search");
+    // Type on the first main-loop turn after mapping, before the async
+    // attach can publish its result even with a warm local database.
+    let first_map = entry.connect_map(|entry| {
+        let entry = entry.clone();
+        glib::idle_add_local_full(glib::Priority::HIGH, move || {
+            entry.set_text(QUERY);
+            entry.set_position(7);
+            glib::ControlFlow::Break
+        });
+    });
     gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
     until("the knowledge search is visible", 20, || entry.is_mapped());
-    entry.set_text(QUERY);
+    entry.disconnect(first_map);
     until("the lexical submit button is usable", 15, || {
         submit.is_sensitive()
     });
+    assert_eq!(entry.text(), QUERY);
+    assert_eq!(
+        entry.position(),
+        7,
+        "attaching the source must not reset the caret"
+    );
     submit.emit_clicked();
     until("two source results", 12, || {
         results.row_at_index(1).is_some()
@@ -1230,11 +1252,7 @@ fn native_multipart_table_extrema_reverifies_both_physical_parts() {
         first.is_sensitive() && original.is_visible() && !original.text().contains("正在核对引用")
     });
     assert!(original.text().contains("Node080") && original.text().contains("999"));
-    let open = original
-        .next_sibling()
-        .and_downcast::<gtk::Button>()
-        .unwrap();
-    assert_eq!(open.widget_name(), "jwm-knowledge-answer-open-table");
+    let open = citation_action(&original, "jwm-knowledge-answer-open-table");
     open.emit_clicked();
     until("multipart winner opens on physical page 2", 25, || {
         source_window().is_some_and(|source| {
@@ -1268,11 +1286,7 @@ fn native_multipart_table_extrema_reverifies_both_physical_parts() {
         scope.is_sensitive() && original.is_visible() && !original.text().contains("正在核对引用")
     });
     assert!(original.text().contains("Table 8") && original.text().contains("Score"));
-    let open = original
-        .next_sibling()
-        .and_downcast::<gtk::Button>()
-        .unwrap();
-    assert_eq!(open.widget_name(), "jwm-knowledge-answer-open-table");
+    let open = citation_action(&original, "jwm-knowledge-answer-open-table");
     open.emit_clicked();
     until("multipart scope opens on physical page 1", 25, || {
         source_window().is_some_and(|source| {
@@ -1396,10 +1410,7 @@ fn native_pdf_column_reader_uses_column_offsets_and_rejects_stale_source() {
                 && !original.text().contains("正在核对引用")
         });
         if original.text().contains("more than 1000 times") {
-            let open = original
-                .next_sibling()
-                .and_downcast::<gtk::Button>()
-                .unwrap();
+            let open = citation_action(&original, "jwm-knowledge-answer-open-source");
             chosen = Some((open, original.text().to_string()));
             break;
         }
@@ -1753,10 +1764,7 @@ fn native_ranked_scoped_count_recovery_reverifies_the_physical_pdf() {
             .contains(expected_quote)
     );
     document.verify().unwrap();
-    let open = original
-        .next_sibling()
-        .and_downcast::<gtk::Button>()
-        .unwrap();
+    let open = citation_action(&original, "jwm-knowledge-answer-open-source");
     open.emit_clicked();
     until("count quote selected on Cedar physical page", 25, || {
         source_window().is_some_and(|source| {

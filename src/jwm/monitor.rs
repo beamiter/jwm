@@ -2172,6 +2172,7 @@ pub(crate) mod test_support {
         pub(crate) bounding_shape: Option<(WindowId, Vec<crate::core::types::Rect>)>,
         pub(crate) eva_overlay_supported: bool,
         pub(crate) eva_visible_outputs: Option<Vec<u64>>,
+        pub(crate) eva_output_checks: std::cell::Cell<usize>,
         pub(crate) clipboard_receipts: Vec<crate::backend::clipboard_offer::ClipboardReceipt>,
         pub(crate) window_ops: Box<dyn WindowOps>,
         input_ops: DummyInputOps,
@@ -2191,6 +2192,7 @@ pub(crate) mod test_support {
                 bounding_shape: None,
                 eva_overlay_supported: false,
                 eva_visible_outputs: None,
+                eva_output_checks: std::cell::Cell::new(0),
                 clipboard_receipts: Vec::new(),
                 window_ops: Box::new(DummyWindowOps),
                 input_ops: DummyInputOps,
@@ -2215,10 +2217,11 @@ pub(crate) mod test_support {
     impl CompositorMedia for DisplaySpyBackend {}
     impl CompositorWorkspaceEffects for DisplaySpyBackend {
         fn compositor_supports_eva_overlay(&self) -> bool {
+            self.eva_output_checks.set(self.eva_output_checks.get() + 1);
             self.eva_overlay_supported
         }
         fn compositor_eva_viewport_visible(&self, rect: [f32; 4]) -> bool {
-            self.eva_overlay_supported
+            self.compositor_supports_eva_overlay()
                 && self.output_ops.outputs.iter().any(|output| {
                     self.eva_visible_outputs
                         .as_ref()

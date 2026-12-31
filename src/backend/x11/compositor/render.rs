@@ -30,7 +30,7 @@ use crate::backend::compositor_common::window_glow::{
 };
 use glow::HasContext;
 
-type GlScissor = (i32, i32, i32, i32);
+pub(super) type GlScissor = (i32, i32, i32, i32);
 
 #[derive(Clone, Copy)]
 struct ClientClip<'a> {
@@ -103,6 +103,53 @@ fn minimized_dock_requires_composition(
     iconic_recapture_pending: bool,
 ) -> bool {
     has_targeted_cached_visual || has_preview || iconic_recapture_pending
+}
+
+// Projecting one LMS channel is a rank-one update. White and the
+// second fixed primary span the projection plane, so the error is
+// proportional to R-G (blue fixed) or G-B (red fixed). These are the
+// green/blue shifts of the desktop shader for one unit of that error.
+fn panel_color_shifts(mode: i32) -> [f32; 2] {
+    match mode {
+        1 => [0.13787788, 0.49639332],
+        2 => [0.4100531, 0.58512723],
+        3 => [0.036911495, -0.9630885],
+        _ => [0.; 2],
+    }
+}
+
+fn correct_panel_rgb([r, g, b]: [f32; 3], mode: i32) -> [f32; 3] {
+    let [green, blue] = panel_color_shifts(mode);
+    let d = if mode == 3 { g - b } else { r - g };
+    [
+        r,
+        (g + d * green).clamp(0., 1.),
+        (b + d * blue).clamp(0., 1.),
+    ]
+}
+
+fn filter_panel_color(
+    [r, g, b, a]: [f32; 4],
+    invert: bool,
+    grayscale: bool,
+    mode: i32,
+) -> [f32; 4] {
+    let [r, g, b] = if mode != 0 {
+        correct_panel_rgb([r, g, b], mode)
+    } else {
+        [r, g, b]
+    };
+    let [r, g, b] = if invert {
+        [1.0 - r, 1.0 - g, 1.0 - b]
+    } else {
+        [r, g, b]
+    };
+    if grayscale {
+        let gray = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        [gray, gray, gray, a]
+    } else {
+        [r, g, b, a]
+    }
 }
 
 fn screenshot_freeze_requires_composition(capture_pending: bool, scene_captured: bool) -> bool {
@@ -252,6 +299,18 @@ fn presented_scene_copy_plan(
         Some(region) if region != output => PresentedSceneCopyPlan::Region(region),
         _ => PresentedSceneCopyPlan::Full,
     }
+}
+
+/// A reused buffer already contains the brightness-adjusted desktop outside
+/// the repair box. An empty repair must never turn into a full second pass.
+fn final_brightness_region(
+    width: u32,
+    height: u32,
+    repair: Option<GlScissor>,
+) -> Option<GlScissor> {
+    let (width, height) = full_output_copy_extent(width, height)?;
+    let output = (0, 0, width, height);
+    intersect_gl_scissors(output, repair.unwrap_or(output))
 }
 
 fn intersect_gl_scissors(a: GlScissor, b: GlScissor) -> Option<GlScissor> {
@@ -1126,6 +1185,18 @@ impl<C: CompositorConnection> Compositor<C> {
         self.needs_render = true;
     }
 
+    /// The X server may need focus reasserted after a grab even when the
+    /// compositor already shows the right active client. Leave unrelated
+    /// damage and animation deadlines intact in that case.
+    pub(crate) fn redraw_for_focus(&mut self, focused: Option<u32>) {
+        if focused.is_none()
+            || focused != self.last_swapped_focus
+            || self.unredirected_window.is_some()
+        {
+            self.force_full_redraw();
+        }
+    }
+
     pub(crate) fn ensure_scene_windows_tracked(
         &mut self,
         scene: &[(u32, i32, i32, u32, u32)],
@@ -1692,6 +1763,17 @@ impl<C: CompositorConnection> Compositor<C> {
         let Some(backdrop) = self.glass_backdrop else {
             return;
         };
+        // The backdrop was corrected with the desktop. Only the new
+        // tint and rim need that projection. Applying it to the finished
+        // surface would shift the blurred client colours a second time.
+        let mut tint = tint;
+        let mut rim = params.rim_tint;
+        if self.panel_colors_active && self.colorblind_mode != 0 {
+            let [r, g, b, a] = tint;
+            let [r, g, b] = correct_panel_rgb([r, g, b], self.colorblind_mode);
+            tint = [r, g, b, a];
+            rim = correct_panel_rgb(rim, self.colorblind_mode);
+        }
         unsafe {
             let u = &self.glass_uniforms;
             self.gl.use_program(Some(self.glass_program));
@@ -1724,12 +1806,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 .uniform_1_f32(u.rim_width.as_ref(), params.rim_width);
             self.gl
                 .uniform_1_f32(u.rim_intensity.as_ref(), params.rim_intensity);
-            self.gl.uniform_3_f32(
-                u.rim_tint.as_ref(),
-                params.rim_tint[0],
-                params.rim_tint[1],
-                params.rim_tint[2],
-            );
+            self.gl
+                .uniform_3_f32(u.rim_tint.as_ref(), rim[0], rim[1], rim[2]);
             self.gl.uniform_1_f32(u.sheen.as_ref(), params.sheen);
             self.gl
                 .uniform_1_f32(u.edge_shade.as_ref(), params.edge_shade);
@@ -1928,6 +2006,7 @@ impl<C: CompositorConnection> Compositor<C> {
         r_top: f32,
         color: [f32; 4],
     ) {
+        let color = self.panel_color(color);
         unsafe {
             self.gl
                 .uniform_1_f32(self.border_uniforms.border_width.as_ref(), w.max(h));
@@ -1961,6 +2040,7 @@ impl<C: CompositorConnection> Compositor<C> {
         width: f32,
         color: [f32; 4],
     ) {
+        let color = self.panel_color(color);
         unsafe {
             self.gl
                 .uniform_1_f32(self.border_uniforms.border_width.as_ref(), width);
@@ -2042,7 +2122,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // Scrim: dim the desktop the strip is describing, fading in with
             // the open envelope rather than snapping to full alpha.
-            let scrim = UiPalette::faded(ui.scrim, scrim_a);
+            let scrim = self.panel_color(UiPalette::faded(ui.scrim, scrim_a));
             self.gl.use_program(Some(self.hud_program));
             self.gl
                 .uniform_matrix_4_f32_slice(self.hud_uniforms.projection.as_ref(), false, proj);
@@ -2078,13 +2158,9 @@ impl<C: CompositorConnection> Compositor<C> {
             let spread = ui.spread(48.0);
             self.gl
                 .uniform_1_f32(self.shadow_uniforms.spread.as_ref(), spread);
-            self.gl.uniform_4_f32(
-                self.shadow_uniforms.shadow_color.as_ref(),
-                ui.shadow[0],
-                ui.shadow[1],
-                ui.shadow[2],
-                ui.shadow[3],
-            );
+            let [r, g, b, a] = self.panel_color(ui.shadow);
+            self.gl
+                .uniform_4_f32(self.shadow_uniforms.shadow_color.as_ref(), r, g, b, a);
             self.gl.uniform_1_f32(
                 self.shadow_uniforms.radius.as_ref(),
                 film::panel_radius(panel_w, panel_h),
@@ -2238,17 +2314,7 @@ impl<C: CompositorConnection> Compositor<C> {
         let caption = geometry.caption_center;
         let hint = geometry.hint;
         unsafe {
-            self.gl.use_program(Some(self.hud_text_program));
-            self.gl.uniform_matrix_4_f32_slice(
-                self.hud_text_uniforms.projection.as_ref(),
-                false,
-                proj,
-            );
-            self.gl
-                .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
-            self.gl
-                .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), 1.0);
-            self.gl.active_texture(glow::TEXTURE0);
+            let text_rect = self.bind_panel_text(proj, 1.0);
             for (slot, pos) in [(0usize, Some(title)), (2, None), (3, Some(hint))] {
                 let Some((tex, w, h)) = self.sysui_textures[slot] else {
                     continue;
@@ -2262,13 +2328,8 @@ impl<C: CompositorConnection> Compositor<C> {
                         (caption[1] - h as f32 * 0.5).round(),
                     ),
                 };
-                self.gl.uniform_4_f32(
-                    self.hud_text_uniforms.rect.as_ref(),
-                    tx,
-                    ty,
-                    w as f32,
-                    h as f32,
-                );
+                self.gl
+                    .uniform_4_f32(text_rect.as_ref(), tx, ty, w as f32, h as f32);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
@@ -2310,7 +2371,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // Scrim: dim the desktop the grid is describing, fading in with
             // the open envelope rather than snapping to full alpha.
-            let scrim = UiPalette::faded(ui.scrim, scrim_a);
+            let scrim = self.panel_color(UiPalette::faded(ui.scrim, scrim_a));
             self.gl.use_program(Some(self.hud_program));
             self.gl
                 .uniform_matrix_4_f32_slice(self.hud_uniforms.projection.as_ref(), false, proj);
@@ -2346,13 +2407,9 @@ impl<C: CompositorConnection> Compositor<C> {
             let spread = ui.spread(48.0);
             self.gl
                 .uniform_1_f32(self.shadow_uniforms.spread.as_ref(), spread);
-            self.gl.uniform_4_f32(
-                self.shadow_uniforms.shadow_color.as_ref(),
-                ui.shadow[0],
-                ui.shadow[1],
-                ui.shadow[2],
-                ui.shadow[3],
-            );
+            let [r, g, b, a] = self.panel_color(ui.shadow);
+            self.gl
+                .uniform_4_f32(self.shadow_uniforms.shadow_color.as_ref(), r, g, b, a);
             self.gl.uniform_1_f32(
                 self.shadow_uniforms.radius.as_ref(),
                 film::panel_radius(panel_w, panel_h),
@@ -2524,17 +2581,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
             // Tag numbers ride their cell's presentation scale, so the
             // selected cell's lift does not leave its label behind.
-            self.gl.use_program(Some(self.hud_text_program));
-            self.gl.uniform_matrix_4_f32_slice(
-                self.hud_text_uniforms.projection.as_ref(),
-                false,
-                proj,
-            );
-            self.gl
-                .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
-            self.gl
-                .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), 1.0);
-            self.gl.active_texture(glow::TEXTURE0);
+            let text_rect = self.bind_panel_text(proj, 1.0);
             for &(index, tex, w, h) in &self.tags_grid_label_textures {
                 // The cache is keyed on the cell sequence, not on the panel
                 // geometry, so a label is drawn only where this frame's layout
@@ -2550,13 +2597,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 let (cell_rect, _) = grid_layout::presented_cell(cell, scale > 1.);
                 let [tx, ty] = grid_layout::label_origin(cell, cell_rect, scale).map(f32::round);
                 let max_w = grid_layout::label_max_width(cell_rect, scale);
-                self.gl.uniform_4_f32(
-                    self.hud_text_uniforms.rect.as_ref(),
-                    tx,
-                    ty,
-                    (w as f32).min(max_w),
-                    h as f32,
-                );
+                self.gl
+                    .uniform_4_f32(text_rect.as_ref(), tx, ty, (w as f32).min(max_w), h as f32);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
@@ -2579,13 +2621,8 @@ impl<C: CompositorConnection> Compositor<C> {
                         (caption[1] - h as f32 * 0.5).round(),
                     ),
                 };
-                self.gl.uniform_4_f32(
-                    self.hud_text_uniforms.rect.as_ref(),
-                    tx,
-                    ty,
-                    w as f32,
-                    h as f32,
-                );
+                self.gl
+                    .uniform_4_f32(text_rect.as_ref(), tx, ty, w as f32, h as f32);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
@@ -2665,7 +2702,6 @@ impl<C: CompositorConnection> Compositor<C> {
     /// upload the GL side refuses joins the remembered misses rather than
     /// retrying forever.
     fn poll_system_ui_row_icons(&mut self) {
-        let mut landed = false;
         for (path, data) in self.system_ui_row_icon_cache.drain_completed() {
             let uploaded =
                 unsafe {
@@ -2712,32 +2748,23 @@ impl<C: CompositorConnection> Compositor<C> {
                 };
             match uploaded {
                 Some(texture) => {
-                    // An insert past the cache cap evicts the coldest
-                    // texture. When that was a visible row's icon, the row's
-                    // generic glyph belongs in its text again — re-rasterize.
-                    if let Some(evicted) = self.system_ui_row_icon_cache.eviction_candidate(&path)
-                        && let Some(icons) = self.system_ui_row_icons.as_deref()
-                        && icons.iter().flatten().any(|band| band.as_str() == evicted)
-                    {
-                        self.sysui_text_dirty = true;
-                    }
+                    let change = panel_text::icon_change(
+                        self.system_ui.as_deref(),
+                        self.system_ui_row_icons.as_deref(),
+                        &path,
+                        self.system_ui_row_icon_cache.eviction_candidate(&path),
+                    );
+                    self.needs_render |= change.redraw;
+                    self.sysui_text_dirty |= change.text;
                     if let Some((evicted, _, _)) = self
                         .system_ui_row_icon_cache
                         .insert_texture(path, (texture, data.width, data.height))
                     {
                         unsafe { self.gl.delete_texture(evicted) };
                     }
-                    landed = true;
                 }
                 None => self.system_ui_row_icon_cache.mark_missed(&path),
             }
-        }
-        // A landed icon changes the frame twice over: the icon itself, and
-        // its row's text, which now drops the generic glyph the slot no
-        // longer needs — hence the re-rasterization alongside the redraw.
-        if landed {
-            self.needs_render = true;
-            self.sysui_text_dirty = true;
         }
     }
 
@@ -2799,6 +2826,69 @@ impl<C: CompositorConnection> Compositor<C> {
         Some(frame)
     }
 
+    fn bind_filtered_panel<U>(&self, program: &FilteredPanelProgram<U>) {
+        let [green, blue] = panel_color_shifts(self.colorblind_mode);
+        unsafe {
+            self.gl.use_program(Some(program.program));
+            self.gl.uniform_2_i32(
+                program.filters.as_ref(),
+                self.invert_colors.into(),
+                self.grayscale.into(),
+            );
+            self.gl.uniform_3_f32(
+                program.correction.as_ref(),
+                self.colorblind_mode as f32,
+                green,
+                blue,
+            );
+        }
+    }
+
+    // Compile the projected variants only for a panel that needs them.
+    // A failed compilation leaves the regular text or window program usable.
+    fn bind_panel_preview(&self) -> &WindowUniforms {
+        if self.panel_colors_active
+            && let Some(preview) = self.filtered_preview.get_or_init(|| {
+                self.filtered_panel_program(
+                    "filtered-preview",
+                    shaders::FILTERED_PREVIEW_FRAGMENT_SHADER,
+                    Self::window_uniforms,
+                )
+            })
+        {
+            self.bind_filtered_panel(preview);
+            return &preview.uniforms;
+        }
+        unsafe { self.gl.use_program(Some(self.program)) };
+        &self.win_uniforms
+    }
+
+    fn bind_panel_text(&self, proj: &[f32; 16], opacity: f32) -> Option<glow::UniformLocation> {
+        let u = if self.panel_colors_active
+            && self.colorblind_mode != 0
+            && let Some(text) = self.filtered_text.get_or_init(|| {
+                self.filtered_panel_program(
+                    "filtered-text",
+                    shaders::FILTERED_HUD_TEXT_FRAGMENT_SHADER,
+                    Self::hud_text_uniforms,
+                )
+            }) {
+            self.bind_filtered_panel(text);
+            &text.uniforms
+        } else {
+            unsafe { self.gl.use_program(Some(self.hud_text_program)) };
+            &self.hud_text_uniforms
+        };
+        unsafe {
+            self.gl
+                .uniform_matrix_4_f32_slice(u.projection.as_ref(), false, proj);
+            self.gl.uniform_1_i32(u.texture.as_ref(), 0);
+            self.gl.uniform_1_f32(u.opacity.as_ref(), opacity);
+            self.gl.active_texture(glow::TEXTURE0);
+        }
+        u.rect
+    }
+
     /// Use the same crop, alpha and shader reset for inline and floating previews.
     fn paint_system_ui_preview(
         &mut self,
@@ -2818,33 +2908,29 @@ impl<C: CompositorConnection> Compositor<C> {
             // The image through the ordinary window program, whose radius
             // uniform rounds it like any other drawn texture. Its uniforms
             // are sticky, so every one the pass cares about is written here.
-            self.gl.use_program(Some(self.program));
+            let uniforms = self.bind_panel_preview();
             self.gl
-                .uniform_matrix_4_f32_slice(self.win_uniforms.projection.as_ref(), false, proj);
-            self.gl.uniform_1_i32(self.win_uniforms.texture.as_ref(), 0);
+                .uniform_matrix_4_f32_slice(uniforms.projection.as_ref(), false, proj);
+            self.gl.uniform_1_i32(uniforms.texture.as_ref(), 0);
             self.gl.uniform_4_f32(
-                self.win_uniforms.uv_rect.as_ref(),
+                uniforms.uv_rect.as_ref(),
                 uv_rect[0],
                 uv_rect[1],
                 uv_rect[2],
                 uv_rect[3],
             );
-            self.gl.uniform_1_f32(self.win_uniforms.desat.as_ref(), 0.0);
+            self.gl.uniform_1_f32(uniforms.desat.as_ref(), 0.0);
             self.gl
-                .uniform_1_f32(self.win_uniforms.ripple_progress.as_ref(), -1.0);
+                .uniform_1_f32(uniforms.ripple_progress.as_ref(), -1.0);
             self.gl
-                .uniform_1_f32(self.win_uniforms.ripple_amplitude.as_ref(), 0.0);
-            self.gl.uniform_1_f32(self.win_uniforms.dim.as_ref(), 1.0);
+                .uniform_1_f32(uniforms.ripple_amplitude.as_ref(), 0.0);
+            self.gl.uniform_1_f32(uniforms.dim.as_ref(), 1.0);
+            self.gl.uniform_1_f32(uniforms.opacity.as_ref(), opacity);
             self.gl
-                .uniform_1_f32(self.win_uniforms.opacity.as_ref(), opacity);
-            self.gl.uniform_1_f32(
-                self.win_uniforms.radius.as_ref(),
-                panel::preview_radius(iw, ih),
-            );
+                .uniform_1_f32(uniforms.radius.as_ref(), panel::preview_radius(iw, ih));
+            self.gl.uniform_2_f32(uniforms.size.as_ref(), iw, ih);
             self.gl
-                .uniform_2_f32(self.win_uniforms.size.as_ref(), iw, ih);
-            self.gl
-                .uniform_4_f32(self.win_uniforms.rect.as_ref(), ix, iy, iw, ih);
+                .uniform_4_f32(uniforms.rect.as_ref(), ix, iy, iw, ih);
             self.gl.active_texture(glow::TEXTURE0);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             // A 1:1 X11 pixmap uses nearest sampling. Reduce aliasing
@@ -2892,22 +2978,22 @@ impl<C: CompositorConnection> Compositor<C> {
         use crate::backend::compositor_common::layout_strip as film;
 
         unsafe {
-            self.gl.use_program(Some(self.program));
+            let uniforms = self.bind_panel_preview();
             self.gl
-                .uniform_matrix_4_f32_slice(self.win_uniforms.projection.as_ref(), false, proj);
-            self.gl.uniform_1_i32(self.win_uniforms.texture.as_ref(), 0);
+                .uniform_matrix_4_f32_slice(uniforms.projection.as_ref(), false, proj);
+            self.gl.uniform_1_i32(uniforms.texture.as_ref(), 0);
             self.gl
-                .uniform_4_f32(self.win_uniforms.uv_rect.as_ref(), 0.0, 0.0, 1.0, 1.0);
+                .uniform_4_f32(uniforms.uv_rect.as_ref(), 0.0, 0.0, 1.0, 1.0);
             self.gl.active_texture(glow::TEXTURE0);
             // The window program's uniforms are sticky: the main pass leaves
             // the last window's `desat` (and any ripple) behind, so a
             // thumbnail drawn without resetting them inherits whatever was
             // on top — the reset `capture_window_thumbnail` also performs.
-            self.gl.uniform_1_f32(self.win_uniforms.desat.as_ref(), 0.0);
+            self.gl.uniform_1_f32(uniforms.desat.as_ref(), 0.0);
             self.gl
-                .uniform_1_f32(self.win_uniforms.ripple_progress.as_ref(), -1.0);
+                .uniform_1_f32(uniforms.ripple_progress.as_ref(), -1.0);
             self.gl
-                .uniform_1_f32(self.win_uniforms.ripple_amplitude.as_ref(), 0.0);
+                .uniform_1_f32(uniforms.ripple_amplitude.as_ref(), 0.0);
 
             let mut outlines = Vec::new();
             for (window, norm) in &live.windows {
@@ -2923,20 +3009,14 @@ impl<C: CompositorConnection> Compositor<C> {
                     outlines.push(rect);
                     continue;
                 };
+                self.gl.uniform_1_f32(uniforms.opacity.as_ref(), 1.0);
                 self.gl
-                    .uniform_1_f32(self.win_uniforms.opacity.as_ref(), 1.0);
+                    .uniform_1_f32(uniforms.radius.as_ref(), self.corner_radius);
+                self.gl.uniform_1_f32(uniforms.dim.as_ref(), 1.0);
                 self.gl
-                    .uniform_1_f32(self.win_uniforms.radius.as_ref(), self.corner_radius);
-                self.gl.uniform_1_f32(self.win_uniforms.dim.as_ref(), 1.0);
+                    .uniform_2_f32(uniforms.size.as_ref(), rect[2], rect[3]);
                 self.gl
-                    .uniform_2_f32(self.win_uniforms.size.as_ref(), rect[2], rect[3]);
-                self.gl.uniform_4_f32(
-                    self.win_uniforms.rect.as_ref(),
-                    rect[0],
-                    rect[1],
-                    rect[2],
-                    rect[3],
-                );
+                    .uniform_4_f32(uniforms.rect.as_ref(), rect[0], rect[1], rect[2], rect[3]);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
@@ -3002,10 +3082,69 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
+    /// All exits from the panel and dismiss renderers return through here.
+    /// Their GL programs are also used before the desktop color pass and must
+    /// start the next draw with neutral foreground colors.
+    fn render_system_ui(&mut self, proj: &[f32; 16]) {
+        self.set_panel_filters(true);
+        if self.system_ui.is_some() {
+            self.render_active_system_ui(proj);
+        } else {
+            self.render_system_ui_dismiss(proj);
+        }
+        self.set_panel_filters(false);
+    }
+
+    /// Convert solid color uniforms before the shader multiplies by alpha.
+    /// Window shadows and borders still use their ordinary shaders.
+    fn panel_color(&self, color: [f32; 4]) -> [f32; 4] {
+        if self.panel_colors_active {
+            filter_panel_color(
+                color,
+                self.invert_colors,
+                self.grayscale,
+                self.colorblind_mode,
+            )
+        } else {
+            color
+        }
+    }
+
+    fn set_panel_filters(&mut self, enabled: bool) {
+        let active = enabled && (self.invert_colors || self.grayscale || self.colorblind_mode != 0);
+        if self.panel_colors_active == active {
+            return;
+        }
+        self.panel_colors_active = active;
+        if !self.invert_colors && !self.grayscale {
+            return;
+        }
+        let invert = i32::from(active && self.invert_colors);
+        let grayscale = i32::from(active && self.grayscale);
+        unsafe {
+            for (program, location) in [
+                (
+                    self.glass_program,
+                    self.glass_uniforms.panel_filters.as_ref(),
+                ),
+                (
+                    self.hud_text_program,
+                    self.hud_text_uniforms.panel_filters.as_ref(),
+                ),
+            ] {
+                if let Some(location) = location {
+                    self.gl.use_program(Some(program));
+                    self.gl.uniform_2_i32(Some(location), invert, grayscale);
+                }
+            }
+            self.gl.use_program(None);
+        }
+    }
+
     /// Modal system UI drawn as a material-style card: dimmed scrim, drop
     /// shadow, rounded panel with a gradient accent ring, a search-field bar,
     /// and a selection pill under the highlighted list row.
-    fn render_system_ui(&mut self, proj: &[f32; 16]) {
+    fn render_active_system_ui(&mut self, proj: &[f32; 16]) {
         // The frame below mutates renderer state all over, so the overlay
         // cannot be borrowed out of `self` — and deep-cloning its strings on
         // every rendered frame is the one cost worth avoiding. Take it out,
@@ -3051,7 +3190,7 @@ impl<C: CompositorConnection> Compositor<C> {
 
         unsafe {
             self.gl.bind_vertex_array(Some(self.quad_vao));
-            let scrim = UiPalette::faded(ui.scrim, frame.scrim_alpha);
+            let scrim = self.panel_color(UiPalette::faded(ui.scrim, frame.scrim_alpha));
             self.gl.use_program(Some(self.hud_program));
             self.gl
                 .uniform_matrix_4_f32_slice(self.hud_uniforms.projection.as_ref(), false, proj);
@@ -3160,20 +3299,9 @@ impl<C: CompositorConnection> Compositor<C> {
                     stroke: None,
                 });
             }
-            self.gl.use_program(Some(self.hud_text_program));
-            self.gl.uniform_matrix_4_f32_slice(
-                self.hud_text_uniforms.projection.as_ref(),
-                false,
-                proj,
-            );
-            self.gl
-                .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
-            self.gl
-                .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), 1.);
-            self.gl.active_texture(glow::TEXTURE0);
+            let text_rect = self.bind_panel_text(proj, 1.0);
             let draw = |texture, [x, y, w, h]: panel::Rect| {
-                self.gl
-                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), x, y, w, h);
+                self.gl.uniform_4_f32(text_rect.as_ref(), x, y, w, h);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             };
@@ -3328,12 +3456,9 @@ impl<C: CompositorConnection> Compositor<C> {
                     viewport_x, viewport_y, viewport_w, viewport_h, 0.0, backdrop,
                 );
             } else if overlay.locked {
-                self.gl.clear_color(
-                    ui.lock_backdrop[0],
-                    ui.lock_backdrop[1],
-                    ui.lock_backdrop[2],
-                    ui.lock_backdrop[3],
-                );
+                // The opaque lock clear bypasses the fragment programs.
+                let [r, g, b, a] = self.panel_color(ui.lock_backdrop);
+                self.gl.clear_color(r, g, b, a);
                 self.gl.clear(glow::COLOR_BUFFER_BIT);
             } else {
                 // Scrim: dim the desktop behind the panel. The dim rides the
@@ -3345,7 +3470,7 @@ impl<C: CompositorConnection> Compositor<C> {
                 // desktop immediately. With motion off the spring snaps to
                 // target, the envelope is exactly 1.0, and the alpha is the
                 // old instant value.
-                let scrim = UiPalette::faded(ui.scrim, content_a);
+                let scrim = self.panel_color(UiPalette::faded(ui.scrim, content_a));
                 self.gl.use_program(Some(self.hud_program));
                 self.gl.uniform_matrix_4_f32_slice(
                     self.hud_uniforms.projection.as_ref(),
@@ -3394,13 +3519,9 @@ impl<C: CompositorConnection> Compositor<C> {
                 let spread = ui.spread(48.0);
                 self.gl
                     .uniform_1_f32(self.shadow_uniforms.spread.as_ref(), spread);
-                self.gl.uniform_4_f32(
-                    self.shadow_uniforms.shadow_color.as_ref(),
-                    ui.shadow[0],
-                    ui.shadow[1],
-                    ui.shadow[2],
-                    ui.shadow[3],
-                );
+                let [r, g, b, a] = self.panel_color(ui.shadow);
+                self.gl
+                    .uniform_4_f32(self.shadow_uniforms.shadow_color.as_ref(), r, g, b, a);
                 self.gl
                     .uniform_1_f32(self.shadow_uniforms.radius.as_ref(), radius);
                 self.gl
@@ -3888,8 +4009,8 @@ impl<C: CompositorConnection> Compositor<C> {
                     proj,
                 );
                 let ring = 1.5 * ui.ring_width;
-                let [ar, ag, ab, aa] = self.border_gradient_color_a;
-                let [br, bg, bb, ba] = self.border_gradient_color_b;
+                let [ar, ag, ab, aa] = self.panel_color(self.border_gradient_color_a);
+                let [br, bg, bb, ba] = self.panel_color(self.border_gradient_color_b);
                 self.gl
                     .uniform_1_f32(self.gradient_border_uniforms.border_width.as_ref(), ring);
                 self.gl.uniform_4_f32(
@@ -4025,17 +4146,7 @@ impl<C: CompositorConnection> Compositor<C> {
             }
 
             // Text sections.
-            self.gl.use_program(Some(self.hud_text_program));
-            self.gl.uniform_matrix_4_f32_slice(
-                self.hud_text_uniforms.projection.as_ref(),
-                false,
-                proj,
-            );
-            self.gl
-                .uniform_1_i32(self.hud_text_uniforms.texture.as_ref(), 0);
-            self.gl
-                .uniform_1_f32(self.hud_text_uniforms.opacity.as_ref(), content_a);
-            self.gl.active_texture(glow::TEXTURE0);
+            let text_rect = self.bind_panel_text(proj, content_a);
             let previous_scissor_enabled = self.gl.is_enabled(glow::SCISSOR_TEST);
             let mut previous_scissor = [0; 4];
             self.gl
@@ -4065,13 +4176,8 @@ impl<C: CompositorConnection> Compositor<C> {
                     vec![([tx, ty], None)]
                 };
                 for ([px, py], clip) in passes {
-                    self.gl.uniform_4_f32(
-                        self.hud_text_uniforms.rect.as_ref(),
-                        px,
-                        py,
-                        w as f32,
-                        h as f32,
-                    );
+                    self.gl
+                        .uniform_4_f32(text_rect.as_ref(), px, py, w as f32, h as f32);
                     self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                     let draw = |region| {
                         self.sysui_apply_list_clip(
@@ -4103,8 +4209,7 @@ impl<C: CompositorConnection> Compositor<C> {
             if let (Some(frame), Some((tex, w, h))) = (detail.image, image)
                 && let Some([ix, iy, iw, ih]) = panel::letterbox(frame, w as f32, h as f32)
             {
-                self.gl
-                    .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), ix, iy, iw, ih);
+                self.gl.uniform_4_f32(text_rect.as_ref(), ix, iy, iw, ih);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                 self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
@@ -4145,8 +4250,7 @@ impl<C: CompositorConnection> Compositor<C> {
                     else {
                         continue;
                     };
-                    self.gl
-                        .uniform_4_f32(self.hud_text_uniforms.rect.as_ref(), ix, iy, iw, ih);
+                    self.gl.uniform_4_f32(text_rect.as_ref(), ix, iy, iw, ih);
                     self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                     self.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 }
@@ -6404,14 +6508,12 @@ impl<C: CompositorConnection> Compositor<C> {
             self.update_vrr_state(focused);
         }
 
-        // Track render diagnostics only when info logging is enabled; default
-        // runs avoid the atomic counters and realtime-clock read entirely.
-        if log::log_enabled!(log::Level::Info) {
-            static RENDER_LOG_COUNT: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
-            let count = RENDER_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Track render diagnostics only when debug logging is enabled.
+        // Reuse the same monotonic timestamp as the frame profiler.
+        if log::log_enabled!(log::Level::Debug) {
+            let (count, rate) = self.frame_stats.observe_render_attempt(bench_frame_start);
             if count < 5 || count % 500 == 0 {
-                log::info!(
+                log::debug!(
                     "[compositor::render_frame] frame={} scene={} tracked={}",
                     count,
                     scene.len(),
@@ -6419,24 +6521,10 @@ impl<C: CompositorConnection> Compositor<C> {
                 );
             }
 
-            static RENDER_FREQ_COUNT: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
-            static RENDER_FREQ_EPOCH: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let epoch = RENDER_FREQ_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-            if epoch == 0 {
-                RENDER_FREQ_EPOCH.store(now_ms, std::sync::atomic::Ordering::Relaxed);
-            }
-            let fc = RENDER_FREQ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if now_ms - epoch >= 2000 {
-                let elapsed = (now_ms - epoch) as f64 / 1000.0;
-                log::info!(
+            if let Some(rate) = rate {
+                log::debug!(
                     "[compositor::render_freq] {:.1} renders/sec (needs_render={}, focused={:?}, dmg raw={} marked={} unresolved={} untracked={})",
-                    fc as f64 / elapsed,
+                    rate,
                     self.needs_render,
                     focused,
                     crate::backend::damage_diag::RAW.load(std::sync::atomic::Ordering::Relaxed),
@@ -6446,8 +6534,6 @@ impl<C: CompositorConnection> Compositor<C> {
                     crate::backend::damage_diag::UNTRACKED
                         .load(std::sync::atomic::Ordering::Relaxed),
                 );
-                RENDER_FREQ_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
-                RENDER_FREQ_EPOCH.store(now_ms, std::sync::atomic::Ordering::Relaxed);
             }
         }
 
@@ -6641,7 +6727,8 @@ impl<C: CompositorConnection> Compositor<C> {
                 self.pending_wallpaper = None;
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                log::warn!("compositor: async wallpaper loader disconnected");
+                // The shared decoder reports the actual cause. This also
+                // covers an ordinary missing or unreadable image.
                 self.wallpaper_load_failed = true;
                 self.pending_wallpaper = None;
             }
@@ -6688,8 +6775,8 @@ impl<C: CompositorConnection> Compositor<C> {
                     if let Some(mw) = self.monitor_wallpapers.get_mut(*idx) {
                         mw.load_failed = true;
                     }
-                    log::warn!(
-                        "compositor: async monitor wallpaper loader [{}] disconnected",
+                    log::debug!(
+                        "compositor: monitor wallpaper [{}] finished without an image",
                         idx
                     );
                     false
@@ -9827,22 +9914,24 @@ impl<C: CompositorConnection> Compositor<C> {
         // clients — and above the shade: a monitor's unlock prompt belongs on
         // top of the shade it is asking to lift, and every other panel is
         // drawn on an output that is not locked.
-        if self.system_ui.is_some() {
+        if self.system_ui.is_some() || self.system_ui_dismiss.is_some() {
             self.render_system_ui(&proj);
-        } else if self.system_ui_dismiss.is_some() {
-            self.render_system_ui_dismiss(&proj);
         }
 
-        // Keep the repair scissor active through post-processing and overlays,
-        // then reset it before the final brightness multiply / capture / swap.
+        // Dim the late chrome too. Keep the repair in GL coordinates for both
+        // brightness and the presented snapshot, then unclip local captures.
+        let repair_scissor = use_scissor.then_some(damage_scissor);
+        if self.needs_final_brightness()
+            && let Some(region) =
+                final_brightness_region(self.screen_w, self.screen_h, repair_scissor)
+        {
+            self.apply_final_brightness(&proj, region);
+        }
         if use_scissor {
             unsafe {
                 self.gl.disable(glow::SCISSOR_TEST);
             }
         }
-
-        // Final brightness after toast/OSD/system UI so idle dim covers chrome.
-        self.apply_final_brightness(&proj);
 
         // Capture before swapping: the graphics back buffer's contents are no
         // longer defined after SwapBuffers, which caused intermittent black or
@@ -9874,8 +9963,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // buffer is still defined. A valid persistent texture follows partial
         // repair damage incrementally; first/invalid snapshots copy the full
         // output so they never depend on EGL/GLX buffer-age history.
-        let presented_scene_copied =
-            self.capture_presented_scene_candidate(use_scissor.then_some(damage_scissor));
+        let presented_scene_copied = self.capture_presented_scene_candidate(repair_scissor);
 
         let sync_frames: Vec<_> = sync_snapshot
             .as_ref()
@@ -9947,6 +10035,7 @@ impl<C: CompositorConnection> Compositor<C> {
             self.needs_render = true;
             return false;
         }
+        self.last_swapped_focus = focused;
         // Reuse the exact swap boundary. Zone bookkeeping must not inflate
         // the time reported inside GLX/EGL or enter a failed swap's history.
         self.frame_profiler.checkpoint_at("snapshot", swap_start);
@@ -10334,6 +10423,20 @@ mod tests {
             presented_scene_copy_plan(false, true, Some((10, 20, 30, 40)), 3840, 2160),
             PresentedSceneCopyPlan::Disabled
         );
+    }
+
+    #[test]
+    fn final_brightness_uses_only_the_repaired_gl_pixels() {
+        use super::final_brightness_region;
+        let region = |repair| final_brightness_region(1280, 800, repair);
+        assert_eq!(region(None), Some((0, 0, 1280, 800)));
+        // The bottom-left origin was applied when the repair scissor was built.
+        let partial = Some((240, 37, 800, 560));
+        assert_eq!(region(partial), partial);
+        assert_eq!(region(Some((-3, 780, 10, 90))), Some((0, 780, 7, 20)));
+        assert_eq!(region(Some((1280, 0, 10, 20))), None);
+        assert_eq!(region(Some((7, 9, 0, 20))), None);
+        assert_eq!(final_brightness_region(0, 800, None), None);
     }
 
     #[test]
@@ -10852,6 +10955,91 @@ mod tests {
 
 #[cfg(test)]
 mod glass_backdrop_contract_tests {
+    #[test]
+    fn panel_uniforms_follow_the_desktop_color_order() {
+        use super::filter_panel_color;
+
+        let rgba = [1.0, 0.0, 0.0, 0.75];
+        assert_eq!(filter_panel_color(rgba, false, false, 0), rgba);
+        assert_eq!(
+            filter_panel_color(rgba, true, false, 0),
+            [0.0, 1.0, 1.0, 0.75]
+        );
+        for (invert, expected) in [(false, 0.2126), (true, 0.7874)] {
+            let [r, g, b, a] = filter_panel_color(rgba, invert, true, 0);
+            assert!((r - expected).abs() < 1e-6);
+            assert_eq!([g, b, a], [r, r, 0.75]);
+        }
+    }
+
+    #[test]
+    fn panel_colorblind_projection_preserves_neutrals_and_alpha() {
+        use super::filter_panel_color;
+
+        let c = [212. / 255., 42. / 255., 18. / 255., 0.75];
+        for (mode, expected) in [(1, [212, 65, 102]), (2, [212, 112, 117]), (3, [212, 43, 0])] {
+            for gray in 0..=255 {
+                let value = gray as f32 / 255.;
+                let rgba = [value, value, value, 0.25];
+                assert_eq!(filter_panel_color(rgba, false, false, mode), rgba);
+            }
+            let [r, g, b, a] = filter_panel_color(c, false, false, mode);
+            assert_eq!(a, c[3]);
+            assert_eq!([r, g, b].map(|v| (255. * v).round() as u8), expected);
+            let gray = 1.0 - (r * 0.2126 + g * 0.7152 + b * 0.0722);
+            let [r, g, b, a] = filter_panel_color(c, true, true, mode);
+            assert!((r - gray).abs() < 1e-6);
+            assert_eq!([g, b, a], [r, r, c[3]]);
+        }
+    }
+
+    #[test]
+    fn late_panel_filters_match_premultiplied_blending_and_reset_for_clients() {
+        use super::super::shaders::*;
+
+        for shader in [
+            FRAGMENT_SHADER,
+            SHADOW_FRAGMENT_SHADER,
+            BORDER_FRAGMENT_SHADER,
+            GRADIENT_BORDER_FRAGMENT_SHADER,
+            HUD_FRAGMENT_SHADER,
+        ] {
+            assert!(!shader.contains("u_panel_filters"));
+        }
+        for shader in [
+            FILTERED_PREVIEW_FRAGMENT_SHADER,
+            FILTERED_HUD_TEXT_FRAGMENT_SHADER,
+            GLASS_FRAGMENT_SHADER,
+            HUD_TEXT_FRAGMENT_SHADER,
+        ] {
+            assert!(shader.contains("frag_color = panel_color("));
+            assert!(shader.contains("vec3(c.a) - c.rgb"));
+            assert!(shader.contains("dot(c.rgb, vec3(0.2126, 0.7152, 0.0722))"));
+        }
+        for shader in [HUD_TEXT_FRAGMENT_SHADER, GLASS_FRAGMENT_SHADER] {
+            assert!(!shader.contains("u_panel_projection"));
+        }
+        for shader in [
+            FILTERED_PREVIEW_FRAGMENT_SHADER,
+            FILTERED_HUD_TEXT_FRAGMENT_SHADER,
+        ] {
+            assert!(shader.contains("c.gb = clamp(c.gb + d * u_panel_projection.yz"));
+        }
+        // Invert the sampled background back to its original space before
+        // tinting the glass. The fragment applies the output filter once.
+        let glass = GLASS_FRAGMENT_SHADER;
+        assert!(
+            glass.find("backdrop = vec3(1.0) - backdrop;").unwrap()
+                < glass.find("mix(backdrop, u_tint.rgb").unwrap()
+        );
+        let body = compact_item(include_str!("render.rs"), "fn render_system_ui(");
+        for draw in ["render_active_system_ui(", "render_system_ui_dismiss("] {
+            let draw = body.find(draw).unwrap();
+            assert!(body.find("set_panel_filters(true)").unwrap() < draw);
+            assert!(draw < body.find("set_panel_filters(false)").unwrap());
+        }
+    }
+
     /// The compact source of one `fn` item, without whitespace, so a needle
     /// cannot match a mention in another function.
     fn compact_item(source: &str, needle: &str) -> String {

@@ -93,6 +93,90 @@ fn texture(image: &gtk::Image) -> Option<gtk::gdk::Texture> {
 
 #[test]
 #[ignore = "requires a private X11 or native Wayland display; run in its own process"]
+fn native_watched_splice_revalidates_retained_thumbnails() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.0.join("images");
+    fs::create_dir(&source).unwrap();
+    let name = "first.png";
+    let path = source.join(name);
+    let marker = source.join("z-last");
+    let count = row_model::MAX_COMBINED_CHANGE as u32 + 2;
+    fs::write(&path, PNG).unwrap();
+    for index in 1..count {
+        fs::File::create_new(source.join(format!("middle-{index}"))).unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.WatchedThumbnail")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &source,
+        &fixture.0,
+        &[],
+        &copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    let grid = descendants(window.upcast_ref())
+        .into_iter()
+        .find_map(|widget| {
+            let grid = widget.downcast::<gtk::GridView>().ok()?;
+            (grid.widget_name() == "jwm-files-grid").then_some(grid)
+        })
+        .unwrap();
+    let selection = grid.model().and_downcast::<gtk::MultiSelection>().unwrap();
+    let rows = selection
+        .model()
+        .and_downcast::<row_model::FileRowModel>()
+        .unwrap();
+    until(|| rows.n_items() == count, "initial listing committed");
+    window.activate_action("win.show-grid", None).unwrap();
+    let painted = || image_named(&grid, name).and_then(|image| texture(&image));
+    until(|| painted().is_some(), "initial PNG is visible");
+    after_paint(&window);
+    let retained = rows.item(0).unwrap();
+    let original = rows.snapshot()[0].clone();
+    assert_eq!(original.name, name);
+    // Keep all metadata in the listing identical. Only the thumbnail
+    // loader's validated version can distinguish this in-place edit.
+    let rewrite = |bytes: &[u8]| {
+        assert_eq!(bytes.len(), PNG.len());
+        fs::write(&path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(original.modified.unwrap()))
+            .unwrap();
+    };
+    rewrite(&[0; PNG.len()]);
+    fs::File::create_new(&marker).unwrap();
+    until(|| rows.n_items() == count + 1, "append committed");
+    assert_eq!(rows.snapshot()[0], original);
+    assert_eq!(rows.item(0).as_ref(), Some(&retained));
+    until(
+        || {
+            image_named(&grid, name)
+                .is_some_and(|image| texture(&image).is_none() && image.icon_name().is_some())
+        },
+        "retained invalid PNG clears stale pixels",
+    );
+    after_paint(&window);
+    rewrite(PNG);
+    fs::remove_file(marker).unwrap();
+    until(
+        || rows.n_items() == count && painted().is_some(),
+        "retained row gets new validated pixels",
+    );
+    assert_eq!(rows.item(0), Some(retained));
+    assert_eq!(rows.snapshot()[0], original);
+    window.close();
+}
+
+#[test]
+#[ignore = "requires a private X11 or native Wayland display; run in its own process"]
 fn grid_thumbnails_follow_exact_paths_and_clear_replaced_tiles() {
     gtk::init().unwrap();
     let fixture = Fixture::new();

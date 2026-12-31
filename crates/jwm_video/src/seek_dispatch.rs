@@ -90,6 +90,10 @@ impl SeekDispatch {
             .is_some_and(|(id, _)| source == Some(id))
     }
 
+    pub(crate) fn cancel(&self) {
+        self.mailbox.replace(None);
+    }
+
     pub(crate) fn close(&self) {
         self.mailbox.close();
     }
@@ -183,13 +187,25 @@ mod tests {
         assert_eq!(calls.borrow()[1].1, (2, 4.));
         assert!(calls.borrow()[1].0.duration_since(calls.borrow()[0].0) >= MIN_INTERVAL);
         assert!(!state.pending_for(Some(2)));
-        state.request(Some((2, 5.)), dispatch);
+        state.request(Some((2, 5.)), dispatch.clone());
+        state.cancel();
+        assert!(!state.pending_for(Some(2)));
+        while state.mailbox.armed.get() {
+            context.iteration(true);
+        }
+        assert_eq!(calls.borrow().len(), 2);
+        state.request(Some((2, 6.)), dispatch.clone());
+        while calls.borrow().len() < 3 {
+            context.iteration(true);
+        }
+        assert_eq!(calls.borrow()[2].1, (2, 6.));
+        state.request(Some((2, 7.)), dispatch);
         state.close();
         // Drain the one outstanding timer, without permitting a seek.
         while state.mailbox.armed.get() {
             context.iteration(true);
         }
-        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(calls.borrow().len(), 3);
     }
 
     #[test]

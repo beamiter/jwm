@@ -69,6 +69,7 @@ impl Server {
                         if let Err(err) = display.borrow_mut().dispatch_clients(state) {
                             log::warn!("wayland dispatch_clients failed: {err:?}");
                         }
+                        state.finish_ime_key_releases();
                         state.request_client_flush();
                         Ok(PostAction::Continue)
                     },
@@ -109,11 +110,61 @@ impl Server {
         })
     }
 
-    pub(crate) fn start_xwayland(&self) -> Result<(), BackendError> {
+    pub(crate) fn start_xwayland(&self, enabled: bool) -> Result<(), BackendError> {
         crate::backend::wayland::xwayland::start_nested(
             &self.display_handle,
             self.event_loop.handle(),
             self.child_environment.clone(),
+            enabled,
         )
+    }
+}
+
+/// Retire client buffers while the renderer is still bound. In particular,
+/// Mesa's wl_drm buffer destructors need their EGL state even after the event
+/// loop stops. The wl_display itself must survive the later EGL unbind.
+pub(crate) fn disconnect_clients(display: &DisplayHandle) {
+    use smithay::reexports::wayland_server::backend::DisconnectReason;
+
+    let backend = display.backend_handle();
+    // with_all_clients holds the backend lock. Disconnect outside the visit.
+    let mut clients = Vec::new();
+    backend.with_all_clients(|id| clients.push(id));
+    for id in clients {
+        backend.kill_client(id, DisconnectReason::ConnectionClosed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn nested_shutdown_retires_only_its_clients_while_the_display_is_live() {
+        let display = Display::<()>::new().unwrap();
+        let other = Display::<()>::new().unwrap();
+        let handle = display.handle();
+        let mut backend = handle.backend_handle();
+        let mut host = other.handle().backend_handle();
+        let (peer, _outer) = UnixStream::pair().unwrap();
+        let outer = host.insert_client(peer, Arc::new(())).unwrap();
+        for count in [0, 1, 4] {
+            let mut connections = Vec::new();
+            for _ in 0..count {
+                let (peer, stream) = UnixStream::pair().unwrap();
+                connections.push((backend.insert_client(peer, Arc::new(())).unwrap(), stream));
+            }
+            let mut visited = Vec::new();
+            backend.with_all_clients(|id| visited.push(id));
+            assert_eq!(visited.len(), count);
+            assert!(connections.iter().all(|(id, _)| visited.contains(id)));
+            disconnect_clients(&handle);
+            for (id, _) in connections {
+                assert!(backend.get_client_data(id).is_err());
+            }
+            backend.with_all_clients(|_| panic!("client left on nested display"));
+            assert!(host.get_client_data(outer.clone()).is_ok());
+        }
     }
 }

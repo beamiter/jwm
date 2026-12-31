@@ -360,6 +360,7 @@ fn canonical_modifier(value: &str) -> Option<&'static str> {
 }
 
 fn canonical_chord(modifiers: &[String], key: &str) -> String {
+    let key = Config::canonical_key_name(key);
     let mut canonical = modifiers
         .iter()
         .filter_map(|modifier| canonical_modifier(modifier))
@@ -2312,6 +2313,30 @@ mod tests {
         let diagnostics = config.diagnostics();
         assert!(!has_unreachable_rule_diagnostic(&diagnostics, 1));
         assert!(!has_unreachable_rule_diagnostic(&diagnostics, 3));
+    }
+
+    #[test]
+    fn keypad_page_aliases_collide_only_with_the_same_keypad_chord() {
+        for (alias, key, plain) in [
+            ("KP_Prior", "KP_Page_Up", "Page_Up"),
+            ("KP_Next", "KP_Page_Down", "Page_Down"),
+        ] {
+            let mut config = Config::default();
+            config.inner.keybindings.keys = vec![
+                binding(&["Ctrl"], alias, "app_launcher"),
+                binding(&["Control"], key, "notification_center"),
+                binding(&["Control"], plain, "app_launcher"),
+            ];
+            let diagnostics = config.diagnostics();
+            assert!(diagnostics.issues().iter().any(|issue| {
+                issue.path == "keybindings.keys[1]"
+                    && issue.message.contains("unreachable")
+                    && issue.message.contains(&format!("Control+{key}"))
+            }));
+            assert!(!diagnostics.issues().iter().any(|issue| {
+                issue.path == "keybindings.keys[2]" && issue.message.contains("unreachable")
+            }));
+        }
     }
 
     #[test]

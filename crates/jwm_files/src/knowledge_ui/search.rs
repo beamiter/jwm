@@ -20,6 +20,7 @@ use super::{
 use crate::device_release;
 use gtk4::{self as gtk, prelude::*};
 use jwm_content_index::{QuestionTokenizer, english_question_evidence};
+use jwm_content_ui::results::current_row_index;
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     local_source::LocalSourceError,
@@ -515,9 +516,11 @@ impl Pane {
             }
         });
         let weak = Rc::downgrade(view);
-        self.results.connect_row_activated(move |_, row| {
-            if let Some(view) = weak.upgrade() {
-                view.collect_search_hit(row.index());
+        self.results.connect_row_activated(move |list, row| {
+            if let Some(view) = weak.upgrade()
+                && let Some(index) = current_row_index(list, row)
+            {
+                view.collect_search_hit(index);
             }
         });
         let weak = Rc::downgrade(view);
@@ -589,6 +592,10 @@ impl Pane {
         } else {
             self.focus_query();
         }
+    }
+
+    pub(super) fn set_busy(&self, busy: bool) {
+        jwm_content_ui::accessibility::set_busy(&self.results, busy);
     }
 
     pub(super) fn prepare(&self, query: &Query) {

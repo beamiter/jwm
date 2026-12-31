@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Exercise actual native layer-shell surfaces in a private nested JWM session.
 
-The outer Xvfb display only supplies a nested output and physical pointer input;
-all three panels and the test task use the real Wayland protocols. XWayland is
+The private host only supplies a nested output and pointer input. Use
+--dri3-render-node for wayland-x11, which needs DRI3 support absent in Xvfb.
+All three panels and the test task use the real Wayland protocols. XWayland is
 checked separately with xmessage. Saves compositor screenshots and raw state.
 DRM/KMS physical-session acceptance remains a distinct matrix, never inferred
 from this nested run. Build jwm with backend-wayland-nested. The full run
@@ -21,9 +22,11 @@ import struct
 import subprocess
 import tempfile
 import time
+from fixtures.shared_shell_agents import AgentHeader
 from fixtures.shell_screenshots import pixel_data, screenshot_path
-from fixtures.status_bar_selection import generated_status_bar
-from fixtures.xvfb import start_xvfb
+from fixtures.status_bar_selection import check_shell_theme, generated_status_bar, select_shell_theme
+from fixtures.xvfb import desktop_environment, start_xvfb
+from private_x11_glx import FIXTURE
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,6 +39,8 @@ def main():
     parser.add_argument("--hover-only", action="store_true", help="check native edge dwell, wheel and drag behavior without a second frontend or app fixture")
     parser.add_argument("--keyboard-mode", action="store_true", help="Verify explicit native sidebar focus and real app key delivery")
     parser.add_argument("--backend", choices=("wayland-x11", "wayland-winit"), default="wayland-winit")
+    parser.add_argument("--dri3-render-node", type=Path,
+                        help="Run on a private headless Sway and Xwayland using this DRM render node")
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--shell-bin", type=Path, default=ROOT / "crates/jwm_shell/target/debug/jwm-shell")
     parser.add_argument("--client-bin", type=Path, default=ROOT / "crates/jwm_shell/target/debug/examples/native_shell_client")
@@ -61,26 +66,23 @@ def main():
     result = {"backend": args.backend, "bar": args.bar, "size": [width, height], "theme": args.theme,
               "host_scale": args.host_scale, "transport": "native_wayland_layer_shell", "status": "running", "steps": [], "screenshots": []}
     children = []
+    host = FIXTURE.Children()
+    session_process = None
     launched_application = None
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="jwm-native-shell-") as temporary:
         work = Path(temporary)
         # This fixture checks presentation warnings and frontend status logs.
         # Keep the caller's log filter from silencing either signal.
-        env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11", NO_AT_BRIDGE="1",
+        env = dict(desktop_environment(work), LIBGL_ALWAYS_SOFTWARE="1", GDK_BACKEND="x11", NO_AT_BRIDGE="1",
                    RUST_LOG="info,smithay=warn",
                    JWM_SHELL_BIN=str(args.shell_bin.resolve()), WINIT_X11_SCALE_FACTOR=str(args.host_scale))
         # The outer Xvfb display is for winit. Run Relm on JWM's Wayland socket
         # without waiting for the nested XWayland server to start.
         if args.bar == "relm_bar":
             env["GDK_BACKEND"] = "wayland"
-        for name in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "JWM_SOCKET",
-                     "JWM_BACKEND", "JWM_DESKTOP_SHELL_BACKEND", "JWM_DESKTOP_SHELL", "JWM_BAR_LAYOUT"):
-            env.pop(name, None)
-        for name in ("CONFIG", "CACHE", "DATA", "STATE", "RUNTIME", "PICTURES"):
-            path = work / name.lower()
-            path.mkdir(mode=0o700)
-            env[f"XDG_{name}_HOME" if name in ("CONFIG", "CACHE", "DATA", "STATE") else f"XDG_{name}_DIR"] = str(path)
+        if os.environ.get("JWM_NESTED_XWAYLAND") == "0":
+            env["JWM_NESTED_XWAYLAND"] = "0"
         env["XBAR_CONFIG"] = str(work / "xbar.toml")
         (work / "xbar.toml").write_text(f'theme="{args.theme}"\nui_theme="inherit"\n[edge_shell]\nenabled=true\n')
         (work / "bin").mkdir()
@@ -176,12 +178,12 @@ def main():
             key = "index" if kind == "workspace" else "id"
             return next(item["rect"] for item in row["controls"] if item["kind"] == kind and item.get(key) == identity)
 
-        def pointer(x, y, click=False):
+        def pointer(x, y, click=False, *, button=1):
             run("xdotool", "windowfocus", outer)
             run("xdotool", "mousemove", "--window", outer, int(x), int(y))
             time.sleep(0.15)
             if click:
-                run("xdotool", "click", "1")
+                run("xdotool", "click", str(button))
 
         def reveal_left():
             # Allow the configured dwell before waiting for the slide to finish.
@@ -197,7 +199,9 @@ def main():
             assert data[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", data[16:24]) == (width, height)
             destination = evidence / f"{name}.png"
             destination.write_bytes(data)
-            result["screenshots"].append(screenshot_path(destination, ROOT))
+            artifact = screenshot_path(destination, ROOT)
+            if artifact not in result["screenshots"]:
+                result["screenshots"].append(artifact)
             return destination
 
         def changed_pixels(first, second, rectangle):
@@ -209,6 +213,19 @@ def main():
         def record(step):
             result["steps"].append(step)
             print("PASS:", step, flush=True)
+
+        def finish_session():
+            # A compositor which died after its last screenshot must not pass.
+            # Keep this distinct from the best-effort failure cleanup below.
+            if session_process.poll() is None:
+                FIXTURE.command(work / "runtime/jwm-ipc.sock", "quit", {})
+                result["session_exit"] = session_process.wait(timeout=10)
+            else:
+                result["session_exit"] = session_process.returncode
+                raise RuntimeError(f"nested session exited before quit ({session_process.returncode})")
+            if result["session_exit"]:
+                raise RuntimeError(f"nested session exited uncleanly ({result['session_exit']})")
+            record("private compositor acknowledges quit and exits cleanly")
 
         def exercise_hover():
             pointer(width // 2, height // 2)
@@ -316,7 +333,8 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                         digest.update(chunk)
                     versions[role] = {"path": str(path.resolve()), "sha256": digest.hexdigest()}
             (evidence / "binaries.sha256.json").write_text(json.dumps(versions, indent=2) + "\n")
-            dependencies = ["Xvfb", "xdotool", "dbus-run-session"]
+            servers = ["sway", "Xwayland", "xdpyinfo"] if args.dri3_render_node else ["Xvfb"]
+            dependencies = [*servers, "xdotool", "dbus-run-session"]
             if not args.hover_only:
                 dependencies.append("xmessage")
             for name in dependencies:
@@ -324,7 +342,12 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             (work / "bin" / args.bar).symlink_to(bar)
             if not args.hover_only and args.second_bar != args.bar:
                 (work / "bin" / args.second_bar).symlink_to(second)
-            env["DISPLAY"] = start_xvfb(spawn, width, height)
+            if args.dri3_render_node:
+                env["DISPLAY"] = host.xwayland(env, evidence, args.dri3_render_node)
+                result["display_server"] = "headless_sway_xwayland_dri3"
+            else:
+                env["DISPLAY"] = start_xvfb(spawn, width, height)
+                result["display_server"] = "Xvfb"
             run(args.bin_dir / "jwm", "--backend", args.backend, "--gen-config")
             config = work / "config/jwm/config_wayland.toml"
             text = config.read_text()
@@ -338,12 +361,13 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                                "wallpaper_effect": '"off"', "wallpaper_colors": "false",
                                "status_bar_height": "42", "status_bar_padding": "5"}.items():
                 text = re.sub(r'(?m)^' + key + r' = .*$', f'{key} = {value}', text)
+            text, ui_theme = select_shell_theme(text, args.theme)
             config.write_text(text)
             if args.generated_status_bar:
                 assert generated_status_bar(config.read_text(), args.bar) == original_status_bar
                 result["generated_status_bar"] = original_status_bar
             run(args.bin_dir / "jwm", "--backend", args.backend, "--check-config")
-            spawn("dbus-run-session", "--", args.bin_dir / "jwm", "--backend", args.backend)
+            session_process = spawn("dbus-run-session", "--", args.bin_dir / "jwm", "--backend", args.backend)
             outer = wait_for(lambda: run("xdotool", "search", "--name", "JWM ").splitlines()[0], "nested output window")
             # Xvfb has no parent WM to honor winit's EWMH fullscreen request.
             # Set this private nested output to the physical matrix dimensions
@@ -362,6 +386,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 result["generated_top_bar"] = {"pid": selected["pid"], "window": selected["window"], "sha256": actual_sha256}
                 record("generated status_bar retained and actual selected executable bytes verified")
             initial = ready()
+            result["initial_ui_theme"] = check_shell_theme(msg, wait_for, ui_theme)
             host_pid = initial["host"]["pid"]
             assert initial["outputs"][0]["scale"] == 1.0, "Inner output scale must match native wl_output, independently of host DPI"
             result["initial_state"] = initial
@@ -398,6 +423,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             if args.hover_only:
                 exercise_hover()
                 assert ready()["host"]["pid"] == host_pid
+                finish_session()
                 result["status"] = "passed"
                 print(json.dumps({"status": result["status"], "evidence": str(evidence)}))
                 return
@@ -422,19 +448,8 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 def publish_session(status, revision):
                     registered["status"], registered["revision"] = status, revision
                     return msg("register_agent_session", {"wm_instance_id":context["wm_instance_id"], "session":registered})
-                publish_session("running", 1)
-                wait_for(lambda: msg("get_agent_summary")["running"] == 1, "actual registry running summary")
-                wait_for(lambda: "agent summary: Agents 1 run" in (evidence / "session.log").read_text(), "default header consumes running summary")
-                publish_session("waiting", 2)
-                wait_for(lambda: msg("get_agent_summary")["waiting"] == 1, "actual registry waiting transition")
-                wait_for(lambda: "shared agents: Agents 0 run · 1 wait" in (evidence / "session.log").read_text(), "shared sidebar consumes waiting summary")
-                def agent_notices():
-                    return [row for row in msg("get_notifications")["notifications"] if row["app"] == "JWM Agents"]
-                notices = wait_for(lambda: agent_notices(), "waiting transition creates one quiet notification")
-                assert len(notices) == 1, notices
-                publish_session("waiting", 3)
-                assert [row["id"] for row in agent_notices()] == [row["id"] for row in notices], "waiting heartbeat duplicated its notification"
-                capture("agent-summary-waiting")
+                header = AgentHeader(args.bar, evidence, capture, msg, wait_for)
+                target_point, notice_id = header.publish_and_locate(publish_session, width)
                 left = next(row for row in inspected_controls() if row["output"] == 0 and row["edge"] == "left")
                 toggle = next(row["rect"] for row in left["controls"] if row["kind"] == "agent_toggle")
                 assert not any(row["kind"] == "agent_sessions" for row in left["controls"]), "Agent section must start collapsed"
@@ -442,26 +457,20 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 time.sleep(0.2)
                 assert not msg("get_system_ui")["active"], "expansion must not launch or focus a terminal"
                 capability = msg("get_agent_summary")
-                if capability.get("picker_available", False):
-                    pointer(toggle[0] + toggle[2] / 2, toggle[1] + toggle[3] + 8 + 14, True)
-                    wait_for(lambda: msg("get_system_ui")["kind"] == "launcher", "expanded Agent entry opens canonical session picker")
-                    capture("agent-sidebar-session-picker")
-                    run("xdotool", "key", "Escape")
-                    time.sleep(0.2)
-                    pointer(toggle[0] + toggle[2] / 2, toggle[1] + toggle[3] / 2, True)
-                    pointer(width * 0.38, 25, True)
-                    wait_for(lambda: msg("get_system_ui")["kind"] == "launcher", "header activity summary opens the same session picker")
-                    capture("agent-header-session-picker")
-                    run("xdotool", "key", "Escape")
-                else:
-                    result["agent_picker_unavailable"] = capability.get("picker_unavailable_reason", "this backend does not render compositor-owned modal UI")
-                    capture("agent-picker-unavailable")
-                    pointer(toggle[0] + toggle[2] / 2, toggle[1] + toggle[3] / 2, True)
-                    pointer(width * 0.38, 25, True)
-                    assert not msg("get_system_ui")["active"], "unavailable picker must not acquire invisible modal grabs"
+                assert capability.get("picker_available"), capability
+                # The offline inspector describes a collapsed panel. The live
+                # disclosure adds a single row beneath the toggle.
+                pointer(toggle[0] + toggle[2] / 2, toggle[1] + toggle[3] + 8 + 14, True)
+                wait_for(lambda: msg("get_system_ui")["kind"] == "launcher", "expanded Agent entry opens canonical session picker")
+                capture("agent-sidebar-session-picker")
+                run("xdotool", "key", "Escape")
+                wait_for(lambda: not msg("get_system_ui")["active"], "session picker releases modal focus")
+                pointer(toggle[0] + toggle[2] / 2, toggle[1] + toggle[3] / 2, True)
+                header.exercise(target_point, lambda x, y, button=1: pointer(x, y, True, button=button),
+                                lambda key: run("xdotool", "key", key), "agent-header-session-picker")
                 publish_session("running", 4)
                 msg("unregister_agent_session", {"wm_instance_id":context["wm_instance_id"], "session_id":registered["session_id"], "host_id":registered["host_id"], "host_incarnation":registered["host_incarnation"]})
-                result["agent_summary_fixture"] = {"kind":"synthetic registered metadata bound to a real native window; no provider reveal claim", "waiting_notice_id":notices[0]["id"]}
+                result["agent_summary_fixture"] = {"kind":"synthetic registered metadata bound to a real native window; no provider reveal claim", "waiting_notice_id":notice_id}
                 record("registered Agent summary/collapse and quiet waiting deduplication respect backend picker capability")
             if args.keyboard_mode:
                 def app_keys():
@@ -560,7 +569,9 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 reveal_left()
                 samples = {}
                 sidebar_samples = {}
-                for theme in ("glass-dark", "aurora", "material", "nord", "tokyo-night", "paper", "glass"):
+                # Each setting must change the theme, including the first one.
+                opposite = "glass" if ui_theme == "glass-dark" else "glass-dark"
+                for theme in (opposite, "aurora", "material", "nord", "tokyo-night", "paper", ui_theme):
                     marker = "inherited appearance: " + theme
                     count = (evidence / "session.log").read_text().count(marker)
                     shell_marker = "shared appearance: " + theme
@@ -714,6 +725,13 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
             wait_for(lambda: msg("get_monitors")[0]["wx"] == 0 and msg("get_monitors")[0]["ww"] == width, "disable releases native workspace")
             assert process_identity(launched_pid) == launched_application and task(launched_window)
             record("rollback removes native panels, trigger surfaces and reservations")
+            msg("focus_window", {"id": native_id})
+            wait_for(lambda: task(native_id)["is_focused"], "native client focus after rollback")
+            msg("killclient")
+            result["native_exit"] = native.wait(timeout=8)
+            assert result["native_exit"] == 0, ("native close failed", result["native_exit"])
+            wait_for(lambda: all(row["id"] != native_id for row in msg("get_windows")), "closed native client removed")
+            record("native client accepts xdg close after shell rollback")
             if args.backend == "wayland-winit":
                 # Readback can produce a valid PNG yet detach the host surface
                 # before swap. Check the compositor after all capture requests.
@@ -722,6 +740,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                 failures = [line for line in session.splitlines() if "[wayland-winit] submit failed:" in line]
                 assert not failures, ("winit frame submission failed during capture tests", len(failures), failures[:2])
                 record("winit keeps presenting frames across compositor screenshots")
+            finish_session()
             result["status"] = "passed"
         except BaseException as error:
             result["status"] = "failed"
@@ -737,6 +756,15 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                     os.kill(launched_application[0], signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+            # Let JWM release its nested Xwayland listener before the fallback
+            # process-group cleanup. Only contact this fixture's private socket.
+            ipc = work / "runtime/jwm-ipc.sock"
+            if session_process is not None and session_process.poll() is None and ipc.is_socket():
+                try:
+                    FIXTURE.command(ipc, "quit", {})
+                    session_process.wait(timeout=4)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(f"Private session needed process cleanup ({error})", file=log)
             for child in reversed(children):
                 if child.poll() is None:
                     try:
@@ -748,6 +776,7 @@ Path(sys.argv[1]).write_text(json.dumps({'window':int(window),'geometry':[int(fi
                         except ProcessLookupError:
                             pass
                         child.wait(timeout=3)
+            host.close()
             log.close()
     print(json.dumps({"status": result["status"], "evidence": str(evidence)}))
 

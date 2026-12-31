@@ -646,12 +646,17 @@ impl App {
         if Instant::now() >= self.next_blink {
             self.caret = !self.caret;
             self.next_blink = Instant::now() + Duration::from_millis(500);
+            // Static previews hide the document's caret. The recording
+            // dialog still uses this timer for its elapsed-time label.
             dirty |= self.focused
-                && (matches!(self.document, Document::Notes(_)) && self.reading.is_none()
-                    || matches!(
-                        self.dialog,
-                        Some(Dialog::Picker(_) | Dialog::PhotoSearch(_))
-                    ));
+                && match (&self.dialog, &self.document) {
+                    (Some(Dialog::Recording(_)), _) => true,
+                    (None, _) if self.reading.is_some() => false,
+                    (None, Document::Notes(n)) if self.focus == Focus::Editor => {
+                        self.ime_target() != 0 && n.editor.caret_may_be_visible()
+                    }
+                    _ => self.ime_target() != 0,
+                };
         }
         dirty
     }
@@ -1171,11 +1176,12 @@ impl App {
                         } else {
                             n.document.as_ref().and_then(|d| d.file.path()).as_ref() == Some(path)
                         };
+                        let hit = generation.zip(notes_visible_hit_rect(rect, body));
                         if selected {
                             ui::rounded(cr, rect, ui::select());
-                        } else if generation.is_some()
-                            && rect.contains(self.pointer.0, self.pointer.1)
-                        {
+                        } else if hit.is_some_and(|(_, bounds)| {
+                            bounds.contains(self.pointer.0, self.pointer.1)
+                        }) {
                             ui::rounded(cr, rect, ui::hover());
                         }
                         ui::text(
@@ -1185,9 +1191,7 @@ impl App {
                             14.,
                             ui::text_color(),
                         );
-                        if let Some(generation) = generation
-                            && let Some(hit_rect) = notes_visible_hit_rect(rect, body)
-                        {
+                        if let Some((generation, hit_rect)) = hit {
                             self.hits.push(Hit {
                                 rect: hit_rect,
                                 action: Action::Note(path.clone(), generation),
@@ -2873,14 +2877,15 @@ impl App {
     pub fn close(&mut self) {
         self.action(Action::Close);
     }
-    fn over_divider(&self) -> bool {
-        self.reading.is_none()
+    fn divider_handle(&self) -> Option<Rect> {
+        (self.reading.is_none()
             && self.dialog.is_none()
-            && matches!(&self.document, Document::Notes(n) if n.preview.enabled)
-            && self
-                .split
-                .handle(self.body(), self.sidebar())
-                .contains(self.pointer.0, self.pointer.1)
+            && matches!(&self.document, Document::Notes(n) if n.preview.enabled))
+        .then(|| self.split.handle(self.body(), self.sidebar()))
+    }
+    fn over_divider(&self) -> bool {
+        self.divider_handle()
+            .is_some_and(|rect| rect.contains(self.pointer.0, self.pointer.1))
     }
 
     pub(crate) fn cursor_icon(&self) -> winit::window::CursorIcon {
@@ -3026,7 +3031,17 @@ impl App {
             v.crop_release();
         }
     }
-    pub fn motion(&mut self, x: f64, y: f64) {
+    /// A jump out of the window need not cross the last hovered control.
+    /// Keep drag coordinates intact until release or focus loss.
+    pub fn pointer_left(&mut self) -> bool {
+        if self.dragging || self.split.dragging() || self.media_drag.is_some() {
+            return false;
+        }
+        self.motion(-1., -1.)
+    }
+
+    /// Update the pointer even when no visible hover or drag state changed.
+    pub fn motion(&mut self, x: f64, y: f64) -> bool {
         let previous = self.pointer;
         self.pointer = (x, y);
         if self.split.dragging() {
@@ -3037,7 +3052,7 @@ impl App {
             } else {
                 self.split.release();
             }
-            return;
+            return true;
         }
         if let Some(session) = self.media_drag {
             if session == self.media_revision
@@ -3047,7 +3062,15 @@ impl App {
             } else {
                 self.media_drag = None;
             }
-            return;
+            return true;
+        }
+        if !self.dragging && self.dialog.is_none() {
+            // Hover and footer hints share the painted hits. Check every
+            // overlapping region against this frame, never a saved row index.
+            let crossed = |rect: Rect| rect.contains(previous.0, previous.1) != rect.contains(x, y);
+            return self.hits.is_empty()
+                || self.hits.iter().any(|hit| crossed(hit.rect))
+                || self.divider_handle().is_some_and(crossed);
         }
         // A stationary pointer should not light up a second result while typing.
         if previous != self.pointer
@@ -3061,7 +3084,7 @@ impl App {
                 Some(Dialog::Palette(_) | Dialog::PhotoSearch(_))
             ) {
                 self.editor_click(x, y, true);
-                return;
+                return true;
             }
             let body = self.body();
             match &mut self.document {
@@ -3079,6 +3102,7 @@ impl App {
                 }
             }
         }
+        true
     }
     pub fn scroll(&mut self, (dx, dy): (f64, f64), mods: ModifiersState) {
         if self.sync_import_active() {
@@ -4237,6 +4261,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timer_redraws_live_text_and_recording_but_skips_static_dialogs() {
+        let path = std::env::temp_dir().join(format!("jwm-caret-{}.md", std::process::id()));
+        std::fs::write(&path, "一份草稿").unwrap();
+        let mut app = App::new(true, vec![path.clone()]).unwrap();
+        let tick = |app: &mut App| {
+            app.next_blink = Instant::now();
+            app.tick()
+        };
+        app.focused = true;
+        assert!(tick(&mut app));
+        app.action(Action::Find);
+        assert!(tick(&mut app));
+        app.action(Action::Palette);
+        assert!(matches!(app.dialog, Some(Dialog::Palette(_))));
+        assert!(tick(&mut app));
+        app.action(Action::Cancel);
+        app.action(Action::SaveAs(false));
+        assert!(matches!(app.dialog, Some(Dialog::Picker(_))));
+        assert!(tick(&mut app));
+        app.dialog_focus = Some(PICKER_LIST_FOCUS);
+        assert!(!tick(&mut app));
+        app.action(Action::Cancel);
+        app.show_error("fixture".into());
+        assert!(!tick(&mut app));
+        app.action(Action::Cancel);
+        #[cfg(feature = "accessibility")]
+        {
+            app.dialog = Some(Dialog::Recording(Box::new(
+                crate::notes_recording::Recording::fixture(),
+            )));
+            assert_eq!(app.ime_target(), 0);
+            assert!(tick(&mut app));
+            app.action(Action::Cancel);
+        }
+        assert!(tick(&mut app));
+        app.focused = false;
+        assert!(!tick(&mut app));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn scrolling_past_the_caret_skips_only_blink_repaints() {
+        let path =
+            std::env::temp_dir().join(format!("jwm-caret-scroll-{}.txt", std::process::id()));
+        let text = "行 text\n".repeat(80);
+        std::fs::write(&path, &text).unwrap();
+        let mut app = App::new(true, vec![path.clone()]).unwrap();
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        surface.set_device_scale(1.25, 1.25);
+        let cr = cairo::Context::new(&surface).unwrap();
+        let draw = |app: &mut App| app.draw(&cr, 640., 480., false);
+        let tick = |app: &mut App| {
+            let before = app.caret;
+            app.next_blink = Instant::now();
+            let dirty = app.tick();
+            assert_ne!(app.caret, before);
+            dirty
+        };
+        app.focused = true;
+        draw(&mut app);
+        assert!(tick(&mut app));
+        app.motion(300., 200.);
+        app.scroll((0., -0.25), ModifiersState::empty());
+        draw(&mut app);
+        assert!(tick(&mut app)); // partially clipped
+        app.scroll((0., -4.), ModifiersState::empty());
+        draw(&mut app);
+        assert!(!tick(&mut app));
+        app.ime("拼".into(), false);
+        assert!(tick(&mut app));
+        app.clear_preedit();
+        assert!(!tick(&mut app));
+        app.action(Action::Find);
+        assert!(tick(&mut app));
+        app.action(Action::FindClose);
+        assert_eq!(app.ime_target(), 1);
+
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        notes.editor.select(text.len()..text.len());
+        assert!(tick(&mut app)); // pending reveal
+        draw(&mut app);
+        assert!(tick(&mut app));
+        app.ime("末".into(), true);
+        draw(&mut app);
+        app.scroll((0., 0.25), ModifiersState::empty());
+        draw(&mut app);
+        assert!(tick(&mut app));
+        app.scroll((0., 4.), ModifiersState::empty());
+        draw(&mut app);
+        assert!(!tick(&mut app));
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        notes.due = Some(Instant::now());
+        assert!(tick(&mut app));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{text}末"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn notes_result_lookup_retains_first_match_and_invalidates_on_publication() {
         let row = |name: &str| (PathBuf::from(name), name.to_string());
         let lookup = ResultLookup::default();
@@ -4292,6 +4418,85 @@ mod tests {
     }
 
     #[test]
+    fn passive_motion_redraws_only_when_painted_hover_or_hint_changes() {
+        let mut app = App::new(false, Vec::new()).unwrap();
+        let render = |app: &mut App| {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 640, 480).unwrap();
+            app.draw(&cairo::Context::new(&surface).unwrap(), 640., 480., false);
+            surface.data().unwrap().to_vec()
+        };
+        assert!(app.motion(290., 211.)); // no hit map until the first paint
+        let plain = render(&mut app);
+        assert!(!app.motion(370., 230.));
+        assert_eq!(app.pointer, (370., 230.));
+        assert!(render(&mut app) == plain);
+        let open = app
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Open)
+            .unwrap()
+            .rect;
+        assert!(app.motion(open.x + 5., open.y + 5.));
+        let hovered = render(&mut app);
+        assert!(hovered != plain);
+        assert!(!app.motion(open.x + 12., open.y + 7.));
+        assert!(render(&mut app) == hovered);
+        assert!(app.pointer_left());
+        assert!(render(&mut app) == plain);
+        assert!(app.motion(open.x + 6., open.y + 6.));
+        assert!(render(&mut app) == hovered);
+        assert!(app.motion(370., 230.));
+        assert!(render(&mut app) == plain);
+
+        // Keyboard navigation hides a palette hover. Moving by even one
+        // pixel within the same row must restore pointer input.
+        app.action(Action::Palette);
+        render(&mut app);
+        let row = app
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, Action::PaletteExecute(..)))
+            .unwrap()
+            .rect;
+        let y = row.y + 8.;
+        assert!(app.motion(row.x + 8., y));
+        let Some(Dialog::Palette(view)) = &mut app.dialog else {
+            panic!()
+        };
+        view.move_selection(1);
+        assert!(!view.pointer_active);
+        assert!(app.motion(row.x + 9., y));
+        assert!(matches!(&app.dialog, Some(Dialog::Palette(view)) if view.pointer_active));
+    }
+
+    #[test]
+    fn preview_handle_motion_and_drag_always_track_the_current_split() {
+        let mut app = App::new(true, Vec::new()).unwrap();
+        let Document::Notes(notes) = &mut app.document else {
+            panic!()
+        };
+        notes.preview.enabled = true;
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 960, 680).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        app.draw(&cr, 960., 680., false);
+        let handle = app.divider_handle().unwrap();
+        let y = handle.y + 30.;
+        app.motion(handle.x - 10., y);
+        assert!(app.motion(handle.x + 1., y));
+        assert!(app.over_divider());
+        assert!(!app.motion(handle.x + 2., y));
+        assert!(!app.press(ModifiersState::empty()));
+        assert!(!app.pointer_left());
+        assert_eq!(app.pointer, (handle.x + 2., y));
+        assert!(app.motion(handle.x + 22., y));
+        app.release();
+        app.draw(&cr, 960., 680., false);
+        assert!(app.over_divider());
+        assert!(app.motion(handle.x + 2., y));
+        assert!(!app.over_divider());
+    }
+
+    #[test]
     fn notes_scrolled_blank_gap_does_not_open_a_note() {
         let dir =
             std::env::temp_dir().join(format!("jwm-notes-clipped-hit-{}", std::process::id()));
@@ -4343,6 +4548,18 @@ mod tests {
         app.scroll((0., -1.), ModifiersState::empty());
         assert!(matches!(&app.document, Document::Notes(n) if n.list_scroll == 36.));
         app.draw(&cr, 960., 680., false);
+        let first_visible_pixel = |app: &mut App| {
+            let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 960, 680).unwrap();
+            app.draw(&cairo::Context::new(&surface).unwrap(), 960., 680., false);
+            let offset = (top as usize + 4) * surface.stride() as usize + 177 * 4;
+            surface.data().unwrap()[offset..offset + 4].to_vec()
+        };
+        let normal = first_visible_pixel(&mut app);
+        app.motion(20., top - 11.);
+        assert!(!app.motion(20., top - 2.));
+        assert_eq!(first_visible_pixel(&mut app), normal);
+        assert!(app.motion(20., top + 4.));
+        assert_ne!(first_visible_pixel(&mut app), normal);
         click(&mut app, top + 10.);
         assert_open(&app, &second);
         click(&mut app, top + 4.);

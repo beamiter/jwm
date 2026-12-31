@@ -47,6 +47,7 @@ impl Batch {
         let bar = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let controls = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(3)
             .column_spacing(4)
             .row_spacing(3)
             .build();

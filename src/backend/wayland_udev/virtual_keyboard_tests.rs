@@ -448,6 +448,176 @@ mod virtual_keyboard_regressions {
         );
     }
 
+    // Reproduce a grab teardown using two independent protocol peers. The
+    // virtual keyboard echoes unhandled physical presses with their wire time.
+    fn grabbed_ime(server: &mut Server, app: &mut App) -> (App, u32, u32) {
+        let mut ime = App::new(server);
+        let vk = virtual_keyboard(server, &mut ime.client, ime.seat);
+        let im = input_method(server, &mut ime);
+        app.focus(server);
+        let grab = ime.client.new_id();
+        ime.client.request(im, 5, &[grab]);
+        server.roundtrip();
+        ime.client.events();
+        (ime, vk, grab)
+    }
+
+    // Mirror the post-dispatch step shared by the two production loops.
+    fn finish_grab(server: &mut Server) {
+        server.roundtrip();
+        server.state.finish_ime_key_releases();
+        server.roundtrip();
+    }
+
+    fn ime_end_with_alt_down(alt_up_before_teardown: bool) {
+        let mut server = Server::new();
+        let mut app = App::new(&mut server);
+        let (mut ime, vk, grab) = grabbed_ime(&mut server, &mut app);
+        for code in [56, 108] {
+            physical(&mut server, code, true);
+            ime.client.request(vk, 1, &[43, code, 1]);
+            if code == 56 {
+                ime.client.request(vk, 2, &[8, 0, 0, 0]);
+            }
+            server.roundtrip();
+        }
+        assert_eq!(app.keys(), [(56, 1), (108, 1)]);
+        if alt_up_before_teardown {
+            // The IME discarded an in-flight release sent to its old grab.
+            physical(&mut server, 56, false);
+            assert!(app.keys().is_empty());
+        }
+        ime.client.request(grab, 0, &[]);
+        // Some IMEs release their last forwarded key when the text field
+        // deactivates, before the same physical key comes up.
+        ime.client.request(vk, 1, &[43, 108, 0]);
+        finish_grab(&mut server);
+        if !alt_up_before_teardown {
+            physical(&mut server, 56, false);
+        }
+        physical(&mut server, 108, false);
+        let events = app.client.events();
+        let mut releases: Vec<_> = events
+            .iter()
+            .filter(|(id, op, _)| *id == app.keyboard && *op == 3)
+            .map(|(_, _, args)| (args[2], args[3]))
+            .collect();
+        releases.sort_unstable();
+        assert_eq!(releases, [(56, 0), (108, 0)]);
+        let depressed: Vec<_> = events
+            .iter()
+            .filter(|(id, op, _)| *id == app.keyboard && *op == 4)
+            .map(|(_, _, args)| args[1])
+            .collect();
+        assert_eq!(depressed, [8, 0]);
+        // Late virtual releases cannot end a new physical press.
+        physical(&mut server, 56, true);
+        key(&mut ime.client, vk, 56, false);
+        server.roundtrip();
+        physical(&mut server, 56, false);
+        assert_eq!(app.keys(), [(56, 1), (56, 0)]);
+    }
+
+    #[test]
+    fn virtual_keyboard_ime_end_recovers_release_in_flight() {
+        ime_end_with_alt_down(true);
+    }
+
+    #[test]
+    fn virtual_keyboard_ime_end_balances_real_release_after_virtual() {
+        ime_end_with_alt_down(false);
+    }
+
+    #[test]
+    fn virtual_keyboard_ime_end_leaves_unrelated_devices_alone() {
+        let mut server = Server::new();
+        let mut app = App::new(&mut server);
+        let (mut ime, vk, grab) = grabbed_ime(&mut server, &mut app);
+        let mut other = App::new(&mut server);
+        let other_vk = virtual_keyboard(&mut server, &mut other.client, other.seat);
+        // Same owner with another timestamp, or same timestamp but a distinct
+        // owner. Neither is an echo of the grabbed physical key.
+        physical(&mut server, 42, true);
+        key(&mut ime.client, vk, 42, true);
+        server.roundtrip();
+        physical(&mut server, 42, false);
+        physical(&mut server, 56, true);
+        other.client.request(other_vk, 1, &[43, 56, 1]);
+        server.roundtrip();
+        physical(&mut server, 56, false);
+        assert_eq!(app.keys(), [(42, 1), (56, 1)]);
+        ime.client.request(grab, 0, &[]);
+        finish_grab(&mut server);
+        assert!(app.keys().is_empty());
+        key(&mut ime.client, vk, 42, false);
+        server.roundtrip();
+        key(&mut other.client, other_vk, 56, false);
+        server.roundtrip();
+        assert_eq!(app.keys(), [(42, 0), (56, 0)]);
+    }
+
+    #[test]
+    fn virtual_keyboard_ime_end_restores_a_missing_modifier_event_without_a_second_release() {
+        for physical_first in [true, false] {
+            let mut server = Server::new();
+            let mut app = App::new(&mut server);
+            let (mut ime, vk, grab) = grabbed_ime(&mut server, &mut app);
+            physical(&mut server, 42, true);
+            ime.client.request(vk, 1, &[43, 42, 1]);
+            ime.client.request(vk, 2, &[1, 0, 0, 0]);
+            server.roundtrip();
+            assert_eq!(app.keys(), [(42, 1)]);
+            if physical_first {
+                physical(&mut server, 42, false);
+            }
+            ime.client.request(grab, 0, &[]);
+            key(&mut ime.client, vk, 42, false);
+            finish_grab(&mut server);
+            if !physical_first {
+                physical(&mut server, 42, false);
+            }
+            let events = app.client.events();
+            let modifiers: Vec<_> = events
+                .iter()
+                .filter(|(id, op, _)| *id == app.keyboard && *op == 4)
+                .map(|(_, _, args)| args[1])
+                .collect();
+            assert_eq!(modifiers, [1, 0]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|(id, op, _)| *id == app.keyboard && *op == 3)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_keyboard_ime_end_never_releases_into_a_new_focus_or_lock() {
+        for locked in [false, true] {
+            let mut server = Server::new();
+            let mut app = App::new(&mut server);
+            let (mut ime, vk, grab) = grabbed_ime(&mut server, &mut app);
+            let mut other = App::new(&mut server);
+            physical(&mut server, 30, true);
+            ime.client.request(vk, 1, &[43, 30, 1]);
+            server.roundtrip();
+            assert_eq!(app.keys(), [(30, 1)]);
+            physical(&mut server, 30, false);
+            if locked {
+                server.state.session_locked = true;
+            } else {
+                other.focus(&mut server);
+            }
+            ime.client.request(grab, 0, &[]);
+            finish_grab(&mut server);
+            assert!(app.keys().is_empty());
+            assert!(other.keys().is_empty());
+            assert!(server.state.ime_keys.is_empty());
+        }
+    }
+
     fn wire_string(args: &[u32]) -> String {
         let bytes: Vec<u8> = args[1..]
             .iter()

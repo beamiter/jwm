@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-from fixtures.xvfb import start_xvfb
+from fixtures.xvfb import desktop_environment, start_xvfb
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("JWM_TEST_BIN_DIR", ROOT / "target/debug"))
@@ -28,10 +28,7 @@ def main():
             raise RuntimeError(f"missing executable: {executable}")
     with tempfile.TemporaryDirectory(prefix="jwm-shortcuts-x11-") as directory:
         work = Path(directory)
-        env = dict(os.environ, XDG_CONFIG_HOME=str(work / "config"),
-                   XDG_RUNTIME_DIR=str(work / "runtime"), XDG_STATE_HOME=str(work / "state"),
-                   XDG_CACHE_HOME=str(work / "cache"), JWM_COMPOSITOR="0", JWM_DEBUG_KEYS="1")
-        (work / "runtime").mkdir(mode=0o700)
+        env = dict(desktop_environment(work), JWM_COMPOSITOR="0", JWM_DEBUG_KEYS="1")
         probe = socket.socket(socket.AF_UNIX)
         try:
             probe.bind(str(work / "probe"))

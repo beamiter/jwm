@@ -102,9 +102,24 @@ impl DockReporter {
         if self.state_key.is_none() {
             return;
         }
-        self.desired_geometry = input.monitor_geometry.map_or_else(Vec::new, |monitor| {
-            dock_geometry_reports(input.scene, input.presentation, monitor, input.scale_factor)
-        });
+        // Pointer motion changes the visual anchors frequently. Keep the
+        // two bounded buffers, never the previous frame's rectangles.
+        self.desired_geometry.clear();
+        self.interactive_geometry.clear();
+        if let Some(monitor) = input.monitor_geometry {
+            append_dock_geometry(
+                &mut self.desired_geometry,
+                input.scene,
+                input.presentation,
+                monitor,
+                input.scale_factor,
+            );
+            self.interactive_geometry.extend(interactive_geometry(
+                input.scene,
+                monitor,
+                input.scale_factor,
+            ));
+        }
         self.desired_geometry.retain(|report| {
             report.window.is_none_or(|token| {
                 input
@@ -112,9 +127,6 @@ impl DockReporter {
                     .iter()
                     .any(|window| window.token == token)
             })
-        });
-        self.interactive_geometry = input.monitor_geometry.map_or_else(Vec::new, |monitor| {
-            interactive_dock_geometry_reports(input.scene, monitor, input.scale_factor)
         });
         self.interactive_geometry.retain(|report| {
             report.window.is_some_and(|token| {
@@ -539,22 +551,34 @@ pub fn dock_geometry_reports(
     monitor: MonitorGeometry,
     scale_factor: f64,
 ) -> Vec<DockGeometryReport> {
+    let mut reports = Vec::new();
+    append_dock_geometry(&mut reports, scene, config, monitor, scale_factor);
+    reports
+}
+
+fn append_dock_geometry(
+    reports: &mut Vec<DockGeometryReport>,
+    scene: &Scene,
+    config: &PresentationConfig,
+    monitor: MonitorGeometry,
+    scale_factor: f64,
+) {
     let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
     } else {
         1.0
     };
     let Some(shelf) = scene.bounds_for(NodeId::DockShelf) else {
-        return Vec::new();
+        return;
     };
-    let mut reports = vec![DockGeometryReport {
+    reports.push(DockGeometryReport {
         window: None,
         geometry: global_physical_geometry(shelf, monitor, scale),
-    }];
+    });
 
     let axis = BarAxis::from_rect(config.edge, shelf);
     let Some(metrics) = DockMetrics::new(config, axis.cross_len()) else {
-        return reports;
+        return;
     };
     for (slot, token) in scene
         .hits
@@ -571,7 +595,6 @@ pub fn dock_geometry_reports(
             geometry: global_physical_geometry(stable, monitor, scale),
         });
     }
-    reports
 }
 
 /// Derive the current transformed item rectangles used by preview/restore.
@@ -584,37 +607,41 @@ pub fn interactive_dock_geometry_reports(
     monitor: MonitorGeometry,
     scale_factor: f64,
 ) -> Vec<DockGeometryReport> {
-    scene
-        .hits
-        .iter()
-        .filter_map(|hit| match hit.id {
-            NodeId::MinimizedWindow(token) => {
-                // The fixed hit slot intentionally differs from the magnified
-                // thumbnail. Anchor previews to the first card primitive, never
-                // the later hover-caption union or the screen-edge hit padding.
-                let visual = scene
-                    .nodes
-                    .iter()
-                    .find_map(|node| match node {
-                        SceneNode::RoundedRect { id, bounds, .. } if *id == hit.id => Some(*bounds),
-                        _ => None,
-                    })
-                    .unwrap_or(hit.bounds);
-                Some(DockGeometryReport {
-                    window: Some(token),
-                    geometry: global_physical_geometry(visual, monitor, scale_factor),
+    interactive_geometry(scene, monitor, scale_factor).collect()
+}
+
+fn interactive_geometry(
+    scene: &Scene,
+    monitor: MonitorGeometry,
+    scale_factor: f64,
+) -> impl Iterator<Item = DockGeometryReport> + '_ {
+    scene.hits.iter().filter_map(move |hit| match hit.id {
+        NodeId::MinimizedWindow(token) => {
+            // The fixed hit slot intentionally differs from the magnified
+            // thumbnail. Anchor previews to the first card primitive, never
+            // the later hover-caption union or the screen-edge hit padding.
+            let visual = scene
+                .nodes
+                .iter()
+                .find_map(|node| match node {
+                    SceneNode::RoundedRect { id, bounds, .. } if *id == hit.id => Some(*bounds),
+                    _ => None,
                 })
-            }
-            NodeId::DockShelf => match hit.primary {
-                Some(UserAction::RestoreWindow { window, .. }) => Some(DockGeometryReport {
-                    window: Some(window),
-                    geometry: global_physical_geometry(hit.bounds, monitor, scale_factor),
-                }),
-                _ => None,
-            },
+                .unwrap_or(hit.bounds);
+            Some(DockGeometryReport {
+                window: Some(token),
+                geometry: global_physical_geometry(visual, monitor, scale_factor),
+            })
+        }
+        NodeId::DockShelf => match hit.primary {
+            Some(UserAction::RestoreWindow { window, .. }) => Some(DockGeometryReport {
+                window: Some(window),
+                geometry: global_physical_geometry(hit.bounds, monitor, scale_factor),
+            }),
             _ => None,
-        })
-        .collect()
+        },
+        _ => None,
+    })
 }
 
 /// Convert one logical bar rectangle to global physical pixels.
@@ -772,8 +799,10 @@ mod tests {
             reporter.next_retry_deadline(start),
             start.checked_add(DOCK_PREVIEW_LEASE_INTERVAL)
         );
+        let resting_storage = reporter.desired_geometry().as_ptr();
+        let visual_storage = reporter.interactive_geometry().as_ptr();
         let moved_scene = dock_scene(Some(Rect::new(120.0, 4.0, 45.0, 30.0)));
-        reporter.synchronize(DockReporterInput {
+        let moved = DockReporterInput {
             wm_available: true,
             wm_session_id: 91,
             minimized_generation: 7,
@@ -784,7 +813,10 @@ mod tests {
             presentation: &config,
             hovered: Some(NodeId::MinimizedWindow(WindowToken(41))),
             scale_factor: 2.0,
-        });
+        };
+        reporter.synchronize(moved);
+        assert_eq!(reporter.desired_geometry().as_ptr(), resting_storage);
+        assert_eq!(reporter.interactive_geometry().as_ptr(), visual_storage);
         assert_eq!(
             reporter.geometry_for(WindowToken(41)),
             DockItemGeometry::new(540, 408, 90, 60)
@@ -831,6 +863,19 @@ mod tests {
             start
                 .checked_add(DOCK_PREVIEW_ANCHOR_INTERVAL)
                 .and_then(|sent| sent.checked_add(DOCK_PREVIEW_LEASE_INTERVAL))
+        );
+        reporter.synchronize(DockReporterInput {
+            monitor_geometry: None,
+            ..moved
+        });
+        assert!(reporter.desired_geometry().is_empty());
+        assert!(reporter.interactive_geometry().is_empty());
+        assert_eq!(reporter.desired_preview(), None);
+        assert!(
+            reporter
+                .pending_actions(start)
+                .iter()
+                .any(|action| matches!(action, UserAction::PreviewWindow { visible: false, .. }))
         );
     }
 

@@ -1,3 +1,4 @@
+mod decoder_recovery;
 mod knowledge_media;
 pub mod mpris;
 pub mod network;
@@ -15,6 +16,7 @@ use gtk::prelude::*;
 use jwm_content_core::FileVersion;
 use jwm_knowledge::media_anchors::MediaAnchor;
 use knowledge_media::PendingAnchor;
+pub use queue::QueuedVideo;
 use resume::{ResumeStore, SavedPlayback};
 use std::fs::{File, OpenOptions};
 use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
@@ -100,11 +102,37 @@ fn prefer_safe_h264_decoder() {
     ) && legacy
         .plugin()
         .is_some_and(|plugin| plugin.version().starts_with("1.20."))
-        && legacy.rank() <= gst::Rank::PRIMARY
-        && stateless.rank() <= legacy.rank()
+        && decoder_recovery::may_prefer_stateless_nvdec(
+            legacy.rank(),
+            stateless.rank(),
+            std::env::var_os("GST_PLUGIN_FEATURE_RANK").as_deref(),
+        )
     {
         stateless.set_rank(legacy.rank() + 1);
     }
+}
+
+fn active_plugin_factory(
+    pipeline: &gst::Element,
+    parent_name: &str,
+    version_prefix: &str,
+) -> Option<gst::ElementFactory> {
+    // The UI and MPRIS poll this on every refresh. No live element can
+    // inherit an unregistered type. Check again on the next call in case
+    // playbin has loaded a new decoder since the previous query.
+    let parent = gtk::glib::Type::from_name(parent_name)?;
+    pipeline
+        .downcast_ref::<gst::Bin>()?
+        .iterate_recurse()
+        .into_iter()
+        .flatten()
+        .filter(|element| element.type_().parent() == Some(parent))
+        .filter_map(|element| element.factory())
+        .find(|factory| {
+            factory
+                .plugin()
+                .is_some_and(|plugin| plugin.version().starts_with(version_prefix))
+        })
 }
 
 // GTK's native GL sink consumes GLMemory or host memory, never CUDA memory.
@@ -242,6 +270,7 @@ struct PlaybackControl {
     b: Option<gst::ClockTime>,
     saved_interval: bool,
     seek_seq: Option<gst::Seqnum>,
+    finished_seq: Option<gst::Seqnum>,
     segment_done: bool,
     rate_pending: bool,
 }
@@ -253,9 +282,25 @@ impl Default for PlaybackControl {
             b: None,
             saved_interval: false,
             seek_seq: None,
+            finished_seq: None,
             segment_done: false,
             rate_pending: false,
         }
+    }
+}
+
+impl PlaybackControl {
+    fn finishes_track(&mut self, seq: gst::Seqnum) -> bool {
+        if self.b.is_some() {
+            if self.seek_seq == Some(seq) {
+                self.segment_done = true;
+            }
+            return false;
+        }
+        // Briefly running a paused pipeline for a flushing seek can post
+        // the preceding EOS again. It must not pause the new playback or
+        // advance the queue a second time. A fresh EOS has a new sequence.
+        self.finished_seq.replace(seq) != Some(seq)
     }
 }
 
@@ -291,6 +336,7 @@ enum SourceStart {
 
 struct EngineInner {
     pipeline: gst::Element,
+    decoder_recovery: Mutex<decoder_recovery::DecoderRecovery>,
     network_policy: Arc<Mutex<Option<String>>>,
     allowed_local_sources: Arc<Mutex<Vec<String>>>,
     queue: Mutex<queue::Queue>,
@@ -370,6 +416,8 @@ impl Engine {
         }
         let subtitle_delay_ns = Arc::new(AtomicI64::new(0));
         subtitle_timing::install(&pipeline, subtitle_delay_ns.clone());
+        let gl_presentation = Arc::new(AtomicBool::new(false));
+        decoder_recovery::install_host_conversion(&pipeline, gl_presentation.clone());
         let network_policy = Arc::new(Mutex::new(None));
         let allowed_local_sources = Arc::new(Mutex::new(Vec::new()));
         network::install(
@@ -380,6 +428,7 @@ impl Engine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 pipeline,
+                decoder_recovery: Mutex::default(),
                 network_policy,
                 allowed_local_sources,
                 queue: Mutex::new(queue::Queue::default()),
@@ -396,7 +445,7 @@ impl Engine {
                 knowledge_anchor: Mutex::new(None),
                 notices: Mutex::new(Vec::new()),
                 native_sink: Mutex::new(None),
-                gl_presentation: Arc::new(AtomicBool::new(false)),
+                gl_presentation,
                 target_playing: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 render_restart: Mutex::new(None),
@@ -824,6 +873,7 @@ impl Engine {
             .pipeline
             .set_state(gst::State::Null)
             .map_err(|error| error.to_string())?;
+        self.restore_decoder_preference()?;
         *self
             .inner
             .network_policy
@@ -943,10 +993,28 @@ impl Engine {
     }
 
     pub fn checkpoint(&self) -> Result<(), String> {
+        self.checkpoint_local(true, None)
+    }
+
+    /// A periodic save or background close must not repeatedly displace
+    /// a newer position saved by another window. Validate the file first.
+    pub fn checkpoint_if_changed(&self) -> Result<(), String> {
+        self.checkpoint_local(false, None)
+    }
+
+    fn checkpoint_local(
+        &self,
+        force: bool,
+        foreground: Option<&SavedPlayback>,
+    ) -> Result<(), String> {
+        let frames = self.decoded_frames();
         if self.inner.failed.load(Ordering::Relaxed)
             || self.resuming()
             || self.subtitles_loading()
-            || self.decoded_frames() == 0
+            || frames == 0
+            // A sink probe counts the buffer before GTK maps it. The
+            // first preroll can still fail while the bus error is pending.
+            || (frames == 1 && self.inner.pipeline.current_state() == gst::State::Ready)
         {
             return Ok(());
         }
@@ -966,6 +1034,7 @@ impl Engine {
         let Some(source) = source.as_ref() else {
             return Ok(());
         };
+        let generation = source.id;
         let Some(source) = source.local().filter(|source| !source.display_path_only) else {
             return Ok(());
         };
@@ -976,18 +1045,25 @@ impl Engine {
         {
             return Err("Video changed; its saved playback position was preserved".into());
         }
-        let position = if self.inner.ended.load(Ordering::Relaxed) {
+        let ended = self.inner.ended.load(Ordering::Relaxed);
+        let position = if ended || self.inner.pipeline.current_state() == gst::State::Null {
+            // EOS and Stop (which puts playbin in NULL) reset the bookmark.
             0.
+        } else if let Some(position) = self.observed_position() {
+            position
         } else {
-            self.position()
+            // A flushing seek can still be in progress when switching or
+            // closing. Keep the committed position until the clock is valid.
+            return Ok(());
         };
-        store.save(&SavedPlayback {
+        let saved = SavedPlayback {
             path: source.path.clone(),
             stamp: source.stamp.clone(),
             position,
-            paused: !self.is_playing() || self.inner.ended.load(Ordering::Relaxed),
+            paused: ended || !self.is_playing(),
             speed: self.playback_speed(),
-        })
+        };
+        store.checkpoint(generation, &saved, force, foreground)
     }
 
     pub fn resume_last(&self) -> Result<(), String> {
@@ -1059,7 +1135,7 @@ impl Engine {
                 && self.last_sink_frame().is_some()
                 && self.inner.pipeline.pending_state() == gst::State::VoidPending
             {
-                self.seek(self.position_in_repeat(self.position()))
+                self.refresh_segment()
             } else if self.inner.target_playing.load(Ordering::Relaxed)
                 || self.inner.pipeline.pending_state() != gst::State::VoidPending
             {
@@ -1126,7 +1202,7 @@ impl Engine {
             control.segment_done = false;
         }
         if active {
-            self.seek(self.position_in_repeat(self.position()))?;
+            self.refresh_segment()?;
         }
         Ok(())
     }
@@ -1210,7 +1286,7 @@ impl Engine {
             active
         };
         if active {
-            self.seek(self.position_in_repeat(self.position()))?;
+            self.refresh_segment()?;
         }
         Ok(())
     }
@@ -1280,9 +1356,13 @@ impl Engine {
         if let Ok(mut current) = self.inner.source.lock()
             && let Some(source) = current.as_mut()
             && !source.recent_recorded
-            && self.last_sink_frame().is_some()
             && let MediaSource::Local(local) = &source.media
             && !local.display_path_only
+            && matches!(
+                self.inner.pipeline.current_state(),
+                gst::State::Playing | gst::State::Paused
+            )
+            && self.last_sink_frame().is_some()
         {
             source.recent_recorded = jwm_content_recent::publish(
                 local.path.clone(),
@@ -1311,6 +1391,22 @@ impl Engine {
         })
     }
 
+    /// The next input acts on the requested transport, even when preroll,
+    /// a seek or a pending restore has temporarily paused the pipeline.
+    pub fn playback_requested(&self) -> bool {
+        self.inner.target_playing.load(Ordering::Relaxed)
+            && !self.inner.ended.load(Ordering::Relaxed)
+            && !self.inner.failed.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_playback(&self) -> Result<(), String> {
+        if self.playback_requested() {
+            self.pause()
+        } else {
+            self.play()
+        }
+    }
+
     pub fn play(&self) -> Result<(), String> {
         if self.knowledge_media_pending() {
             return Err("Wait for the saved media position to open".into());
@@ -1333,6 +1429,12 @@ impl Engine {
             .is_none()
         {
             return Err("Open a video before starting playback".into());
+        }
+        // The first AsyncDone must still arrive in Paused so events() can
+        // restore the requested timeline before allowing playback to run.
+        if self.update_pending_restore(|_, playing| *playing = true)? {
+            self.inner.target_playing.store(true, Ordering::Relaxed);
+            return Ok(());
         }
         let control = *self
             .inner
@@ -1440,15 +1542,33 @@ impl Engine {
     }
 
     pub fn pause(&self) -> Result<(), String> {
-        self.inner.target_playing.store(false, Ordering::Relaxed);
-        if let Some((_, playing)) = self
+        let was_playing = self.inner.target_playing.swap(false, Ordering::Relaxed);
+        self.update_pending_restore(|_, playing| *playing = false)?;
+        self.pause_for_preroll()?;
+        // A rapid Play/Pause can land on the very same timestamp. That
+        // action still takes precedence over an older window's bookmark.
+        if was_playing
+            && let Ok(mut resume) = self.inner.resume.lock()
+            && let Some(store) = resume.as_mut()
+        {
+            store.new_pause();
+        }
+        Ok(())
+    }
+
+    // A renderer restart can overlap a saved position or subtitle reload.
+    // Keep newer input on every outstanding restore for this source.
+    fn update_pending_restore(&self, update: impl Fn(&mut f64, &mut bool)) -> Result<bool, String> {
+        let mut pending = false;
+        if let Some((position, playing)) = self
             .inner
             .render_restart
             .lock()
             .map_err(|error| error.to_string())?
             .as_mut()
         {
-            *playing = false;
+            update(position, playing);
+            pending = true;
         }
         if let Some(saved) = self
             .inner
@@ -1457,18 +1577,22 @@ impl Engine {
             .map_err(|error| error.to_string())?
             .as_mut()
         {
-            saved.paused = true;
+            let mut playing = !saved.paused;
+            update(&mut saved.position, &mut playing);
+            saved.paused = !playing;
+            pending = true;
         }
-        if let Some((_, playing, _)) = self
+        if let Some((position, playing, _)) = self
             .inner
             .subtitle_restart
             .lock()
             .map_err(|error| error.to_string())?
             .as_mut()
         {
-            *playing = false;
+            update(position, playing);
+            pending = true;
         }
-        self.pause_for_preroll()
+        Ok(pending)
     }
 
     fn pause_for_preroll(&self) -> Result<(), String> {
@@ -1484,37 +1608,43 @@ impl Engine {
             return Err("This network stream is not seekable".into());
         }
 
-        if let Ok(bin) = self.inner.pipeline.clone().dynamic_cast::<gst::Bin>() {
-            for element in bin.iterate_recurse().into_iter().flatten() {
-                if element
-                    .type_()
-                    .parent()
-                    .is_some_and(|parent| parent.name() == "GstNvDec")
-                    && let Some(factory) = element.factory()
-                    && factory
-                        .plugin()
-                        .is_some_and(|plugin| plugin.version().starts_with("1.20."))
-                {
-                    return Err(format!(
-                        "Timeline controls require stateless or software decoding with {} 1.20; reopen with software decoding",
-                        factory.name()
-                    ));
-                }
-            }
+        if let Some(factory) = active_plugin_factory(&self.inner.pipeline, "GstNvDec", "1.20.") {
+            return Err(format!(
+                "Timeline controls require stateless or software decoding with {} 1.20; reopen with software decoding",
+                factory.name()
+            ));
         }
         Ok(())
     }
 
     pub fn seek(&self, seconds: f64) -> Result<(), String> {
+        let position = self.seek_target(seconds)?;
+        if self.resuming() || self.subtitles_loading() {
+            self.timeline_capability()?;
+            if self.update_pending_restore(|target, _| *target = seconds)? {
+                return Ok(());
+            }
+        }
+        self.seek_clock(position)
+    }
+
+    fn seek_target(&self, seconds: f64) -> Result<gst::ClockTime, String> {
         if self.knowledge_media_pending() {
             return Err("Wait for the saved media position to open".into());
         }
         if !seconds.is_finite() || seconds < 0. {
             return Err("Invalid seek position".into());
         }
-        let position =
-            gst::ClockTime::try_from_seconds_f64(seconds).map_err(|error| error.to_string())?;
-        self.seek_clock(position)
+        gst::ClockTime::try_from_seconds_f64(seconds).map_err(|error| error.to_string())
+    }
+
+    fn refresh_segment(&self) -> Result<(), String> {
+        // Reapplying speed or track controls is not a new user position.
+        // The restore seek will apply them at its own target.
+        if !self.knowledge_media_pending() && (self.resuming() || self.subtitles_loading()) {
+            return self.timeline_capability();
+        }
+        self.seek(self.position_in_repeat(self.position()))
     }
 
     fn seek_clock(&self, position: gst::ClockTime) -> Result<(), String> {
@@ -1587,7 +1717,7 @@ impl Engine {
         )
         .seqnum(seq)
         .build();
-        if !subtitle_timing::send_seek(&self.inner.pipeline, event, flushing) {
+        if !subtitle_timing::send_seek(self, event, flushing) {
             return Err("Playback seek was rejected".into());
         }
         let mut control = self
@@ -1625,20 +1755,6 @@ impl Engine {
                 language.as_ref().map(|tag| tag.get()),
             );
         }
-    }
-
-    pub fn set_software_decoding(&self, enabled: bool) -> Result<(), String> {
-        let value = self.inner.pipeline.property_value("flags");
-        let class =
-            gtk::glib::FlagsClass::with_type(value.type_()).ok_or("Missing playback flags")?;
-        let value = if enabled {
-            class.set_by_nick(value, "force-sw-decoders")
-        } else {
-            class.unset_by_nick(value, "force-sw-decoders")
-        }
-        .map_err(|_| "Software decoder preference is unavailable".to_owned())?;
-        self.inner.pipeline.set_property_from_value("flags", &value);
-        Ok(())
     }
 
     pub fn capabilities(&self) -> PlaybackCapabilities {
@@ -1875,7 +1991,7 @@ impl Engine {
             .inner
             .subtitle_delay_ns
             .swap((seconds * 1e9).round() as i64, Ordering::Relaxed);
-        if let Err(error) = self.seek(self.position_in_repeat(self.position())) {
+        if let Err(error) = self.refresh_segment() {
             self.inner
                 .subtitle_delay_ns
                 .store(previous, Ordering::Relaxed);
@@ -1897,7 +2013,7 @@ impl Engine {
     pub fn select_subtitle(&self, index: Option<i32>) -> Result<(), String> {
         self.set_subtitle_track(index)?;
         if self.is_paused() {
-            self.seek(self.position_in_repeat(self.position()))?;
+            self.refresh_segment()?;
         }
         Ok(())
     }
@@ -1978,11 +2094,18 @@ impl Engine {
         self.clock_position().seconds_f64()
     }
 
+    /// A flushing seek can briefly leave the position unknown. A timeline
+    /// for the same source should keep its thumb until a reading arrives.
+    pub fn observed_position(&self) -> Option<f64> {
+        self.query_clock_position().map(|time| time.seconds_f64())
+    }
+
     fn clock_position(&self) -> gst::ClockTime {
-        self.inner
-            .pipeline
-            .query_position::<gst::ClockTime>()
-            .unwrap_or(gst::ClockTime::ZERO)
+        self.query_clock_position().unwrap_or(gst::ClockTime::ZERO)
+    }
+
+    fn query_clock_position(&self) -> Option<gst::ClockTime> {
+        self.inner.pipeline.query_position::<gst::ClockTime>()
     }
 
     pub fn duration(&self) -> f64 {
@@ -2018,7 +2141,7 @@ impl Engine {
         if position == 0. && self.playback_speed() == 1. && self.timeline_capability().is_err() {
             return Ok(());
         }
-        self.seek(position)
+        self.seek_clock(self.seek_target(position)?)
     }
 
     fn restore_failure(&self, error: String) -> String {
@@ -2074,6 +2197,13 @@ impl Engine {
                                 Err(fallback) => self.notice(fallback),
                             }
                         }
+                        match self.retry_first_frame(&error.error()) {
+                            Ok(Some(decoder)) => return Some(Err(format!(
+                                "Switched to software decoding because {decoder} could not display the first frame."
+                            ))),
+                            Ok(None) => (),
+                            Err(fallback) => self.notice(fallback),
+                        }
                         if let Ok(mut step) = self.inner.step.lock() {
                             *step = None;
                         }
@@ -2085,6 +2215,9 @@ impl Engine {
                         let _ = self.inner.pipeline.set_state(gst::State::Null);
                         if let Some(pending) = self.take_knowledge_anchor() {
                             self.discard_knowledge_source(pending);
+                        }
+                        if let Ok(mut pending) = self.inner.render_restart.lock() {
+                            *pending = None;
                         }
                         if let Ok(mut pending) = self.inner.resume_restart.lock() {
                             *pending = None;
@@ -2184,16 +2317,12 @@ impl Engine {
                     }
                     gst::MessageView::Eos(_) => {
                         if let Ok(mut control) = self.inner.playback.lock()
-                            && control.b.is_some()
+                            && !control.finishes_track(message.seqnum())
                         {
-                            if control.seek_seq == Some(message.seqnum()) {
-                                control.segment_done = true;
-                            }
-                            None
-                        } else {
-                            self.inner.ended.store(true, Ordering::Relaxed);
-                            Some(Ok(()))
+                            return None;
                         }
+                        self.inner.ended.store(true, Ordering::Relaxed);
+                        Some(Ok(()))
                     }
                     _ => None,
                 }),
@@ -2233,7 +2362,7 @@ impl Engine {
             && self.inner.pipeline.pending_state() == gst::State::VoidPending;
         if apply_rate
             && let Some(observed) = self.last_sink_frame()
-            && let Err(error) = self.seek(self.position_in_repeat(self.position()))
+            && let Err(error) = self.refresh_segment()
         {
             if let Ok(mut control) = self.inner.playback.lock() {
                 control.rate_pending = false;
@@ -2294,6 +2423,50 @@ fn write_track_label(
 #[cfg(test)]
 mod tests {
     use super::{gst, native_memory_caps, short_srt};
+
+    #[test]
+    fn timeline_checks_the_live_plugin_version_and_direct_parent() {
+        use gst::prelude::*;
+        gst::init().unwrap();
+        let outer = gst::Bin::new();
+        let nested = gst::Bin::new();
+        outer.add(&nested).unwrap();
+        let element = gst::ElementFactory::make("identity").build().unwrap();
+        let factory = element.factory().unwrap();
+        let version = factory.plugin().unwrap().version();
+        let parent = element.type_().parent().unwrap();
+        let active =
+            |name, version| super::active_plugin_factory(outer.upcast_ref(), name, version);
+        assert!(active(parent.name(), &version).is_none());
+        nested.add(&element).unwrap();
+        assert!(active("JwmUnregisteredDecoder", &version).is_none());
+        assert!(active(element.type_().name(), &version).is_none());
+        assert!(active(parent.name(), "wrong-version").is_none());
+        assert_eq!(active(parent.name(), &version), Some(factory));
+        nested.remove(&element).unwrap();
+        assert!(active(parent.name(), &version).is_none());
+    }
+
+    #[test]
+    fn repeated_end_does_not_finish_a_new_seek_or_a_repeat_segment() {
+        gst::init().unwrap();
+        let mut control = super::PlaybackControl::default();
+        let first = gst::Seqnum::next();
+        let replay = gst::Seqnum::next();
+        assert!(control.finishes_track(first));
+        control.seek_seq = Some(replay);
+        assert!(!control.finishes_track(first));
+        assert!(control.finishes_track(replay));
+        assert!(!control.finishes_track(replay));
+        control.b = Some(gst::ClockTime::SECOND);
+        let segment = gst::Seqnum::next();
+        control.seek_seq = Some(segment);
+        assert!(!control.finishes_track(replay));
+        assert!(!control.segment_done);
+        assert!(!control.finishes_track(segment));
+        assert!(control.segment_done);
+        assert!(super::PlaybackControl::default().finishes_track(first));
+    }
 
     #[test]
     fn refreshed_track_labels_match_original_format_across_changes() {

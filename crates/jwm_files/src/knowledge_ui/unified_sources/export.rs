@@ -8,7 +8,6 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use jwm_file_core::{Cancellation, validate_indexed_regular};
 use jwm_knowledge::store::{SpaceId, Store};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, HashSet},
     fmt::Write as _,
     io::Write as _,
@@ -140,34 +139,20 @@ fn present(pane: &Rc<Pane>, mut items: Vec<Item>) {
         .cancel_label("取消")
         .build();
     dialog.set_current_name("knowledge-review.md");
-    let items = RefCell::new(Some(items));
     let weak = Rc::downgrade(pane);
-    dialog.connect_response(move |dialog, response| {
-        let file = dialog.file();
-        dialog.destroy();
-        if response != gtk::ResponseType::Accept {
-            return;
+    crate::knowledge_ui::present_export(&dialog, move |file| async move {
+        let Some(path) = file.path() else { return };
+        if let Some(pane) = weak.upgrade().filter(|pane| pane.space() == Some(space)) {
+            pane.summary.set_text("正在核对来源并生成复盘摘要…");
         }
-        let (Some(path), Some(items), Some(pane)) = (
-            file.and_then(|file| file.path()),
-            items.take(),
-            weak.upgrade(),
-        ) else {
-            return;
-        };
-        pane.summary.set_text("正在核对来源并生成复盘摘要…");
-        let weak = Rc::downgrade(&pane);
-        glib::spawn_future_local(async move {
-            let result = export(space, items, path).await;
-            if let Some(pane) = weak.upgrade().filter(|pane| pane.space() == Some(space)) {
-                pane.summary.set_text(&match result {
-                    Ok(count) => format!("已导出 {count} 项资料的 Markdown 复盘摘要。"),
-                    Err(error) => format!("导出失败：{error}"),
-                });
-            }
-        });
+        let result = export(space, items, path).await;
+        if let Some(pane) = weak.upgrade().filter(|pane| pane.space() == Some(space)) {
+            pane.summary.set_text(&match result {
+                Ok(count) => format!("已导出 {count} 项资料的 Markdown 复盘摘要。"),
+                Err(error) => format!("导出失败：{error}"),
+            });
+        }
     });
-    dialog.show();
 }
 
 async fn export(space: SpaceId, items: Vec<Item>, destination: PathBuf) -> Result<usize, String> {

@@ -391,9 +391,27 @@ python3 scripts/test-shared-sidebar-shell-wayland.py --hover-only \
 ```
 
 This checks slow motion, wheel input, stationary hover and drag release on
-all three edges using compositor screenshots. Xvfb and xdotool provide
-the outer window and pointer input. JWM delivers native Wayland events to
-the panels. No second bar or native app fixture is required in this mode.
+all three edges using compositor screenshots. By default Xvfb and xdotool
+provide the outer window and pointer input. JWM delivers native Wayland
+events to the panels. No second bar or native app fixture is required in
+this mode.
+
+For `--backend wayland-x11`, add `--dri3-render-node /dev/dri/renderD128`
+using a render node accessible on the test machine. This starts a private
+headless Sway and Xwayland host with DRI3. The host does not exercise KMS.
+
+The nested checks request an orderly compositor exit via the private IPC
+socket and require a zero exit code. Full runs also close the native test
+application after the shell rollback. Check `session_exit` and, for full
+runs, `native_exit` in `result.json`. A successful screenshot alone cannot
+detect a failure while the compositor releases the last EGL client buffers.
+
+For a full run with the horizontal Relm header, add `--agent-summary` to
+either sidebar fixture. The fixture registers a session against a real test
+window. It locates the activity capsule as its painted state changes, then
+checks sidebar activation, left-click followed by Enter, right-click, Escape
+and notification deduplication. These runs use the second bar and, on
+Wayland, the native shell test client.
 
 The X11 fixture accepts the following frontend and backend selections.
 
@@ -502,12 +520,14 @@ Nondefault frontend font settings remain overrides. New installer-created bar
 configuration opts into inheritance; existing configuration is preserved.
 
 Agent counts come from the terminal-owned registry, including leases and live
-window generations. The header shows a quiet running/waiting summary; the left
-Agent section starts collapsed and opens the same registered-session picker.
-A waiting transition updates one per-session notification rather than emitting a
-notification for each heartbeat. Unknown/disconnected states remain explicit.
-`get_agent_summary` exposes `picker_available` and its unavailable reason. Nested
-Wayland development backends currently expose status and a disabled picker entry;
-they do not render compositor-owned modal UI. Full X11 and DRM sessions use their
-native modal UI. A displayed summary never claims that a provider revealed a pane
-until the terminal's correlated receipt confirms it.
+window generations. The left Agent section starts collapsed. Expand it to
+open the same registered-session picker as the [activity capsule](#live-activities).
+Waiting updates one notification per session, including repeated heartbeats.
+Unknown and disconnected states remain explicit.
+
+`get_agent_summary` reports `picker_available` based on the backend's ability
+to render the launcher. Both nested Wayland hosts provide this capability,
+as do composited X11 and DRM sessions. A backend without a system UI renderer
+keeps the status visible and returns `picker_unavailable_reason`. A displayed
+summary never claims that a provider revealed a pane until the terminal's
+correlated receipt confirms it.

@@ -1,5 +1,34 @@
 use super::*;
 
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn single_selection_ignores_outdated_rows_and_empty_notifications() {
+    let list = gtk::ListBox::new();
+    let first = gtk::ListBoxRow::new();
+    let second = gtk::ListBoxRow::new();
+    list.append(&first);
+    list.append(&second);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let handler = results::connect_single_selection(&list, {
+        let events = events.clone();
+        move |row| events.borrow_mut().push(row)
+    });
+    list.select_row(Some(&second));
+    list.emit_by_name::<()>("row-selected", &[&first]);
+    list.emit_by_name::<()>("row-selected", &[&Option::<gtk::ListBoxRow>::None]);
+    assert_eq!(&*events.borrow(), &[Some(1)]);
+    list.unselect_all();
+    list.emit_by_name::<()>("row-selected", &[&second]);
+    list.remove(&first);
+    list.emit_by_name::<()>("row-selected", &[&first]);
+    assert_eq!(&*events.borrow(), &[Some(1), None]);
+    list.select_row(Some(&second));
+    assert_eq!(&*events.borrow(), &[Some(1), None, Some(0)]);
+    list.disconnect(handler);
+    list.unselect_all();
+    assert_eq!(events.borrow().len(), 3);
+}
+
 /// Run in its own GTK process under a private display. Exercise a row that
 /// remains first while its neighbours are filtered out and then returns
 /// under a different index after clearing the query.
@@ -72,6 +101,7 @@ fn palette_preserves_typed_identity_after_reordering_and_empty_results() {
             .downcast::<gtk::Label>()
             .unwrap();
         assert_eq!(position.text(), "1/2");
+        let retired = list.row_at_index(0).unwrap();
         let open = list.row_at_index(1).unwrap();
         for query in [
             "open",
@@ -85,6 +115,19 @@ fn palette_preserves_typed_identity_after_reordering_and_empty_results() {
             assert_eq!(open.index(), 0);
         }
         assert_eq!(position.text(), "1/1");
+        // A delayed activation carries a row, not just its former number.
+        // Neither a row owned by another list nor a removed row may run
+        // the command currently occupying that number.
+        assert!(retired.parent().is_none());
+        let another = gtk::ListBox::new();
+        let foreign = gtk::ListBoxRow::new();
+        another.append(&foreign);
+        for row in [&foreign, &retired] {
+            list.emit_by_name::<()>("row-activated", &[row]);
+            assert!(calls.borrow().is_empty(), "activation from a stale row");
+            assert!(window.is_visible());
+            assert_eq!(position.text(), "1/1");
+        }
         for query in ["key:", "key:Ctrl+", "key:Alt open", "no match"] {
             palette.search.set_text(query);
             assert_eq!(position.text(), "0/0");
@@ -160,6 +203,105 @@ fn form_default_responses_and_feedback_are_explicit() {
     assert!(!hint.is_visible());
     assert!(!hint.has_css_class("jwm-hint-warning"));
     parent.destroy();
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display and GTK's built-in file chooser"]
+fn native_file_chooser_lives_until_one_response_or_owner_teardown() {
+    if glib::application_name().is_none() {
+        glib::set_application_name("JWM GTK tests");
+    }
+    let settings = gtk::Settings::default().unwrap();
+    let recent = settings.is_gtk_recent_files_enabled();
+    settings.set_gtk_recent_files_enabled(false);
+    for mode in ["accept", "cancel", "hidden", "destroyed", "reparented"] {
+        let parent = gtk::Window::new();
+        let trigger = gtk::Button::with_label("Save");
+        parent.set_child(Some(&trigger));
+        parent.present();
+        trigger.grab_focus();
+        let owner = parent.downgrade();
+        let chooser = gtk::FileChooserNative::builder()
+            .transient_for(&parent)
+            .modal(true)
+            .action(gtk::FileChooserAction::Save)
+            .build();
+        let folder = gtk::gio::File::for_path(std::env::temp_dir());
+        let name = format!("test export-{}.md", std::process::id());
+        chooser.set_current_folder(Some(&folder)).unwrap();
+        chooser.set_current_name(&name);
+        let expected = std::env::temp_dir().join(&name);
+        let weak = chooser.downgrade();
+        let replies = Rc::new(RefCell::new(Vec::new()));
+        forms::present_file_chooser(&chooser, {
+            let replies = replies.clone();
+            move |file| replies.borrow_mut().push(file.and_then(|file| file.path()))
+        });
+        drop(chooser);
+        let chooser = weak.upgrade().expect("chooser survived its caller");
+        assert!(chooser.is_visible());
+        let dialog = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::FileChooserDialog>().ok())
+            .find(|window| window.transient_for().as_ref() == Some(&parent))
+            .expect("GTK built-in chooser");
+        let context = glib::MainContext::default();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let selected = || dialog.file().and_then(|file| file.path());
+        while !dialog.is_mapped()
+            || !dialog.current_folder().is_some_and(|f| f.equal(&folder))
+            || selected().as_ref() != Some(&expected)
+        {
+            assert!(
+                std::time::Instant::now() < end,
+                "chooser did not load: {:?}",
+                selected()
+            );
+            if !context.iteration(false) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let other = gtk::Window::new();
+        gtk::prelude::GtkWindowExt::set_focus(&parent, None::<&gtk::Widget>);
+        match mode {
+            "hidden" => parent.set_visible(false),
+            "destroyed" => parent.destroy(),
+            "reparented" => {
+                chooser.set_transient_for(Some(&other));
+                dialog.response(gtk::ResponseType::Accept);
+            }
+            "cancel" => dialog.response(gtk::ResponseType::Cancel),
+            _ => dialog.response(gtk::ResponseType::Accept),
+        }
+        drop(dialog);
+        while replies.borrow().is_empty() {
+            assert!(std::time::Instant::now() < end, "missing response, {mode}");
+            if !context.iteration(false) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        for _ in 0..2 {
+            chooser.emit_by_name::<()>("response", &[&i32::from(gtk::ResponseType::Accept)]);
+        }
+        assert_eq!(*replies.borrow(), [(mode == "accept").then_some(expected)]);
+        assert!(!chooser.is_visible());
+        if mode == "cancel" || mode == "accept" {
+            assert_eq!(
+                gtk::prelude::GtkWindowExt::focus(&parent),
+                Some(trigger.upcast())
+            );
+        }
+        drop(chooser);
+        assert!(weak.upgrade().is_none());
+        other.destroy();
+        parent.destroy();
+        drop(parent);
+        while context.pending() {
+            context.iteration(false);
+        }
+        assert!(owner.upgrade().is_none());
+    }
+    settings.set_gtk_recent_files_enabled(recent);
 }
 
 #[gtk::test]
@@ -246,6 +388,97 @@ fn confirmation_resolves_once_even_with_a_retained_dialog_and_duplicate_input() 
         dialog.destroy();
         assert_eq!(*completed.borrow(), [response == gtk::ResponseType::Accept]);
         parent.destroy();
+    }
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn retained_confirmation_releases_its_owner_on_native_teardown() {
+    for parent_first in [false, true] {
+        let parent = gtk::Window::new();
+        parent.present();
+        let owner = parent.downgrade();
+        let dialog = forms::dialog(
+            &parent,
+            "Review",
+            420,
+            "Cancel",
+            "Apply",
+            forms::Action::Confirm,
+        );
+        let outcomes = Rc::new(RefCell::new(Vec::new()));
+        let calls = outcomes.clone();
+        forms::present_confirmation(&dialog, move |yes| calls.borrow_mut().push(yes));
+        let detached = Rc::new(Cell::new(false));
+        dialog.connect_transient_for_notify({
+            let detached = detached.clone();
+            move |child| detached.set(child.transient_for().is_none())
+        });
+        dialog.set_visible(false);
+        assert!(!detached.get());
+        assert_eq!(dialog.transient_for().as_ref(), Some(&parent));
+        dialog.present();
+        if !parent_first {
+            dialog.response(gtk::ResponseType::Cancel);
+        }
+        parent.close();
+        assert!(!dialog.is_visible(), "the caller still holds both windows");
+        assert!(detached.get());
+        assert_eq!(*outcomes.borrow(), [false]);
+        drop(parent);
+        let context = glib::MainContext::default();
+        while context.pending() {
+            context.iteration(false);
+        }
+        assert!(owner.upgrade().is_none());
+        assert!(!dialog.is_visible());
+        assert!(detached.get());
+        dialog.response(gtk::ResponseType::Accept);
+        assert_eq!(*outcomes.borrow(), [false]);
+        drop(dialog);
+    }
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display"]
+fn transient_teardown_respects_reparenting_and_explicit_lifetime_overrides() {
+    for mode in ["default", "independent", "reparented", "child"] {
+        let owner = gtk::Window::new();
+        let other = gtk::Window::new();
+        owner.present();
+        other.present();
+        let child = gtk::Window::new();
+        forms::bind_transient_window(&child, &owner);
+        child.present();
+        owner.set_visible(false);
+        assert_eq!(child.transient_for().as_ref(), Some(&owner));
+        owner.present();
+        owner.connect_close_request(|_| glib::Propagation::Stop);
+        owner.close();
+        assert!(owner.is_visible() && child.is_visible());
+        match mode {
+            "independent" => child.set_destroy_with_parent(false),
+            "reparented" => child.set_transient_for(Some(&other)),
+            "child" => {
+                let weak = child.downgrade();
+                child.destroy();
+                drop(child);
+                assert!(weak.upgrade().is_none());
+                owner.destroy();
+                other.destroy();
+                continue;
+            }
+            _ => (),
+        }
+        owner.destroy();
+        if mode == "default" {
+            assert!(!child.is_visible());
+            assert!(child.transient_for().is_none());
+        } else {
+            assert!(child.is_visible());
+            child.destroy();
+        }
+        other.destroy();
     }
 }
 
@@ -388,6 +621,47 @@ fn editor_never_applies_when_validation_closes_the_dialog() {
     parent.destroy();
 }
 
+#[link(name = "gtk-4")]
+unsafe extern "C" {
+    fn gtk_test_accessible_has_relation(
+        accessible: *mut gtk::ffi::GtkAccessible,
+        relation: gtk::ffi::GtkAccessibleRelation,
+    ) -> glib::ffi::gboolean;
+    fn gtk_test_accessible_check_state(
+        accessible: *mut gtk::ffi::GtkAccessible,
+        state: gtk::ffi::GtkAccessibleState,
+        ...
+    ) -> *mut std::ffi::c_char;
+}
+
+#[gtk::test]
+#[ignore = "requires a private GTK display with GTK_A11Y=test"]
+fn busy_updates_preserve_the_selected_accessible_state() {
+    assert_eq!(std::env::var("GTK_A11Y").as_deref(), Ok("test"));
+    let widget = gtk::ListBoxRow::new();
+    for selected in [true, false] {
+        accessibility::set_selected(&widget, selected);
+        for busy in [true, false, true, false] {
+            accessibility::set_busy(&widget, busy);
+            for (state, expected) in [
+                (gtk::ffi::GTK_ACCESSIBLE_STATE_BUSY, busy),
+                (gtk::ffi::GTK_ACCESSIBLE_STATE_SELECTED, selected),
+            ] {
+                // SAFETY: both GTK state checks take one promoted gint.
+                // Any failure message is an owned GTK string.
+                let failure: Option<glib::GString> = unsafe {
+                    glib::translate::from_glib_full(gtk_test_accessible_check_state(
+                        widget.as_ptr().cast(),
+                        state,
+                        i32::from(expected),
+                    ))
+                };
+                assert!(failure.is_none(), "{state}={expected}: {failure:?}");
+            }
+        }
+    }
+}
+
 #[gtk::test]
 #[ignore = "requires a private GTK display with GTK_A11Y=test"]
 fn validation_exposes_and_retires_the_accessible_description() {
@@ -398,18 +672,6 @@ fn validation_exposes_and_retires_the_accessible_description() {
     );
     use forms::Tone;
     use gtk::ffi;
-    #[link(name = "gtk-4")]
-    unsafe extern "C" {
-        fn gtk_test_accessible_has_relation(
-            accessible: *mut ffi::GtkAccessible,
-            relation: ffi::GtkAccessibleRelation,
-        ) -> glib::ffi::gboolean;
-        fn gtk_test_accessible_check_state(
-            accessible: *mut ffi::GtkAccessible,
-            state: ffi::GtkAccessibleState,
-            ...
-        ) -> *mut std::ffi::c_char;
-    }
     let entry = gtk::Entry::new();
     let message = forms::feedback();
     for (tone, text, invalid) in [
@@ -454,6 +716,7 @@ fn palette_late_results_keep_the_query_selection_and_activation_identity() {
             .build();
         let calls = Rc::new(RefCell::new(Vec::new()));
         let renders = Cell::new(0);
+        let unfiltered = Rc::new(Cell::new(0));
         let (palette, updates) = Palette::with_updates(
             &window,
             Labels {
@@ -466,12 +729,18 @@ fn palette_late_results_keep_the_query_selection_and_activation_identity() {
                 hints: &[],
             },
             vec![(3, "project A".to_owned()), (4, "project Z".to_owned())],
-            |catalog, query| {
-                let mut indices: Vec<_> = (0..catalog.len())
-                    .filter(|&i| catalog[i].1.contains(query))
-                    .collect();
-                indices.sort_by_key(|&i| &catalog[i].1);
-                indices
+            {
+                let unfiltered = unfiltered.clone();
+                move |catalog, query| {
+                    if query.is_empty() {
+                        unfiltered.set(unfiltered.get() + 1);
+                    }
+                    let mut indices: Vec<_> = (0..catalog.len())
+                        .filter(|&i| catalog[i].1.contains(query))
+                        .collect();
+                    indices.sort_by_key(|&i| &catalog[i].1);
+                    indices
+                }
             },
             |(_, label)| {
                 renders.set(renders.get() + 1);
@@ -500,7 +769,13 @@ fn palette_late_results_keep_the_query_selection_and_activation_identity() {
             .unwrap();
         palette.search.grab_focus();
         let query = if filtered { "remote" } else { "project" };
+        palette.search.set_text("project A");
         palette.search.set_text(query);
+        assert_eq!(
+            unfiltered.get(),
+            1,
+            "replacement briefly exposed all commands"
+        );
         palette.search.select_region(1, 4);
         let selected = palette.list.row_at_index(1);
         palette.list.select_row(selected.as_ref());

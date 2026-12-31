@@ -1,7 +1,30 @@
-"""Start a private Xvfb using the caller's process tracking and cleanup."""
+"""Private Xvfb sessions using the caller's process tracking and cleanup."""
 import os
 import select
 import time
+
+
+def desktop_environment(work, *, file_logs=False):
+    """Isolate the nested desktop before starting its X server and bus."""
+    from private_x11_glx import FIXTURE
+
+    # Use the same login-session filtering as the private GLX and Eva tests.
+    # Xvfb alone does not detach a process from the login user's input seat.
+    env = FIXTURE.isolated_environment()
+    for key, name in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                      ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"),
+                      ("XDG_STATE_HOME", "state"), ("XDG_RUNTIME_DIR", "runtime"),
+                      ("XDG_PICTURES_DIR", "pictures")):
+        path = work / name
+        path.mkdir(mode=0o700)
+        env[key] = str(path)
+    if file_logs:
+        # Frame-feedback tests pin the current JWM's open files to retain
+        # evidence even when the process exits or rotates its log.
+        log_dir = work.resolve() / "logs"
+        log_dir.mkdir(mode=0o700)
+        env["JWM_LOG_DIR"] = str(log_dir)
+    return env
 
 
 def start_xvfb(spawn, width=1280, height=800):

@@ -203,6 +203,7 @@ impl Drop for Job {
 #[derive(Default)]
 pub(super) struct Pictures {
     scope: Option<Scope>,
+    pub(super) ready: crate::worker_wake::Registration,
     rows: Vec<Picture>,
     // The same attachment may appear multiple times or move during editing.
     frames: HashMap<Source, Result<Frame, String>>,
@@ -278,10 +279,11 @@ impl Pictures {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let (send, result) = mpsc::channel();
+        let ready = self.ready.notifier();
         match std::thread::Builder::new()
             .name("notes-inline-image".into())
             .spawn(move || {
-                let _ = send.send(scope.decode(&source, &flag));
+                ready.publish(send, scope.decode(&source, &flag));
             }) {
             Ok(_) => {
                 self.job = Some(Job {
@@ -717,6 +719,46 @@ mod tests {
                 .decode(&Source::Local("voice.wav".into()), &AtomicBool::new(true))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn inline_worker_wakes_for_each_distinct_image_and_continues_after_an_error() {
+        let root = std::env::temp_dir().join(jwm_knowledge::markdown::new_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let identity = FileVersion::from(&root.metadata().unwrap()).identity();
+        for name in ["first.png", "last.png"] {
+            image::RgbaImage::new(20, 10).save(root.join(name)).unwrap();
+        }
+        let source = "![first](first.png)\n\n![missing](absent.png)\n\n![again](first.png)\n\n![last](last.png)";
+        let mut preview = Preview::default();
+        preview.bind_media(root.clone(), identity, root.join("doc.md"));
+        preview.reveal_media_on_open(source);
+        let (tx, rx) = mpsc::channel();
+        let wake: crate::worker_wake::Wake = Arc::new(move || tx.send(()).unwrap());
+        preview.install_wake(&wake);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 320, 240).unwrap();
+        let cr = cairo::Context::new(&surface).unwrap();
+        preview.draw(&cr, Rect::new(0., 0., 320., 240.), source, 1);
+        for count in 1..=3 {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(preview.poll(1));
+            assert_eq!(preview.pictures.frames.len(), count);
+        }
+        assert!(preview.pictures.job.is_none());
+        assert_eq!(
+            preview
+                .pictures
+                .frames
+                .values()
+                .filter(|frame| frame.is_ok())
+                .count(),
+            2
+        );
+        assert!(rx.try_recv().is_err());
+        preview.enabled = false;
+        assert!(!preview.poll(1));
+        assert!(preview.pictures.frames.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -675,7 +675,9 @@ impl<C: CompositorConnection> Compositor<C> {
         self.pip_border_width = behavior.pip_border_width;
 
         // --- Magnifier ---
-        self.magnifier_enabled = behavior.magnifier_enabled;
+        if self.magnifier_enabled != behavior.magnifier_enabled {
+            self.set_magnifier(behavior.magnifier_enabled);
+        }
         self.magnifier_radius = finite_clamp(behavior.magnifier_radius, 1.0, 4096.0, 200.0);
         self.magnifier_zoom = finite_clamp(behavior.magnifier_zoom, 1.0, 32.0, 2.0);
 
@@ -994,6 +996,15 @@ impl<C: CompositorConnection> Compositor<C> {
     // Benchmark API
     // =====================================================================
 
+    pub(crate) fn benchmark_system(&self) -> super::benchmark::SystemInfo {
+        super::benchmark::SystemInfo::from_gl(
+            &self.gl_renderer,
+            &self.gl_version,
+            self.screen_w,
+            self.screen_h,
+        )
+    }
+
     pub(crate) fn benchmark_start(&mut self, frames: u32, warmup: u32) -> bool {
         if let Err(error) = self.benchmark.try_start(frames, warmup) {
             log::warn!("benchmark: refused to start: {error}");
@@ -1003,11 +1014,7 @@ impl<C: CompositorConnection> Compositor<C> {
         // sample, even with no warmup frames.
         self.frame_stats.pointer_latency.pending = None;
         self.benchmark.input_latency_kind = Some(super::benchmark::X11_POINTER_TO_SWAP_RETURN);
-        self.benchmark.system_info = super::benchmark::SystemInfo {
-            gpu: self.gl_renderer.clone(),
-            driver: self.gl_version.clone(),
-            resolution: format!("{}x{}", self.screen_w, self.screen_h),
-        };
+        self.benchmark.system_info = self.benchmark_system();
         self.benchmark.bench_config = super::benchmark::BenchmarkConfig {
             blur_enabled: self.blur_enabled,
             blur_strength: self.blur_strength,

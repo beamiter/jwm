@@ -1,6 +1,7 @@
 use crate::{copy_ui, row_model::FileRowModel};
 use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
+    cell::Cell,
     ffi::OsStr,
     fs,
     os::unix::{
@@ -8,6 +9,7 @@ use std::{
         fs::{DirBuilderExt, symlink},
     },
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -220,6 +222,80 @@ fn native_primary_selection_summary_tracks_exact_observed_regular_bytes() {
     assert!(selection.is_selected(rank(raw)));
     assert!(selection.is_selected(rank(OsStr::new("ordinary"))));
     assert!(!selection.is_selected(rank(peer)));
+
+    // GTK moves intact selections on items-changed alone. The footer and
+    // comparison controls must still reflect the current native selection.
+    action("win.comparison-pane");
+    let button = |name: &str| {
+        descendants(window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.widget_name() == name)
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+    };
+    let copy = button("jwm-files-comparison-copy-from-main");
+    let preview = button("jwm-files-quick-preview");
+    let rename = button("jwm-files-quick-rename");
+    let check = |tip: &str, label: &str, single: bool| {
+        until(
+            || copy.is_sensitive() && copy.label().as_deref() == Some(label),
+            "comparison reflects the primary selection",
+        );
+        assert_eq!(preview.is_visible(), single);
+        assert_eq!(rename.tooltip_text().as_deref(), Some(tip));
+        if std::env::var("GTK_A11Y").as_deref() == Ok("test") {
+            crate::browser_chrome::assert_accessible_text(&rename, tip, None);
+        }
+    };
+    check("批量重命名（F2）", "从主栏复制（2）", false);
+    let held = model.item(rank(raw)).unwrap();
+    let original = source.join("ordinary");
+    fs::hard_link(&original, source.join("ordinary-alias")).unwrap();
+    fs::remove_file(&original).unwrap();
+    fs::write(&original, vec![3u8; 1024]).unwrap();
+    until(|| model.n_items() == 2206, "watched replacement committed");
+    expect(1, 2048);
+    assert_eq!(model.item(rank(raw)), Some(held));
+    assert!(selection.is_selected(rank(raw)));
+    check("重命名（F2）", "从主栏复制", true);
+    // Changing data in place still selects the same file, even though its
+    // old presentation must be replaced to update its metadata.
+    fs::write(source.join(raw), vec![1u8; 6144]).unwrap();
+    expect(1, 6144);
+    assert!(selection.is_selected(rank(raw)));
+    // A later change made during GTK notification must win over the
+    // pending restore, even if that later selection is empty.
+    selection.select_item(rank(peer), false);
+    expect(2, 6144 + 8192);
+    let cleared = Rc::new(Cell::new(false));
+    let changed = rank(raw) as usize;
+    let handler = model.connect_items_changed({
+        let cleared = cleared.clone();
+        let selection = selection.downgrade();
+        move |model, _, _, _| {
+            if model.snapshot().get(changed).and_then(|row| row.bytes) == Some(7168)
+                && !cleared.replace(true)
+            {
+                selection.upgrade().unwrap().unselect_all();
+            }
+        }
+    });
+    fs::write(source.join(raw), vec![1u8; 7168]).unwrap();
+    until(
+        || cleared.get() && !summary.is_visible(),
+        "intervening clear takes precedence over watched selection",
+    );
+    model.disconnect(handler);
+    assert!(selection.selection().is_empty());
+    selection.select_item(rank(raw), true);
+    expect(1, 7168);
+    fs::remove_file(source.join(raw)).unwrap();
+    until(
+        || model.n_items() == 2205 && !summary.is_visible() && !copy.is_sensitive(),
+        "removed last selection disables comparison copy",
+    );
+    assert!(selection.selection().is_empty());
     window.close();
     println!(
         "GTK4 selection summary: exact observed regular bytes across compact/details/grid, raw names, bulk replacement, navigation and history"

@@ -89,11 +89,7 @@ fn query_inset(inner_w: f32) -> f32 {
     if !(inner_w.is_finite() && inner_w > 0.0) {
         return 0.0;
     }
-    if inner_w < 2.0 * QUERY_PAD {
-        QUERY_PAD.min(inner_w * 0.08).max(2.0)
-    } else {
-        QUERY_PAD
-    }
+    (inner_w * 0.08).clamp(2.0, QUERY_PAD).min(inner_w * 0.2)
 }
 /// Height the query field carries over its text.
 const QUERY_LEAD: f32 = 16.0;
@@ -316,12 +312,12 @@ const ROW_ICON_PAD_Y: f32 = 2.0;
 /// unreachable.
 #[must_use]
 pub(crate) fn max_panel_width(screen_w: f32) -> f32 {
-    let margin = if screen_w.is_finite() && screen_w > 0.0 && screen_w < 2.0 * SCREEN_MARGIN {
-        SCREEN_MARGIN.min(screen_w * 0.2).max(0.0)
-    } else {
-        SCREEN_MARGIN
-    };
-    (screen_w.max(1.0) - margin).max(1.0)
+    if !(screen_w.is_finite() && screen_w > 0.0) {
+        return 1.0;
+    }
+    // Grow the margin continuously. Switching to the full desktop inset
+    // at 128 logical pixels used to shrink the card as the output grew.
+    (screen_w - SCREEN_MARGIN.min(screen_w * 0.2)).max(1.0)
 }
 
 /// Pixel budget available to each rasterized text line inside a card.
@@ -337,9 +333,9 @@ pub(crate) fn max_content_width(screen_w: f32) -> u32 {
 
 /// The query text sits inside the content column's own inset field.
 #[must_use]
-pub(crate) fn max_query_text_width(screen_w: f32) -> u32 {
-    let inner = max_content_width(screen_w) as f32;
-    max_content_width(screen_w).saturating_sub((2.0 * query_inset(inner)) as u32)
+pub(crate) fn query_text_width(content_width: u32) -> u32 {
+    let inner = content_width as f32;
+    (inner - 2.0 * query_inset(inner)).max(0.0).floor() as u32
 }
 
 /// Where a windowed list currently sits, for the scroll indicator.
@@ -1089,10 +1085,11 @@ pub(crate) fn query_caret_rect(
     text_h: f32,
 ) -> Rect {
     let w = if field[3].is_finite() && field[3] > 0.0 && field[3] < 16.0 {
-        2.0_f32.min(field[2].max(0.0)).min(field[3] * 0.12).max(1.0)
+        (field[3] * 0.12).max(1.0)
     } else {
-        2.0_f32.min(field[2].max(0.0))
-    };
+        2.0
+    }
+    .min(field[2].max(0.0));
     let h = text_h.max(0.0).min(field[3].max(0.0));
     let max_x = (field[0] + field[2] - w).max(field[0]);
     let x = (text_origin[0] + text_w.max(0.0)).clamp(field[0], max_x);
@@ -2691,9 +2688,30 @@ mod tests {
     fn the_query_budget_accounts_for_both_field_insets() {
         for screen_w in [240.0, 320.0, 800.0, SCREEN_W] {
             assert_eq!(
-                max_query_text_width(screen_w),
+                query_text_width(max_content_width(screen_w)),
                 max_content_width(screen_w).saturating_sub(24)
             );
+        }
+    }
+
+    #[test]
+    fn widening_a_compact_output_never_shrinks_the_card_or_query_budget() {
+        let s = sizes((40., 24.), (400., 22.), (0., 0.), (0., 0.));
+        let mut previous = (0., 0);
+        for quarter in 4..=1600 {
+            let screen = quarter as f32 * 0.25;
+            let (width, height) = target_size(&s, screen, 0.);
+            let budget = query_text_width(max_content_width(screen));
+            assert!(width >= previous.0 && budget >= previous.1, "{screen}");
+            assert!(width <= screen);
+            if screen >= 320. {
+                assert_eq!(width, screen - SCREEN_MARGIN);
+            }
+            let layout = contents([0., 0., width, height], &s, 0, None, None);
+            let [x, _, w, _] = layout.query_field.unwrap();
+            let left = layout.query_text.unwrap()[0];
+            assert!(left >= x && left + budget as f32 <= x + w - (left - x) + 0.001);
+            previous = (width, budget);
         }
     }
 
@@ -3339,6 +3357,8 @@ mod tests {
         assert!(short[2] < 2.0);
         assert!(short[2] >= 1.0);
         assert!(short[0] + short[2] <= 90.0);
+        let sliver = query_caret_rect([10., 20., 0.25, 10.], [10., 22.], 20., 8.);
+        assert!(sliver[0] + sliver[2] <= 10.25);
     }
 
     #[test]

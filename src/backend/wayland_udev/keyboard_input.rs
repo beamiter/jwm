@@ -103,19 +103,21 @@ pub(super) fn key(
     // shortcut table. The seat still needs both edges of higher keycodes.
     let code = u32::from(keycode);
     let pressed = edge == KeyState::Pressed;
-    let (mods, policy) = desktop_key(state, keycode, edge, serial, time, grabbed, |modifiers| {
-        let mut s = shared.lock_safe();
-        let claim = grabbed
-            || (pressed
-                && u8::try_from(code).is_ok_and(|keycode| {
-                    let keysym = s.keysym_table[keycode as usize];
-                    let mods = mods_from_smithay(modifiers) & allowed_shortcut_mods();
-                    s.key_bindings
-                        .iter()
-                        .any(|binding| binding.keysym == keysym && binding.mods == mods)
-                }));
-        filter_key_edge(&mut s.suppressed_keycodes, code, pressed, claim)
-    });
+    let (raw_key_state, policy) =
+        desktop_key(state, keycode, edge, serial, time, grabbed, |modifiers| {
+            let mut s = shared.lock_safe();
+            let claim = grabbed
+                || (pressed
+                    && u8::try_from(code).is_ok_and(|keycode| {
+                        let keysym = s.keysym_table[keycode as usize];
+                        let mods = mods_from_smithay(modifiers) & allowed_shortcut_mods();
+                        s.key_bindings
+                            .iter()
+                            .any(|binding| binding.keysym == keysym && binding.mods == mods)
+                    }));
+            filter_key_edge(&mut s.suppressed_keycodes, code, pressed, claim)
+        });
+    let mods = Mods::from_bits_truncate(raw_key_state).bits();
     shared.lock_safe().mods_state = mods;
     if !policy {
         cancel_key_repeat_timer(&state.loop_handle, shared);
@@ -163,7 +165,7 @@ pub(super) fn key(
         .lock_safe()
         .push_back(BackendEvent::KeyPress {
             keycode,
-            state: mods,
+            state: raw_key_state,
             time: time.millis(),
             repeat: false,
         });
@@ -296,6 +298,54 @@ mod tests {
                 .map(|e| (e.args[2], e.args[3]))
                 .collect()
         }
+    }
+
+    #[test]
+    fn keyboard_groups_travel_on_pressed_keys_only() {
+        let mut seat = Seat::new();
+        let keyboard = seat.server.state.seat.get_keyboard().unwrap();
+        keyboard
+            .set_xkb_config(
+                &mut seat.server.state,
+                smithay::input::keyboard::XkbConfig {
+                    rules: "evdev",
+                    model: "pc105",
+                    layout: "us,de",
+                    variant: "",
+                    options: Some("grp:alt_shift_toggle".to_owned()),
+                },
+            )
+            .unwrap();
+        seat.grab();
+        for expected in [1, 0] {
+            seat.send(64, Pressed);
+            seat.send(50, Pressed);
+            seat.send(50, Released);
+            seat.send(64, Released);
+            assert_eq!(
+                keyboard.modifier_state().serialized.layout_effective,
+                expected
+            );
+            seat.server.backend_events.lock_safe().clear();
+            seat.send(52, Pressed);
+            seat.send(52, Released);
+            let mut events = seat.server.backend_events.lock_safe();
+            assert!(matches!(
+                events.pop_front(),
+                Some(BackendEvent::KeyPress { keycode:52, state, .. }) if u32::from(state)==expected<<13
+            ));
+            assert!(matches!(
+                events.pop_front(),
+                Some(BackendEvent::KeyRelease {
+                    keycode: 52,
+                    state_after: Some(0),
+                    ..
+                })
+            ));
+            drop(events);
+            assert_eq!(seat.shared.lock_safe().mods_state, 0);
+        }
+        assert!(seat.keys().is_empty());
     }
 
     #[test]

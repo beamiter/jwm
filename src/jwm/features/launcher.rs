@@ -700,8 +700,11 @@ impl SessionSearchKey {
         }
     }
 
+    fn matches(&self, current: &str) -> bool {
+        self.original.as_deref().unwrap_or(&self.key) == current
+    }
     fn get(&self, current: &str) -> std::borrow::Cow<'_, str> {
-        if self.original.as_deref().unwrap_or(&self.key) == current {
+        if self.matches(current) {
             std::borrow::Cow::Borrowed(&self.key)
         } else {
             std::borrow::Cow::Owned(lowercase_key(current))
@@ -711,69 +714,125 @@ impl SessionSearchKey {
 
 impl AgentEntry {
     pub fn from_snapshot(snapshot: &serde_json::Value) -> Vec<Self> {
-        snapshot
+        let mut entries = Vec::new();
+        Self::update_snapshot(&mut entries, snapshot);
+        entries
+    }
+
+    /// Reuse each slot's buffers and refresh search keys only when their
+    /// source text changes. A window can move or disconnect without a new
+    /// provider revision, so every field still comes from this snapshot.
+    pub(super) fn update_snapshot(entries: &mut Vec<Self>, snapshot: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        let mut changed = false;
+        let mut count = 0;
+        for entry in snapshot
             .get("sessions")
-            .and_then(serde_json::Value::as_array)
+            .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .take(1000)
-            .filter_map(|entry| {
-                let text = |key| {
-                    let value = entry
-                        .get(key)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    // Copy each bounded field once. The limit counts Unicode
-                    // scalars, while short fields also fit by byte length.
-                    if value.len() > 256
-                        && let Some((end, _)) = value.char_indices().nth(256)
-                    {
-                        return value[..end].to_owned();
-                    }
-                    value.to_owned()
-                };
-                let session_id = entry.get("session_id")?.as_str()?;
-                if session_id.is_empty() || session_id.len() > 256 {
-                    return None;
+        {
+            let Some(session_id) = entry
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+            else {
+                continue;
+            };
+            let Some(revision) = entry.get("revision").and_then(Value::as_u64) else {
+                continue;
+            };
+            let text = |key| {
+                let value = entry.get(key).and_then(Value::as_str).unwrap_or("");
+                // Limits count Unicode scalars. A short byte string always fits.
+                if value.len() > 256
+                    && let Some((end, _)) = value.char_indices().nth(256)
+                {
+                    return &value[..end];
                 }
-                let title = text("title");
-                let project_id = text("project_id");
-                let provider = text("provider");
-                let search =
-                    [title.as_str(), &project_id, &provider, session_id].map(SessionSearchKey::new);
-                Some(Self {
-                    session_id: session_id.to_owned(),
-                    title,
-                    project_id,
-                    provider,
-                    host_id: text("host_id"),
-                    pane_id: text("pane_id"),
-                    status: text("status"),
-                    revision: entry.get("revision")?.as_u64()?,
-                    association_token: entry
-                        .get("association_token")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|token| {
-                            token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        })
-                        .map(str::to_owned),
-                    monitor_token: text("monitor_token"),
-                    monitor: entry
-                        .get("monitor")
-                        .and_then(serde_json::Value::as_i64)
-                        .and_then(|number| i32::try_from(number).ok()),
-                    tag_mask: entry
-                        .get("tag_mask")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0),
-                    can_reveal: entry
-                        .get("can_reveal")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                    search,
-                })
-            })
-            .collect()
+                value
+            };
+            let title = text("title");
+            let project_id = text("project_id");
+            let provider = text("provider");
+            let host_id = text("host_id");
+            let pane_id = text("pane_id");
+            let status = text("status");
+            let monitor_token = text("monitor_token");
+            let association_token = entry
+                .get("association_token")
+                .and_then(Value::as_str)
+                .filter(|token| {
+                    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            let monitor = entry
+                .get("monitor")
+                .and_then(Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            let tag_mask = entry.get("tag_mask").and_then(Value::as_u64).unwrap_or(0);
+            let can_reveal = entry
+                .get("can_reveal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let index = count;
+            count += 1;
+            let fields = [title, project_id, provider, session_id];
+            if let Some(row) = entries.get_mut(index) {
+                for (stored, value) in [
+                    (&mut row.session_id, session_id),
+                    (&mut row.title, title),
+                    (&mut row.project_id, project_id),
+                    (&mut row.provider, provider),
+                    (&mut row.host_id, host_id),
+                    (&mut row.pane_id, pane_id),
+                    (&mut row.status, status),
+                    (&mut row.monitor_token, monitor_token),
+                ] {
+                    if stored != value {
+                        value.clone_into(stored);
+                        changed = true;
+                    }
+                }
+                for (key, field) in row.search.iter_mut().zip(fields) {
+                    if !key.matches(field) {
+                        *key = SessionSearchKey::new(field);
+                        changed = true;
+                    }
+                }
+                if row.association_token.as_deref() != association_token {
+                    row.association_token = association_token.map(str::to_owned);
+                    changed = true;
+                }
+                let current = (revision, monitor, tag_mask, can_reveal);
+                if (row.revision, row.monitor, row.tag_mask, row.can_reveal) != current {
+                    (row.revision, row.monitor, row.tag_mask, row.can_reveal) = current;
+                    changed = true;
+                }
+                continue;
+            }
+            entries.push(Self {
+                session_id: session_id.to_owned(),
+                title: title.to_owned(),
+                project_id: project_id.to_owned(),
+                provider: provider.to_owned(),
+                host_id: host_id.to_owned(),
+                pane_id: pane_id.to_owned(),
+                status: status.to_owned(),
+                revision,
+                association_token: association_token.map(str::to_owned),
+                monitor_token: monitor_token.to_owned(),
+                monitor,
+                tag_mask,
+                can_reveal,
+                search: fields.map(SessionSearchKey::new),
+            });
+            changed = true;
+        }
+        changed |= entries.len() != count;
+        entries.truncate(count);
+        changed
     }
 
     fn search_fields(&self) -> [std::borrow::Cow<'_, str>; 4] {
@@ -2761,6 +2820,40 @@ mod tests {
         assert!(session.row().contains("Display 2147483648"));
         session.provider = "FROST".into();
         assert_eq!(session.search_fields()[2], "frost");
+    }
+
+    #[test]
+    fn session_refresh_updates_every_field_and_keeps_unchanged_unicode_keys() {
+        use serde_json::json;
+        let mut data = json!({"sessions":[
+            {"session_id":"one","title":"Cafe\u{301}","project_id":"Project","provider":"forge",
+             "host_id":"a","pane_id":"1","revision":7,"status":"running",
+             "association_token":"a".repeat(64),"monitor_token":"left","monitor":1,
+             "tag_mask":3,"can_reveal":true},
+            {"session_id":"two","revision":3}
+        ]});
+        let mut rows = AgentEntry::from_snapshot(&data);
+        assert!(!AgentEntry::update_snapshot(&mut rows, &data));
+        let key = rows[0].search[0].key.as_ptr();
+        // A lease expiry and a display change need not advance the revision.
+        data["sessions"][0]["status"] = json!("disconnected");
+        data["sessions"][0]["can_reveal"] = json!(false);
+        data["sessions"][0]["monitor"] = json!(-2);
+        data["sessions"][0]["tag_mask"] = json!(4);
+        assert!(AgentEntry::update_snapshot(&mut rows, &data));
+        assert_eq!(rows, AgentEntry::from_snapshot(&data));
+        assert_eq!(rows[0].search[0].key.as_ptr(), key);
+        assert_eq!(rows[0].search_fields()[0], "café");
+
+        // A malformed row still consumes one input slot, but no output row.
+        data["sessions"][0] = json!({"session_id":"bad","revision":"bad"});
+        assert!(AgentEntry::update_snapshot(&mut rows, &data));
+        assert_eq!(rows, AgentEntry::from_snapshot(&data));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "two");
+        assert_eq!(rows[0].association_token, None);
+        assert!(AgentEntry::update_snapshot(&mut rows, &json!(null)));
+        assert!(rows.is_empty());
     }
 
     #[test]

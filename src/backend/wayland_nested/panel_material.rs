@@ -7,7 +7,7 @@ use tiny_skia::{
     Transform,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Material {
     face: [Rect; 3],
     rim: [Rect; 3],
@@ -63,14 +63,28 @@ impl Material {
 
 fn paint_gradient(rect: Rect, colors: [Rect; 3]) -> Paint<'static> {
     let [x, y, w, h] = rect;
-    let shader = LinearGradient::new(
-        Point::from_xy(x, y),
-        Point::from_xy(x + w * 0.24, y + h),
+    // A flat face or rim does not need the three-stop gradient sampler.
+    // Keep translucent colors in tiny-skia's gradient pipeline so the alpha
+    // multiplication rounds exactly as it does at the edges of glass cards.
+    let stops = if colors[0] == colors[1] && colors[1] == colors[2] {
+        let shade = color(colors[1]);
+        if shade.is_opaque() {
+            let mut paint = Paint::default();
+            paint.set_color(shade);
+            return paint;
+        }
+        vec![GradientStop::new(0., shade), GradientStop::new(1., shade)]
+    } else {
         vec![
             GradientStop::new(0., color(colors[0])),
             GradientStop::new(0.54, color(colors[1])),
             GradientStop::new(1., color(colors[2])),
-        ],
+        ]
+    };
+    let shader = LinearGradient::new(
+        Point::from_xy(x, y),
+        Point::from_xy(x + w * 0.24, y + h),
+        stops,
         SpreadMode::Pad,
         Transform::identity(),
     );
@@ -113,6 +127,61 @@ fn shadow(canvas: &mut Canvas<'_>, card: Rect, radius: f32, ui: &UiPalette) {
     }
 }
 
+// The whole nested scene owns one optional card, dropped at the first
+// closing frame. Never retain a fullscreen, high-scale backing store.
+const MAX_BACKGROUND_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(PartialEq)]
+struct SurfaceKey {
+    card: Rect,
+    scale: f32,
+    radius: f32,
+    spread: f32,
+    shadow: Rect,
+    material: Material,
+}
+
+#[derive(Default)]
+pub(in super::super) struct CardBackground(Option<(SurfaceKey, tiny_skia::Pixmap)>);
+
+impl CardBackground {
+    /// Only the first layer of an empty canvas may use this cache. Neither
+    /// the live blur behind the card nor the labels above it enter the copy.
+    pub(in super::super) fn draw(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        ui: &UiPalette,
+        accent: Rect,
+        solid: bool,
+        blurred: bool,
+    ) {
+        if canvas.pixels.data().len() > MAX_BACKGROUND_BYTES {
+            self.0 = None;
+            return surface(canvas, rect, ui, accent, solid, blurred);
+        }
+        let key = SurfaceKey {
+            card: canvas.local(rect),
+            scale: canvas.scale,
+            radius: ui.panel_radius,
+            spread: ui.shadow_spread_scale,
+            shadow: ui.shadow,
+            material: Material::new(ui, accent, solid, blurred),
+        };
+        if let Some((old, pixels)) = &self.0
+            && *old == key
+            && pixels.width() == canvas.pixels.width()
+            && pixels.height() == canvas.pixels.height()
+        {
+            canvas.pixels.data_mut().copy_from_slice(pixels.data());
+            return;
+        }
+        self.0 = None;
+        draw_material(canvas, rect, ui, key.material);
+        self.0 = Some((key, canvas.pixels.clone()));
+    }
+}
+
 pub(super) fn surface(
     canvas: &mut Canvas<'_>,
     rect: Rect,
@@ -121,6 +190,10 @@ pub(super) fn surface(
     solid: bool,
     blurred: bool,
 ) {
+    draw_material(canvas, rect, ui, Material::new(ui, accent, solid, blurred));
+}
+
+fn draw_material(canvas: &mut Canvas<'_>, rect: Rect, ui: &UiPalette, material: Material) {
     if !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0. || rect[3] <= 0. {
         return;
     }
@@ -130,7 +203,6 @@ pub(super) fn surface(
         return;
     };
     shadow(canvas, card, radius, ui);
-    let material = Material::new(ui, accent, solid, blurred);
     canvas.pixels.fill_path(
         &path,
         &paint_gradient(card, material.face),
@@ -207,6 +279,81 @@ mod tests {
                     .flatten()
                     .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             );
+        }
+    }
+
+    #[test]
+    fn flat_faces_preserve_gradient_rounding_on_clipped_edges() {
+        let rect = [-6.25, -3.5, 57.5, 40.25];
+        let path = rounded_path(rect, 12.5).unwrap();
+        let draw = |paint: &Paint<'_>| {
+            let mut pixels = tiny_skia::Pixmap::new(48, 32).unwrap();
+            pixels.fill(Color::from_rgba8(93, 167, 72, 114));
+            pixels.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
+            pixels
+        };
+        let [x, y, w, h] = rect;
+        for rgba in [
+            UiTheme::Paper.palette().panel,
+            [0.071, 0.082, 0.114, 0.325],
+            [0.143, 0.350, 0.960, 0.68],
+            [0.984, 0.982, 0.976, 1.0],
+        ] {
+            let reference = Paint {
+                shader: LinearGradient::new(
+                    Point::from_xy(x, y),
+                    Point::from_xy(x + w * 0.24, y + h),
+                    [0., 0.54, 1.]
+                        .map(|at| GradientStop::new(at, color(rgba)))
+                        .to_vec(),
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let actual = paint_gradient(rect, [rgba; 3]);
+            assert!(draw(&actual).data() == draw(&reference).data(), "{rgba:?}");
+        }
+    }
+
+    #[test]
+    fn cached_card_tracks_material_geometry_and_clipping_without_retaining_content() {
+        let labels = std::array::from_fn(|_| None);
+        let mut cache = CardBackground::default();
+        let mut ui = *UiTheme::Glass.palette();
+        let mut accent = [0.4, 0.7, 0.8, 0.85];
+        let card = [14.25, 11.5, 86.5, 47.];
+        let mut bounds = [0., 0., 130., 80.];
+        let mut scale = 1.;
+        let mut solid = false;
+        let mut blurred = true;
+        for step in 0..11 {
+            match step {
+                1 => blurred = false,
+                2 => solid = true,
+                3 => accent[0] = 0.9,
+                4 => ui.panel_radius = 4.,
+                5 => ui.shadow[3] = 0.8,
+                6 => ui.shadow_spread_scale = 1.5,
+                7 => scale = 1.25,
+                8 => bounds[0] = 27.,
+                9 => bounds[3] = 46.,
+                10 => bounds = [0., 0., 1024., 1024.],
+                _ => {}
+            }
+            let mut expected = Canvas::new(bounds, scale, &labels).unwrap();
+            surface(&mut expected, card, &ui, accent, solid, blurred);
+            for _ in 0..2 {
+                let mut actual = Canvas::new(bounds, scale, &labels).unwrap();
+                cache.draw(&mut actual, card, &ui, accent, solid, blurred);
+                assert!(
+                    actual.pixels.data() == expected.pixels.data(),
+                    "step {step}"
+                );
+                actual.pixels.fill(Color::BLACK);
+            }
+            assert_eq!(cache.0.is_some(), step != 10);
         }
     }
 

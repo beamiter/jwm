@@ -10,6 +10,7 @@ use super::{
     BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
     cache::MultiCache,
     handlers::{SurfaceUserData, is_effectively_sync},
+    subsurface_layout::SubsurfaceLayout,
     transaction::{Blocker, PendingTransaction, TransactionQueue},
 };
 use std::{
@@ -81,11 +82,6 @@ impl std::fmt::Display for AlreadyHasRole {
 
 impl std::error::Error for AlreadyHasRole {}
 
-pub enum Location {
-    Before,
-    After,
-}
-
 /// Possible actions to do after handling a node during tree traversal
 #[derive(Debug)]
 pub enum TraversalAction<T> {
@@ -106,6 +102,7 @@ impl PrivateSurfaceData {
                 role: Default::default(),
                 data_map: Default::default(),
                 cached_state: MultiCache::new(),
+                subsurface_layout_changed: false,
             },
             pending_transaction: Default::default(),
             current_txid: Serial(0),
@@ -130,7 +127,7 @@ impl PrivateSurfaceData {
             // We had a parent, lets unregister ourselves from it
             let old_parent_mutex = &old_parent.data::<SurfaceUserData>().unwrap().inner;
             let mut old_parent_guard = old_parent_mutex.lock().unwrap();
-            old_parent_guard.children.retain(|c| c.id() != surface.id());
+            old_parent_guard.remove_child(surface);
         }
 
         let my_data_mutex = &surface_data.inner;
@@ -282,7 +279,16 @@ impl PrivateSurfaceData {
         let is_sync = is_effectively_sync(surface);
         let children = PrivateSurfaceData::get_children(surface);
         let mut my_data = Self::lock_user_data(surface);
-        // commit our state
+        // Commit our state, including child positions and stacking. Only
+        // explicit parent commits latch changes to these requests.
+        if my_data.children.len() > 1 {
+            my_data
+                .public_data
+                .cached_state
+                .get::<SubsurfaceLayout>()
+                .pending()
+                .parent_commit();
+        }
         let current_txid = my_data.current_txid;
         my_data.public_data.cached_state.commit(Some(current_txid), dh);
         // take all our children state into our pending transaction
@@ -388,14 +394,38 @@ impl PrivateSurfaceData {
     /// Remove a pre-existing parent of this child
     ///
     /// Does nothing if it has no parent
-    pub fn unset_parent(child: &WlSurface) {
+    pub fn unset_parent(child: &WlSurface) -> bool {
         let old_parent = Self::lock_user_data(child).parent.take();
-        // unregister from our parent
         if let Some(old_parent) = old_parent {
-            Self::lock_user_data(&old_parent)
-                .children
-                .retain(|c| c.id() != child.id());
+            Self::lock_user_data(&old_parent).remove_child(child);
+            true
+        } else {
+            false
         }
+    }
+
+    fn remove_child(&mut self, child: &WlSurface) {
+        self.children.retain(|c| c.id() != child.id());
+        let mut layout = self.public_data.cached_state.get::<SubsurfaceLayout>();
+        if self.children.len() == 1 {
+            // No queued snapshot contains a surviving child.
+            *layout = Default::default();
+        } else {
+            layout.pending().remove(child);
+        }
+    }
+
+    pub fn apply_state(surface: &WlSurface, id: Serial, dh: &DisplayHandle) {
+        let mut data = Self::lock_user_data(surface);
+        let Self {
+            public_data,
+            children,
+            ..
+        } = &mut *data;
+        let cache = &public_data.cached_state;
+        cache.apply_state(id, dh);
+        public_data.subsurface_layout_changed =
+            children.len() > 1 && cache.get::<SubsurfaceLayout>().current().apply(children);
     }
 
     /// Retrieve the parent surface (if any) of this surface
@@ -411,40 +441,6 @@ impl PrivateSurfaceData {
             .filter(|s| s.id() != parent.id())
             .cloned()
             .collect()
-    }
-
-    /// Reorders a surface relative to one of its sibling
-    ///
-    /// Fails if `relative_to` is not a sibling or parent of `surface`.
-    pub fn reorder(surface: &WlSurface, to: Location, relative_to: &WlSurface) -> Result<(), ()> {
-        let parent = Self::get_parent(surface).ok_or(())?;
-
-        fn index_of(surface: &WlSurface, slice: &[WlSurface]) -> Option<usize> {
-            for (i, s) in slice.iter().enumerate() {
-                if s.id() == surface.id() {
-                    return Some(i);
-                }
-            }
-            None
-        }
-
-        let mut parent_guard = Self::lock_user_data(&parent);
-        let my_index = index_of(surface, &parent_guard.children).unwrap();
-        let mut other_index = match index_of(relative_to, &parent_guard.children) {
-            Some(idx) => idx,
-            None => return Err(()),
-        };
-        let me = parent_guard.children.remove(my_index);
-        if my_index < other_index {
-            other_index -= 1;
-        }
-        let new_index = match to {
-            Location::Before => other_index,
-            Location::After => other_index + 1,
-        };
-        parent_guard.children.insert(new_index, me);
-
-        Ok(())
     }
 }
 

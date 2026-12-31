@@ -3,6 +3,8 @@
 //! change. The compositor moves that buffer, leaving live previews separate.
 #[path = "panel_canvas.rs"]
 mod canvas;
+#[path = "panel_caret.rs"]
+mod caret;
 #[path = "panel_grids.rs"]
 mod grids;
 #[path = "panel_motion.rs"]
@@ -72,11 +74,15 @@ impl Artwork {
             return false;
         }
         let next = row_icons::icons_for(&overlay.items);
-        let changed = self.rows != next;
+        let changed = self.rows.is_some() != next.is_some()
+            || panel_text::icon_band_changes_text(
+                Some(overlay),
+                self.rows.as_deref(),
+                next.as_deref(),
+                |key| self.icons.get(key).is_some(),
+            );
         self.rows = next;
-        if let Some(rows) = self.rows.as_deref() {
-            self.icons.sync(rows);
-        }
+        self.icons.sync(self.rows.as_deref().unwrap_or_default());
         if old.and_then(|o| o.side_preview.as_ref().map(|p| (p, o.side_preview_second)))
             != overlay
                 .side_preview
@@ -92,14 +98,31 @@ impl Artwork {
         changed
     }
 
-    fn poll(&mut self) -> bool {
-        let mut changed = false;
+    fn insert_icon(
+        &mut self,
+        overlay: &SystemUiOverlay,
+        key: String,
+        bitmap: Pixmap,
+    ) -> panel_text::IconChange {
+        let change = panel_text::icon_change(
+            Some(overlay),
+            self.rows.as_deref(),
+            &key,
+            self.icons.eviction_candidate(&key),
+        );
+        self.icons.insert_texture(key, Arc::new(bitmap));
+        change
+    }
+
+    fn poll(&mut self, overlay: &SystemUiOverlay) -> panel_text::IconChange {
+        let mut changed = panel_text::IconChange::default();
         if let Some(request) = self.preview.as_ref() {
             match request.try_recv() {
                 Ok(data) => {
                     self.preview = None;
                     self.wallpaper = pixmap((data.rgba.to_vec(), data.width, data.height));
-                    changed = true;
+                    changed.redraw = true;
+                    changed.text = true;
                 }
                 Err(TryRecvError::Disconnected) => self.preview = None,
                 Err(TryRecvError::Empty) => {}
@@ -107,8 +130,9 @@ impl Artwork {
         }
         for (key, image) in self.icons.drain_completed() {
             if let Some(bitmap) = pixmap((image.rgba, image.width, image.height)) {
-                self.icons.insert_texture(key, Arc::new(bitmap));
-                changed = true;
+                let update = self.insert_icon(overlay, key, bitmap);
+                changed.redraw |= update.redraw;
+                changed.text |= update.text;
             } else {
                 self.icons.mark_missed(&key);
             }
@@ -186,6 +210,8 @@ struct SwitcherStrip {
 }
 
 struct Sheet {
+    caret_lit: bool,
+    caret_patch: Option<caret::CaretPatch>,
     switcher: Option<SwitcherStrip>,
     workspace: Option<WorkspaceGrid>,
     card: Rect,
@@ -208,6 +234,7 @@ pub(super) struct PanelRenderer {
     revision: u64,
     width_floor: f32,
     sheet: Option<Sheet>,
+    card_background: canvas::CardBackground,
     motion: motion::Motion,
     switcher_highlight: RowHighlight,
     last_card: Rect,
@@ -349,17 +376,27 @@ impl PanelRenderer {
         self.blurred = blurred;
         self.solid = solid;
         let old = self.previous.as_deref();
-        let mut icons_changed = changed && self.art.update(overlay, old);
-        icons_changed |= self.art.poll();
-        let blink = self.caret.due(Instant::now());
-        if changed || icons_changed || blink || self.sheet.is_none() {
+        let row_text_changed = changed && self.art.update(overlay, old);
+        let artwork = self.art.poll(overlay);
+        let repaint = changed || artwork.redraw || self.sheet.is_none();
+        let now = Instant::now();
+        let blink = !repaint
+            && self.caret.due(now)
+            && self
+                .sheet
+                .as_mut()
+                .is_none_or(|sheet| !sheet.advance_caret(&mut self.caret, now));
+        if repaint || blink {
             if geometry_changed
                 || old.is_none_or(|o| o.panel_identity() != overlay.panel_identity())
             {
                 self.width_floor = 0.;
             }
-            let (full, detail) =
-                panel_text::invalidations(old, Some(overlay), geometry_changed || icons_changed);
+            let (full, detail) = panel_text::invalidations(
+                old,
+                Some(overlay),
+                geometry_changed || row_text_changed || artwork.text,
+            );
             if full || detail || self.query.needs_scroll(overlay) {
                 for (slot, data) in panel_text::updates(
                     overlay,
@@ -391,7 +428,27 @@ impl PanelRenderer {
                     opacity: 1.,
                 },
             };
-            self.sheet = painter.compose(&mut self.width_floor, bar, &mut self.caret);
+            let background = if special
+                || overlay.locked
+                || overlay.switcher.is_some()
+                || overlay.side_preview.is_some()
+            {
+                self.card_background = Default::default();
+                None
+            } else {
+                Some(&mut self.card_background)
+            };
+            let previous = self
+                .sheet
+                .as_mut()
+                .filter(|_| blink && !overlay.locked && overlay.password_prompt.is_none());
+            self.sheet = painter.compose(
+                &mut self.width_floor,
+                bar,
+                &mut self.caret,
+                background,
+                previous,
+            );
             self.bar = bar;
             self.revision = state.revision;
             self.physical = physical;
@@ -567,6 +624,7 @@ impl PanelRenderer {
             self.query = Default::default();
             self.caret = Default::default();
             self.art = Artwork::default();
+            self.card_background = Default::default();
             self.config = None;
             self.blurred = false;
             self.backdrop.retire();
@@ -712,6 +770,8 @@ impl Painter<'_> {
             ));
         }
         Some(Sheet {
+            caret_lit: false,
+            caret_patch: None,
             card: geo.panel,
             origin: base.origin,
             workspace: None,
@@ -736,6 +796,8 @@ impl Painter<'_> {
         floor: &mut f32,
         bar: Option<Rect>,
         caret: &mut panel_text::CaretClock,
+        background: Option<&mut canvas::CardBackground>,
+        previous: Option<&mut Sheet>,
     ) -> Option<Sheet> {
         let overlay = self.overlay;
         if let Some(geo) = overlay.switcher_geometry(self.viewport) {
@@ -796,6 +858,7 @@ impl Painter<'_> {
         let mut canvas = Canvas::new(bounds, self.scale, self.labels)?;
         let mut hit = None;
         let mut preview = None;
+        let mut caret_lit = false;
         let mut workspace = None;
         if special {
             grids::draw(
@@ -817,7 +880,18 @@ impl Painter<'_> {
                 });
             }
         } else {
-            canvas.surface(card, self.ui, self.style.accent, self.solid, self.blurred);
+            if let Some(background) = background {
+                background.draw(
+                    &mut canvas,
+                    card,
+                    self.ui,
+                    self.style.accent,
+                    self.solid,
+                    self.blurred,
+                );
+            } else {
+                canvas.surface(card, self.ui, self.style.accent, self.solid, self.blurred);
+            }
             if let (Some(frame), Some(image)) = (side, self.art.wallpaper.as_ref()) {
                 canvas.surface(frame, self.ui, self.style.accent, self.solid, false);
                 canvas.picture(image, frame, None);
@@ -896,6 +970,7 @@ impl Painter<'_> {
                 .hovered
                 .filter(|row| overlay.selected != Some(*row) && *row < overlay.items.len())
                 .and_then(|row| panes.layout(card, &sizes, overlay, Some(row)).selection);
+            caret_lit = field.caret.is_some();
             let trailing_pos = field.trailing_pos;
             self.controls(&mut canvas, card, &layout, field, footer, hover);
             for control in labels
@@ -952,11 +1027,21 @@ impl Painter<'_> {
             self.icons(&mut canvas, &layout);
         }
         let pixels = canvas.pixels;
+        let (buffer, caret_patch) = match caret::CaretPatch::capture(
+            previous.filter(|s| s.card == card && s.origin == canvas.origin),
+            &pixels,
+            caret_lit,
+        ) {
+            Some((buffer, patch)) => (buffer, Some(patch)),
+            None => (sheet_buffer(&pixels), None),
+        };
         Some(Sheet {
+            caret_lit,
+            caret_patch,
             switcher: None,
             card: if special { [0.; 4] } else { card },
             pixels: (pixels.width() as i32, pixels.height() as i32).into(),
-            buffer: sheet_buffer(&pixels),
+            buffer,
             workspace,
             origin: canvas.origin,
             hit,
@@ -1176,5 +1261,37 @@ impl Painter<'_> {
             };
             c.picture(icon, rect, clip);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_icon_arrivals_reuse_plain_labels_and_retain_background_images() {
+        let overlay = SystemUiOverlay {
+            items: vec![
+                "Browser".into(),
+                format!("{}Report", row_icons::WINDOW_ROW_GLYPH),
+            ],
+            ..Default::default()
+        };
+        let mut art = Artwork {
+            rows: Some(Arc::from([Some("app".into()), Some("window".into())])),
+            ..Default::default()
+        };
+        let bitmap = || Pixmap::new(16, 16).unwrap();
+        let hidden = art.insert_icon(&overlay, "old".into(), bitmap());
+        assert!(!hidden.redraw && !hidden.text);
+        let plain = art.insert_icon(&overlay, "app".into(), bitmap());
+        assert!(plain.redraw && !plain.text);
+        assert!(art.icon(0).is_some() && art.icon(1).is_none());
+        let fallback = art.insert_icon(&overlay, "window".into(), bitmap());
+        assert!(fallback.redraw && fallback.text);
+        assert!(art.icon(1).is_some());
+        art.rows = Some(Arc::from([Some("old".into())]));
+        assert!(art.icon(0).is_some());
+        assert_eq!(art.poll(&overlay), panel_text::IconChange::default());
     }
 }

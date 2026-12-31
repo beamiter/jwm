@@ -86,7 +86,14 @@ impl Effects {
                 .field("layout", "interleaved")
                 .build(),
         );
-        let equalizer = make("equalizer-3bands")?;
+        // GStreamer 1.20.3 can register GstIirEqualizerBand twice when
+        // filters are first created concurrently. Each engine still owns
+        // its own element. Only serialize the factory call.
+        let equalizer = {
+            static CREATE: Mutex<()> = Mutex::new(());
+            let _guard = CREATE.lock().unwrap_or_else(|error| error.into_inner());
+            make("equalizer-3bands")?
+        };
         let gain = make("volume")?;
         let limiter = make("rglimiter")?;
         let output = make("audioconvert")?;
@@ -196,6 +203,36 @@ fn apply(state: &State, gain: &gst::Element, limiter: &gst::Element) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_filters_keep_independent_bands() {
+        gst::init().unwrap();
+        let gains = [-6., -2., 2., 6.];
+        let ready = std::sync::Barrier::new(gains.len());
+        let filters = std::thread::scope(|scope| {
+            gains
+                .map(|gain| {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        ready.wait();
+                        let effects = Effects::new().unwrap();
+                        effects
+                            .set(Settings {
+                                bands_db: [gain, 0., 0.],
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        effects
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        });
+        for (filter, gain) in filters.iter().zip(gains) {
+            assert_eq!(filter.equalizer.property::<f64>("band0"), gain);
+            assert_eq!(filter.equalizer.property::<f64>("band1"), 0.);
+        }
+    }
+
     #[test]
     fn finite_gain_peak_and_equalizer_limits_are_explicit() {
         gst::init().unwrap();

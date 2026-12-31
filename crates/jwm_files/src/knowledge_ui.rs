@@ -2,6 +2,7 @@
 
 use crate::{Browser, Shared, TabId, device_release, tabs::Tabs};
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::results::current_row_index;
 use jwm_file_core::{Cancellation, FileIdentity, FileKind};
 use jwm_knowledge::{
     anchors::{AnchorResolution, AnchorUnavailable, SourceUnavailable, TextRange},
@@ -118,6 +119,7 @@ struct Catalog {
 enum Job {
     Read,
     Search,
+    PdfFind,
     Write,
     CancellableWrite,
 }
@@ -125,6 +127,7 @@ enum Job {
 enum Pending {
     Read(Cancellation),
     Search(Cancellation),
+    PdfFind(Cancellation),
     Write,
     CancellableWrite(Cancellation),
 }
@@ -228,6 +231,7 @@ impl View {
         back.set_tooltip_text(Some("返回文件视图（Alt+K）"));
         toolbar.append(&back);
         let kb_title = heading("知识库");
+        kb_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         kb_title.add_css_class("jwm-knowledge-title");
         toolbar.append(&kb_title);
         let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
@@ -704,12 +708,13 @@ impl View {
         selection: &gtk::MultiSelection,
     ) {
         let view = Rc::downgrade(self);
-        window.connect_destroy(move |_| {
+        // A retained GtkWindow can outlive its native surface. Retire the
+        // current page before queued completions can publish into it.
+        window.connect_unrealize(move |_| {
             if let Some(view) = view.upgrade() {
-                view.stop_live_index();
-                view.source_browser.cancel();
-                view.unified_sources.stop();
-                view.search.cancel_semantic_build();
+                view.requested.set(None);
+                view.displayed.set(None);
+                view.stop_page();
             }
         });
         let keys = gtk::EventControllerKey::new();
@@ -946,15 +951,20 @@ impl View {
             }
         });
         let view = Rc::downgrade(self);
-        self.documents.connect_row_selected(move |_, row| {
+        self.documents.connect_row_selected(move |list, row| {
             if let Some(view) = view.upgrade().filter(|view| !view.rebuilding.get()) {
-                let document = row.and_then(|row| {
+                let document = if let Some(row) = row {
+                    let Some(index) = current_row_index(list, row) else {
+                        return;
+                    };
                     view.catalog
                         .borrow()
                         .documents
-                        .get(row.index() as usize)
+                        .get(index as usize)
                         .map(|doc| doc.id.clone())
-                });
+                } else {
+                    None
+                };
                 view.open_document(document, false);
                 if row.is_some() {
                     view.layout.show_reader(true);
@@ -962,19 +972,19 @@ impl View {
             }
         });
         let view = Rc::downgrade(self);
-        self.documents.connect_row_activated(move |_, _| {
-            if let Some(view) = view.upgrade() {
+        self.documents.connect_row_activated(move |list, row| {
+            if current_row_index(list, row).is_some()
+                && let Some(view) = view.upgrade()
+            {
                 view.layout.show_reader(true);
             }
         });
         let view = Rc::downgrade(self);
-        self.excerpts.connect_row_activated(move |_, row| {
-            if let Some(view) = view.upgrade() {
-                let excerpt = view
-                    .saved_excerpts
-                    .borrow()
-                    .get(row.index() as usize)
-                    .cloned();
+        self.excerpts.connect_row_activated(move |list, row| {
+            if let Some(view) = view.upgrade()
+                && let Some(index) = current_row_index(list, row)
+            {
+                let excerpt = view.saved_excerpts.borrow().get(index as usize).cloned();
                 match excerpt {
                     Some(SavedExcerpt::Text(excerpt)) => view.reopen(excerpt),
                     Some(SavedExcerpt::Pdf(excerpt)) => view.reopen_pdf(excerpt),
@@ -998,6 +1008,16 @@ impl View {
             });
     }
 
+    fn stop_page(&self) {
+        self.backlinks.cancel();
+        self.source_browser.cancel();
+        self.unified_sources.stop();
+        self.cancel_index_jobs();
+        self.stop_live_index();
+        self.search.cancel_semantic_build();
+        self.cancel();
+    }
+
     pub(super) fn sync(self: &Rc<Self>, tabs: &Tabs) {
         let shown = tabs.active().knowledge.active.then(|| tabs.active_id());
         if self.requested.replace(shown) == shown {
@@ -1006,13 +1026,7 @@ impl View {
         if shown.is_some() {
             self.set_files_chrome_visible(false);
         }
-        self.backlinks.cancel();
-        self.source_browser.cancel();
-        self.unified_sources.stop();
-        self.cancel_index_jobs();
-        self.stop_live_index();
-        self.search.cancel_semantic_build();
-        self.cancel();
+        self.stop_page();
         let view = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
             let Some(view) = view.upgrade().filter(|view| view.requested.get() == shown) else {
@@ -1140,16 +1154,19 @@ impl View {
                 return;
             }
         };
-        // Reset the previous location before dispatch. Filters entered while
-        // the new source is being attached must survive the worker reply.
-        let Some(state) = self.update(|state| state.source_preferences.reset_location()) else {
+        // Restore both fields before dispatch. Resetting either GtkEntry
+        // on completion discards edits or selections made during attachment.
+        let Some(state) = self.update(|state| {
+            state.source_preferences.reset_location();
+            state.query = search::Query::default();
+        }) else {
             return;
         };
         self.source_browser.restore(&state.source_preferences);
         self.layout
             .set_document(state.document.is_some() || self.source_browser.showing_preview());
-        self.search.prepare(&state.query);
         self.rebuilding.set(true);
+        self.search.restore(&state.query);
         clear_rows(&self.documents);
         self.documents.set_sensitive(false);
         self.collections.set_sensitive(false);
@@ -1198,7 +1215,6 @@ impl View {
                     state.show_collected = false;
                     state.document = None;
                     state.pdf_page = None;
-                    state.query = search::Query::default();
                     state.source_preferences.focus_folder(folder);
                 }) else {
                     return;
@@ -1208,10 +1224,6 @@ impl View {
                     view.search.reset_index_attempt();
                     view.unified_sources.invalidate();
                 }
-                view.rebuilding.set(true);
-                view.search.restore(&state.query);
-                view.source_browser.restore(&state.source_preferences);
-                view.rebuilding.set(false);
                 if let Some(message) = status {
                     view.status.set_text(&message);
                 }
@@ -1340,14 +1352,30 @@ impl View {
         Some(state.clone())
     }
 
+    fn take_pending(&self) -> Option<Pending> {
+        let pending = self.pending.take();
+        if matches!(pending, Some(Pending::Search(_))) {
+            self.search.set_busy(false);
+        }
+        pending
+    }
+
     fn cancel(&self) {
+        let pending = self.take_pending();
+        let pdf_find = matches!(pending, Some(Pending::PdfFind(_)));
         if let Some(
-            Pending::Read(cancel) | Pending::Search(cancel) | Pending::CancellableWrite(cancel),
-        ) = self.pending.take()
+            Pending::Read(cancel)
+            | Pending::Search(cancel)
+            | Pending::PdfFind(cancel)
+            | Pending::CancellableWrite(cancel),
+        ) = pending
         {
             cancel.cancel();
         }
         self.epoch.set(self.epoch.get().wrapping_add(1));
+        if pdf_find {
+            self.pdf.set_finding(false);
+        }
     }
 
     fn run<T: Send + 'static>(
@@ -1360,12 +1388,17 @@ impl View {
         self.cancel();
         let epoch = self.epoch.get();
         let cancel = Cancellation::default();
+        let searching = matches!(job, Job::Search);
         self.pending.replace(Some(match job {
             Job::Read => Pending::Read(cancel.clone()),
             Job::Search => Pending::Search(cancel.clone()),
+            Job::PdfFind => Pending::PdfFind(cancel.clone()),
             Job::Write => Pending::Write,
             Job::CancellableWrite => Pending::CancellableWrite(cancel.clone()),
         }));
+        if searching {
+            self.search.set_busy(true);
+        }
         self.sync_controls();
         let view = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -1379,7 +1412,7 @@ impl View {
             let Some(view) = view.upgrade().filter(|view| view.epoch.get() == epoch) else {
                 return;
             };
-            view.pending.take();
+            view.take_pending();
             match result {
                 Ok(Ok(value)) => done(&view, value),
                 Ok(Err(message)) => view.status.set_text(&message),
@@ -1423,7 +1456,9 @@ impl View {
         let show_pdf = self.is_pdf();
         let show_image = self.is_image();
         let show_media = self.is_media();
-        self.pdf.sync_controls(idle && show_pdf);
+        let finding = matches!(*self.pending.borrow(), Some(Pending::PdfFind(_)));
+        self.pdf
+            .sync_controls(idle && show_pdf, finding && show_pdf);
         self.image.sync_controls(idle && show_image);
         self.media.sync_controls(idle && show_media);
         let show_text = !show_pdf && !show_image && !show_media;
@@ -1892,6 +1927,10 @@ impl View {
             return;
         };
         if field != 1 {
+            // A different space or root must retire its old rows and
+            // actions before the asynchronous catalog read starts.
+            self.source_browser.set_space(view.space);
+            self.source_browser.clear();
             self.search.clear_index_status();
         }
         if field == 0 {
@@ -2771,6 +2810,29 @@ fn error_text(error: impl std::fmt::Display) -> String {
 
 fn display_path(path: &std::path::Path) -> String {
     crate::trash_ui::display_path(path.as_os_str())
+}
+
+// Before confirmation the chooser follows its owner. Once accepted, finish
+// generating and writing the report even if the last Files window closes.
+fn present_export<F: std::future::Future<Output = ()> + 'static>(
+    chooser: &gtk::FileChooserNative,
+    write: impl FnOnce(gio::File) -> F + 'static,
+) {
+    // Fullscreen and comparison previews can own the chooser without
+    // themselves being registered GtkApplication windows.
+    let app = std::iter::successors(chooser.transient_for(), gtk::Window::transient_for)
+        .find_map(|parent| parent.application())
+        .map(|app| app.downgrade());
+    jwm_content_ui::forms::present_file_chooser(chooser, move |destination| {
+        let Some(destination) = destination else {
+            return;
+        };
+        let hold = app.and_then(|app| app.upgrade()).map(|app| app.hold());
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            write(destination).await;
+        });
+    });
 }
 
 fn read_catalog(

@@ -40,7 +40,9 @@ import pyatspi,json
 from gi.repository import Gio,GLib,GdkPixbuf
 with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
  root=Path(temporary);runtime=root/'runtime';runtime.mkdir(mode=0o700)
- env={**os.environ,'XDG_RUNTIME_DIR':str(runtime),'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'config'),'XDG_DATA_HOME':str(root/'data'),'XDG_CACHE_HOME':str(root/'cache'),'GIO_USE_VFS':'local','GTK_USE_PORTAL':'0','GTK_A11Y':'atspi','NO_AT_BRIDGE':'0','GDK_BACKEND':'x11','GST_PLUGIN_FEATURE_RANK':'nvh264sldec:NONE,nvh264dec:NONE'}
+ env={**os.environ,'XDG_RUNTIME_DIR':str(runtime),'XDG_STATE_HOME':str(root/'state'),'XDG_CONFIG_HOME':str(root/'config'),'XDG_DATA_HOME':str(root/'data'),'XDG_CACHE_HOME':str(root/'cache'),'GIO_USE_VFS':'local','GTK_USE_PORTAL':'0','GTK_A11Y':'atspi','NO_AT_BRIDGE':'0','GDK_BACKEND':'x11'}
+ # Keep the usual NVDEC exclusions unless the caller selects a decoder.
+ env.setdefault('GST_PLUGIN_FEATURE_RANK','nvh264sldec:NONE,nvh264dec:NONE')
  for name in ('PULSE_SERVER','WAYLAND_DISPLAY','WAYLAND_SOCKET'):env.pop(name,None)
  movie=root/'video.mp4'
  subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=red:size=320x180:rate=30:duration=6','-f','lavfi','-i','color=c=blue:size=320x180:rate=30:duration=6','-filter_complex','[0:v][1:v]concat=n=2:v=1:a=0[out]','-map','[out]','-c:v','libx264','-preset','ultrafast','-g','30','-pix_fmt','yuv420p','-movflags','+faststart',str(movie)],check=True)
@@ -211,6 +213,12 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   assert control.queryAction().doAction(0)
   dialog=wait(lambda:windows('^Open network video$'))[0];subprocess.run(['xdotool','windowfocus','--sync',dialog],check=True);subprocess.run(['xdotool','type','--clearmodifiers',url],check=True);return dialog
  def open_url(url, *, attempt, previous_closed=None):open_dialog(url,attempt=attempt,previous_closed=previous_closed);subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:not windows('^Open network video$'))
+ def assert_single_start(path):
+  # Decoder setup must not reconnect. A later seek can request a byte range.
+  requests=[json.loads(line) for line in (root/'requests.jsonl').read_text().splitlines()]
+  starts=[r for r in requests if r['method']=='GET' and r['path']==path
+          and (r['range'] is None or r['range'].startswith('bytes=0-'))]
+  assert len(starts)==1,(path,starts)
  def pixels(color):
   main=wait(lambda:windows('^JWM Video$'))[0];image=root/f'{color}.png';subprocess.run(['import','-window',main,str(image)],check=True);p=GdkPixbuf.Pixbuf.new_from_file(str(image));data=p.get_pixels();count=0
   for y in range(p.get_height()):
@@ -223,10 +231,12 @@ with tempfile.TemporaryDirectory(prefix='jwm-video-http-ui-') as temporary:
   open_dialog(base+'/video.mp4',attempt=1);time.sleep(.2);assert not (root/'requests.jsonl').exists(),'typing caused a fetch';subprocess.run(['xdotool','key','Escape'],check=True);wait(lambda:not windows('^Open network video$'));assert not (root/'requests.jsonl').exists()
   open_dialog('file:///etc/passwd',attempt=2,previous_closed=True);subprocess.run(['xdotool','key','Return'],check=True);wait(lambda:any('Use HTTP(S)' in n.name for n in nodes()));assert not (root/'requests.jsonl').exists();subprocess.run(['xdotool','key','Escape'],check=True)
   open_url(base+'/video.mp4',attempt=3);wait(lambda:value('PlaybackStatus')=='Playing' and value('CanSeek'));assert value('Metadata')['xesam:url']==base+'/video.mp4';call(interface,'Pause');wait(lambda:value('PlaybackStatus')=='Paused');wait(lambda:pixels('red')>20_000)
+  assert_single_start('/video.mp4')
   disabled_samples=deque(maxlen=8)
   wait(lambda:local_controls_disabled(samples=disabled_samples),stage='local controls disabled during HTTP playback',watched=local_controls,samples=disabled_samples)
   track=value('Metadata')['mpris:trackid'];call(interface,'SetPosition',GLib.Variant('(ox)',(track,8_000_000)));wait(lambda:abs(value('Position')-8_000_000)<100_000);wait(lambda:pixels('blue')>20_000)
   open_url(base+'/live.ts',attempt=4,previous_closed=True);wait(lambda:value('PlaybackStatus')=='Playing' and any('Length unavailable' in n.name and 'Not seekable' in n.name for n in nodes()));assert not value('CanSeek') and 'mpris:length' not in value('Metadata')
+  assert_single_start('/live.ts')
   click('Cancel network video');wait(lambda:value('PlaybackStatus')=='Stopped')
   open_url(base+'/stall',attempt=5,previous_closed=True);wait(lambda:any('Connecting' in n.name for n in nodes()))
   cancel_samples=deque(maxlen=8)

@@ -120,6 +120,54 @@ fn numbered_row_shortcut(keysym: u32) -> Option<usize> {
     }
 }
 
+/// The slash shown in Hub and notification hints can require Shift (e.g.
+/// Shift+7 on a German keyboard). Other modified keys retain their actions.
+fn starts_panel_search(key: u32, mods: Mods, text: Option<char>) -> bool {
+    (key == keys::KEY_f && mods == Mods::CONTROL)
+        || ((mods.is_empty() || mods == Mods::SHIFT) && text == Some('/'))
+}
+
+/// Resolve (panel key, editor key) after checking the user's bindings.
+/// A declined edit at the end of a query must never turn KP_Delete into
+/// a request to delete a clipboard row or a notification.
+fn search_keypad_keys(
+    ops: &dyn crate::backend::api::KeyOps,
+    keycode: u8,
+    base: u32,
+    state: u16,
+    mods: Mods,
+) -> (u32, u32) {
+    if !ops.clean_mods(state).contains(Mods::NUMLOCK) {
+        let edit = match base {
+            keys::KEY_KP_Left => keys::KEY_Left,
+            keys::KEY_KP_Right => keys::KEY_Right,
+            keys::KEY_KP_Home => keys::KEY_Home,
+            keys::KEY_KP_End => keys::KEY_End,
+            keys::KEY_KP_Delete => keys::KEY_Delete,
+            _ => base,
+        };
+        return (base, edit);
+    }
+    // Shift temporarily cancels Num Lock. Keep modified chords intact.
+    if mods.is_empty()
+        && let Some(level) = ops.second_level_keysym(keycode)
+    {
+        // Four-level XKB layouts can put a literal decimal separator on
+        // KP_Delete instead of KP_Decimal or KP_Separator.
+        let decimal = base == keys::KEY_KP_Delete
+            && matches!(Jwm::printable_keysym(level), Some('.' | ',' | '\u{066b}'));
+        if decimal
+            || matches!(
+                level,
+                keys::KEY_KP_Decimal | keys::KEY_KP_Separator | keys::KEY_KP_0..=keys::KEY_KP_9
+            )
+        {
+            return (level, level);
+        }
+    }
+    (base, base)
+}
+
 fn binding_modifiers() -> Mods {
     Mods::SHIFT | Mods::CONTROL | Mods::ALT | Mods::SUPER | Mods::MOD2 | Mods::MOD3 | Mods::MOD5
 }
@@ -732,6 +780,7 @@ impl Jwm {
 
     pub(crate) fn reset_system_ui_buttons(&mut self, backend: &mut dyn Backend) {
         self.features.system_ui_button_down = None;
+        self.features.system_ui_escape = None;
         backend.compositor_set_system_ui_buttons(Default::default());
     }
 
@@ -763,6 +812,48 @@ impl Jwm {
         } else {
             panel.push_char(ch);
         }
+    }
+
+    fn panel_copy_unlocked(&self, backend: &dyn Backend) -> bool {
+        !backend.compositor_session_locked()
+            && !self
+                .state
+                .sel_mon
+                .is_some_and(|key| self.monitor_key_is_locked(key))
+    }
+
+    /// The launcher and notifications already handle selected text before
+    /// falling back to copying the title or message. Other searches only
+    /// own Ctrl+C when there is an explicit selection.
+    fn copy_query_selection(&mut self, backend: &mut dyn Backend, repeat: bool) -> bool {
+        let Some(text) = self
+            .features
+            .system_ui
+            .copyable_search_text(self.system_ui_query_replace)
+        else {
+            return false;
+        };
+        if repeat || !self.panel_copy_unlocked(backend) {
+            return true;
+        }
+        if self.system_ui_dirty {
+            self.sync_system_ui(backend);
+            return true;
+        }
+        let text = text.to_owned();
+        if backend.set_clipboard_text(&text) {
+            self.record_clipboard(&text);
+        } else {
+            self.push_system_toast(
+                backend,
+                crate::backend::api::ToastNotification {
+                    title: "Could not copy text".into(),
+                    timeout_ms: 1800,
+                    ..Default::default()
+                },
+            );
+        }
+        true
     }
 
     /// Panel toggles and confirmation prompts own their keys first.
@@ -1040,7 +1131,9 @@ impl Jwm {
     }
 
     pub(crate) fn clear_system_ui_query(&mut self) {
-        self.system_ui_query_replace = false;
+        if std::mem::take(&mut self.system_ui_query_replace) {
+            self.features.system_ui.select_search_query();
+        }
         if self.features.system_ui.searching_notifications() {
             self.features.system_ui.edit_notification_query(
                 &self.features.notifications,
@@ -1521,35 +1614,23 @@ impl Jwm {
                 parts.hint.insert_str(0, crate::backend::api::MoveDirection::hint(shortcuts));
                 crate::backend::api::PinControls { moves, shortcuts }
             });
-            if self.features.system_ui.is_launcher()
+            let panel = &self.features.system_ui;
+            let copy_selection = panel.copyable_search_text(self.system_ui_query_replace).is_some();
+            if (copy_selection || panel.is_launcher() || panel.is_notification_center())
+                && panel.notice_clear_pending().is_none()
                 && !bound(keys::KEY_c, Mods::CONTROL)
-                && !backend.compositor_session_locked()
-                && !self.state.sel_mon.is_some_and(|key| self.monitor_key_is_locked(key))
+                && self.panel_copy_unlocked(backend)
             {
-                if self.features.system_ui.selected_search_text(self.system_ui_query_replace).is_some() {
+                if copy_selection {
                     parts.hint.insert_str(0, "Ctrl+C copy selection    ");
-                } else if self.features.system_ui.launcher_copy_title_target().is_some_and(|(id, key)| {
+                } else if panel.launcher_copy_title_target().is_some_and(|(id, key)| {
                     self.wintoclient(WindowId::from_raw(id)) == Some(key)
                         && !self.client_is_on_locked_monitor(key)
                 }) {
                     parts.hint.insert_str(0, "Ctrl+C copy title    ");
+                } else if panel.selected_notification_cursor().is_some() {
+                    parts.hint.insert_str(0, "Ctrl+C copy message    ");
                 }
-            }
-            if self.features.system_ui.is_notification_center()
-                && self.features.system_ui.notice_clear_pending().is_none()
-                && !bound(keys::KEY_c, Mods::CONTROL)
-                && !backend.compositor_session_locked()
-                && !self.state.sel_mon.is_some_and(|key| self.monitor_key_is_locked(key))
-            {
-                let copy_hint = if self.features.system_ui
-                    .selected_search_text(self.system_ui_query_replace).is_some() {
-                    "Ctrl+C copy selection    "
-                } else if self.features.system_ui.selected_notification_cursor().is_some() {
-                    "Ctrl+C copy message    "
-                } else {
-                    ""
-                };
-                parts.hint.insert_str(0, copy_hint);
             }
             if self.features.system_ui.has_meeting() {
                 let arrows = |mods| !bound(keys::KEY_Left, mods) && !bound(keys::KEY_Right, mods);
@@ -2016,10 +2097,42 @@ impl Jwm {
         Some(backend.key_ops().clean_mods(mask).contains(Mods::CAPS))
     }
 
-    pub(crate) fn system_ui_char(keysym: u32, mods: Mods) -> Option<char> {
-        let mut ch = char::from_u32(xkbcommon::xkb::keysym_to_utf32(
+    fn printable_keysym(keysym: u32) -> Option<char> {
+        char::from_u32(xkbcommon::xkb::keysym_to_utf32(
             xkbcommon::xkb::Keysym::new(keysym),
-        ))?;
+        ))
+        .filter(|ch| !ch.is_control())
+    }
+
+    /// Resolve only text keys after explicit bindings. A dead accent in
+    /// the binding layout may be ordinary punctuation in the active one.
+    fn search_text_keysym(
+        ops: &mut dyn crate::backend::api::KeyOps,
+        keycode: u8,
+        base: u32,
+        state: u16,
+        mods: Mods,
+    ) -> Option<u32> {
+        let text_key = |key| {
+            matches!(
+                key,
+                keys::KEY_dead_grave..=keys::KEY_dead_currency
+                    | keys::KEY_dead_a..=keys::KEY_dead_greek
+                    | keys::KEY_dead_lowline..=keys::KEY_dead_longsolidusoverlay
+            ) || Self::printable_keysym(key).is_some()
+        };
+        let mapped = ops.mapped_text_keysym(keycode, state);
+        if (mapped.is_none() && !mods.contains(Mods::SHIFT)) || !text_key(base) {
+            return None;
+        }
+        mapped.or_else(|| {
+            ops.second_level_keysym(keycode)
+                .filter(|&sym| text_key(sym))
+        })
+    }
+
+    pub(crate) fn system_ui_char(keysym: u32, mods: Mods) -> Option<char> {
+        let mut ch = Self::printable_keysym(keysym)?;
         let shifted = mods.contains(Mods::SHIFT);
         let caps = mods.contains(Mods::CAPS);
         if ch.is_ascii_alphabetic() {
@@ -2060,7 +2173,7 @@ impl Jwm {
         // international layout. Restricting this to ASCII made launcher
         // searches and Wi-Fi passphrases reject accented and CJK input even
         // though the font/raster path is UTF-8 throughout.
-        (!ch.is_control()).then_some(ch)
+        Some(ch)
     }
 
     /// Enter on the lock screen: hand the password field to the PAM worker.
@@ -3309,11 +3422,9 @@ impl Jwm {
     /// Editing claims letters, Space and digits before the Hub can interpret
     /// them as a route, mute or playback command. Keep arrows and Enter on the
     /// ordinary control paths, including their confirmation rules.
-    fn edit_hub_search(&mut self, key: u32, mods: Mods, repeat: bool) -> bool {
+    fn edit_hub_search(&mut self, key: u32, mods: Mods, repeat: bool, text: Option<char>) -> bool {
         if !self.features.system_ui.searching_hub() {
-            if (key == keys::KEY_slash && mods.is_empty())
-                || (key == keys::KEY_f && mods == Mods::CONTROL)
-            {
+            if starts_panel_search(key, mods, text) {
                 self.features.system_ui.begin_hub_search();
                 self.system_ui_query_replace = false;
                 return true;
@@ -3339,7 +3450,7 @@ impl Jwm {
             } else if mods.is_empty() {
                 self.features.system_ui.edit_hub_search(None);
             }
-        } else if let Some(ch) = Self::system_ui_char(key, mods) {
+        } else if let Some(ch) = text {
             if !mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
                 self.type_system_ui_character(ch);
             }
@@ -3351,13 +3462,17 @@ impl Jwm {
 
     /// Search owns printable characters (including c, d, Space and digits).
     /// Navigation and action buttons still use the normal list paths.
-    fn edit_notification_search(&mut self, keysym: u32, mods: Mods, repeat: bool) -> bool {
+    fn edit_notification_search(
+        &mut self,
+        keysym: u32,
+        mods: Mods,
+        repeat: bool,
+        text: Option<char>,
+    ) -> bool {
         use crate::jwm::features::system_ui::NotificationEdit;
 
         let edit = if !self.features.system_ui.searching_notifications() {
-            if !(keysym == keys::KEY_slash && mods.is_empty()
-                || keysym == keys::KEY_f && mods == Mods::CONTROL)
-            {
+            if !starts_panel_search(keysym, mods, text) {
                 return false;
             }
             NotificationEdit::Search("")
@@ -3382,7 +3497,7 @@ impl Jwm {
             }
         } else if matches!(keysym, keys::KEY_Return | keys::KEY_Delete) {
             return repeat || !mods.is_empty();
-        } else if let Some(ch) = Self::system_ui_char(keysym, mods) {
+        } else if let Some(ch) = text {
             if mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
                 return true;
             }
@@ -3391,6 +3506,10 @@ impl Jwm {
         } else {
             return false;
         };
+        if matches!(edit, NotificationEdit::Clear) {
+            self.clear_system_ui_query();
+            return true;
+        }
         self.system_ui_query_replace = false;
         self.features
             .system_ui
@@ -3427,10 +3546,12 @@ impl Jwm {
                 self.end_notification_quiet(backend, until);
             }
             OnlySender(id) if current == Some(id) => {
+                if std::mem::take(&mut self.system_ui_query_replace) {
+                    self.features.system_ui.select_search_query();
+                }
                 self.features
                     .system_ui
                     .enter_notice_scope(&self.features.notifications, id);
-                self.system_ui_query_replace = false;
             }
             LeaveSender if self.features.system_ui.notice_scope_app().is_some() => {
                 self.features.system_ui.edit_notification_query(
@@ -4467,6 +4588,16 @@ impl Jwm {
         state_bits: u16,
         repeat: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some((held, owner)) = self.features.system_ui_escape {
+            if repeat
+                && held == keycode
+                && self.features.system_ui.escape_release_owner() == Some(owner)
+            {
+                return Ok(());
+            }
+            // Resume ordinary input even if a focus change lost the key-up.
+            self.features.system_ui_escape = None;
+        }
         if let Some(overview) = self.features.system_ui.tags_overview_mut() {
             overview.cancel_dismiss_for_press(keycode);
         }
@@ -5108,13 +5239,14 @@ impl Jwm {
                     return Ok(());
                 }
             }
-            // Keypad Enter is the same activation key on every native panel.
-            // Keep the original keysym through the configured-toggle lookup
-            // above so a user's explicit keypad binding still has priority.
-            let keysym = if keysym == keys::KEY_KP_Enter {
-                keys::KEY_Return
-            } else {
-                keysym
+            let (keysym, edit_key) = match keysym {
+                keys::KEY_KP_Enter => (keys::KEY_Return, keys::KEY_Return),
+                keys::KEY_KP_Home..=keys::KEY_KP_Delete
+                    if self.features.system_ui.search_query().is_some() =>
+                {
+                    search_keypad_keys(backend.key_ops(), keycode, keysym, state_bits, clean_state)
+                }
+                _ => (keysym, keysym),
             };
             // Holding Enter through the panel transition must never invoke the tile.
             if repeat
@@ -5128,6 +5260,17 @@ impl Jwm {
             {
                 return Ok(());
             }
+            // One Escape moves back one level, including leaving the year
+            // view, cancelling a clear and returning to a sender search.
+            if repeat
+                && keysym == keys::KEY_Escape
+                && (self.features.system_ui.shell_hub_uses_output_scale()
+                    || self.features.system_ui.is_calendar()
+                    || self.features.system_ui.is_notification_center()
+                    || self.features.system_ui.is_clipboard_picker())
+            {
+                return Ok(());
+            }
             if let Some(id) = self.features.system_ui.notice_clear_pending() {
                 use crate::backend::api::NoticeButton;
                 if keysym == keys::KEY_Escape {
@@ -5137,39 +5280,58 @@ impl Jwm {
                 }
                 return Ok(());
             }
-            if self.features.system_ui.is_notification_center()
-                && keysym == keys::KEY_c
-                && clean_state == Mods::CONTROL
-            {
-                if !repeat {
-                    self.copy_selected_notification(backend);
+            if keysym == keys::KEY_c && clean_state == Mods::CONTROL {
+                if self.features.system_ui.is_notification_center() {
+                    if !repeat {
+                        self.copy_selected_notification(backend);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            if self.features.system_ui.is_launcher()
-                && keysym == keys::KEY_c
-                && clean_state == Mods::CONTROL
-            {
-                if !repeat {
-                    self.copy_launcher_window_title(backend);
+                if self.features.system_ui.is_launcher() {
+                    if !repeat {
+                        self.copy_launcher_window_title(backend);
+                    }
+                    return Ok(());
                 }
+                if self.copy_query_selection(backend, repeat) {
+                    return Ok(());
+                }
+            }
+            if self.search_edit_shortcut(backend, edit_key, clean_state, repeat) {
                 return Ok(());
             }
-            if self.search_edit_shortcut(backend, keysym, clean_state, repeat) {
-                return Ok(());
-            }
-            if self.features.system_ui.shell_hub_uses_output_scale()
-                && self.edit_hub_search(keysym, clean_state, repeat)
+            // Use the mapped symbol for text and the '/' search shortcut.
+            // Panel commands such as Shift+Space still see the base key.
+            let hub = self.features.system_ui.shell_hub_uses_output_scale();
+            let notices = self.features.system_ui.is_notification_center();
+            let mapped = if !clean_state.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
+                && (hub || notices || self.features.system_ui.search_query().is_some())
+                && !matches!(keysym, keys::KEY_KP_Space..=keys::KEY_KP_Equal)
             {
+                Self::search_text_keysym(
+                    backend.key_ops_mut(),
+                    keycode,
+                    keysym,
+                    state_bits,
+                    clean_state,
+                )
+            } else {
+                None
+            };
+            // An explicit dead key or NoSymbol must not insert a guessed
+            // US glyph. Composition remains with the existing input method.
+            let text = move || match mapped {
+                Some(symbol) => Self::printable_keysym(symbol),
+                None => Self::system_ui_char(keysym, char_mods),
+            };
+
+            if hub && self.edit_hub_search(keysym, clean_state, repeat, text()) {
                 self.control_slider_drag = None;
                 self.cancel_pointer_scroll(backend);
                 self.sync_system_ui(backend);
                 return Ok(());
             }
-            if self.features.system_ui.is_notification_center()
-                && keysym == keys::KEY_F4
-                && clean_state.is_empty()
-            {
+            if notices && keysym == keys::KEY_F4 && clean_state.is_empty() {
                 use crate::backend::api::NoticeButton;
                 let ui = &self.features.system_ui;
                 let button = if ui.notice_scope_app().is_some() {
@@ -5182,9 +5344,7 @@ impl Jwm {
                 }
                 return Ok(());
             }
-            if self.features.system_ui.is_notification_center()
-                && self.edit_notification_search(keysym, clean_state, repeat)
-            {
+            if notices && self.edit_notification_search(keysym, clean_state, repeat, text()) {
                 self.sync_system_ui(backend);
                 return Ok(());
             }
@@ -5233,6 +5393,14 @@ impl Jwm {
                     self.return_to_settings_launcher(backend);
                 } else if self.features.system_ui_return_to_hub {
                     self.return_to_shell_hub(backend);
+                } else if let Some(owner) = self.features.system_ui.escape_release_owner()
+                    && backend.key_ops().modal_key_release_needs_grab()
+                {
+                    // Keep the same grab through key-up. Otherwise holding
+                    // Escape also cancels work in the application underneath.
+                    if !repeat {
+                        self.features.system_ui_escape = Some((keycode, owner));
+                    }
                 } else {
                     self.close_system_ui(backend);
                 }
@@ -5670,7 +5838,7 @@ impl Jwm {
                     self.features.system_ui.move_selection(1);
                     self.sync_system_ui(backend);
                 } else if !clean_state.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
-                    && let Some(ch) = Self::system_ui_char(keysym, clean_state)
+                    && let Some(ch) = text()
                 {
                     self.type_system_ui_character(ch);
                     self.sync_system_ui(backend);
@@ -5701,7 +5869,7 @@ impl Jwm {
                     } else if keysym == keys::KEY_Down || keysym == keys::KEY_Tab {
                         self.features.system_ui.move_selection(1);
                     } else if !clean_state.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
-                        && let Some(ch) = Self::system_ui_char(keysym, clean_state)
+                        && let Some(ch) = text()
                     {
                         self.type_system_ui_character(ch);
                     }
@@ -5756,7 +5924,7 @@ impl Jwm {
                     } else if keysym == keys::KEY_Down || keysym == keys::KEY_Tab {
                         self.features.system_ui.move_selection(1);
                     } else if !clean_state.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER)
-                        && let Some(ch) = Self::system_ui_char(keysym, clean_state)
+                        && let Some(ch) = text()
                     {
                         self.type_system_ui_character(ch);
                     }
@@ -5807,7 +5975,7 @@ impl Jwm {
                                 self.features.system_ui.backspace();
                             }
                             _ if (clean_state - Mods::SHIFT).is_empty() => {
-                                if let Some(ch) = Self::system_ui_char(keysym, clean_state)
+                                if let Some(ch) = text()
                                     && !ch.is_control()
                                 {
                                     self.type_system_ui_character(ch);
@@ -5950,10 +6118,23 @@ impl Jwm {
                     self.submit_lock_password();
                 } else if self.activate_launcher_selection(backend)? {
                     return Ok(());
+                } else if clean_state.is_empty()
+                    && !repeat
+                    && self.features.system_ui.is_launcher()
+                    && let Some(selected) = self
+                        .features
+                        .system_ui
+                        .selected_search_text(self.system_ui_query_replace)
+                    && self.features.system_ui.search_query() == Some(selected)
+                {
+                    // An incomplete query has no result to accept. Leave a
+                    // whole-field selection ready to continue at the end.
+                    self.system_ui_query_replace = false;
+                    self.features.system_ui.reset_search_cursor();
                 }
             } else if (self.features.system_ui.search_query().is_none()
                 || !char_mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER))
-                && let Some(ch) = Self::system_ui_char(keysym, char_mods)
+                && let Some(ch) = text()
             {
                 self.type_system_ui_character(ch);
             }
@@ -7728,6 +7909,8 @@ impl Jwm {
 
 #[cfg(test)]
 mod tests {
+    mod search;
+
     use super::eva_doctor_argv;
     use super::{ClipboardClearScope, LockEscape, choose_system_ui_viewport, lock_escape};
     use crate::Jwm;
@@ -8859,9 +9042,12 @@ mod tests {
     #[derive(Clone, Default)]
     struct RepeatDispatchKeys {
         keysym: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        second_level: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        alternate_levels: std::sync::Arc<Mutex<Option<[u32; 2]>>>,
         grabs: std::sync::Arc<Mutex<Vec<bool>>>,
         key_grabs: std::sync::Arc<Mutex<Vec<Vec<(Mods, u32)>>>>,
         release_needs_grab: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        key_still_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl RepeatDispatchKeys {
@@ -8872,6 +9058,11 @@ mod tests {
     }
 
     impl crate::backend::api::KeyOps for RepeatDispatchKeys {
+        fn modal_key_still_down(&self, _code: u8) -> bool {
+            self.key_still_down
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn modal_key_release_needs_grab(&self) -> bool {
             self.release_needs_grab
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -8906,6 +9097,16 @@ mod tests {
 
         fn keysym_from_keycode(&mut self, _keycode: u8) -> Result<u32, BackendError> {
             Ok(self.keysym.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        fn second_level_keysym(&self, _keycode: u8) -> Option<u32> {
+            let sym = self.second_level.load(std::sync::atomic::Ordering::Relaxed);
+            (sym != 0).then_some(sym)
+        }
+
+        fn mapped_text_keysym(&mut self, _keycode: u8, state: u16) -> Option<u32> {
+            let levels = (*self.alternate_levels.lock().unwrap())?;
+            Some(levels[usize::from(Mods::from_bits_truncate(state).contains(Mods::SHIFT))])
         }
 
         fn clear_cache(&mut self) {}
@@ -10487,6 +10688,20 @@ mod tests {
         press(&mut jwm, keys::KEY_z, Mods::CONTROL);
         assert_eq!(jwm.features.system_ui.search_query(), Some("work"));
         assert_eq!(jwm.features.system_ui.selected_notification(), None);
+        for (key, mods) in [
+            (keys::KEY_BackSpace, Mods::empty()),
+            (keys::KEY_w, Mods::CONTROL),
+        ] {
+            press(&mut jwm, keys::KEY_a, Mods::CONTROL);
+            press(&mut jwm, key, mods);
+            assert_eq!(jwm.features.system_ui.search_query(), Some(""));
+            press(&mut jwm, keys::KEY_z, Mods::CONTROL);
+            assert_eq!(
+                jwm.features.system_ui.selected_search_text(false),
+                Some("work")
+            );
+            assert_eq!(jwm.features.system_ui.selected_notification(), None);
+        }
         press(&mut jwm, keys::KEY_Escape, Mods::empty());
         press(&mut jwm, keys::KEY_f, Mods::CONTROL);
         press(&mut jwm, keys::KEY_z, Mods::CONTROL);

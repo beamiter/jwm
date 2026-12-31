@@ -134,6 +134,14 @@ The gesture connection and X11 shell also retain authenticated Linux abstract
 socket access when the server's filesystem socket path has disappeared. They
 use the same display and Xauthority lookup as the ordinary connection.
 
+An Xvfb or Xephyr server can share the physical desktop's login session.
+JWM skips local touchpad discovery on forwarded displays and when the local
+display number differs from the one registered with logind. Multiple screens
+on the same display share the seat. Some X11 logins have no registered display
+number. Set `JWM_X11_GESTURE_FALLBACK=0` for nested sessions to skip logind and
+device discovery unconditionally. The X server's own XInput events remain
+available. JWM's private desktop test fixture sets this variable automatically.
+
 The source/release installers ship `69-jwm-touchpad-gestures.rules`, granting
 the active local seat access only to touchpad event nodes without keyboard
 capability. The fallback monitors logind activity and udev hotplug directly;

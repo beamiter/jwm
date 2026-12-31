@@ -556,7 +556,9 @@ mod tests {
             for index in 0..100_000 {
                 eprintln!("blocked output {index}");
             }
-            println!("PUMP_PID={pid}");
+            // With RUST_TEST_THREADS=1 libtest writes "test … ... " to
+            // stdout without a newline. Keep the receipt on its own line.
+            println!("\nPUMP_PID={pid}");
             // No Rust destructors: exercises PDEATHSIG rather than Drop cleanup.
             std::process::exit(0);
         }

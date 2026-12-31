@@ -70,6 +70,7 @@ pub struct Timeline {
     picture: gtk::Picture,
     label: gtk::Label,
     hover: Cell<Option<f64>>,
+    watching: Cell<bool>,
     moved: Cell<Instant>,
     deadline: HoverDeadline,
     target: Cell<Option<PreviewTarget>>,
@@ -119,6 +120,7 @@ impl Timeline {
             picture,
             label,
             hover: Cell::new(None),
+            watching: Cell::new(false),
             moved: Cell::new(Instant::now()),
             deadline: HoverDeadline::default(),
             target: Cell::new(None),
@@ -168,16 +170,27 @@ impl Timeline {
             }
         });
         scale.add_controller(motion);
-        let weak = Rc::downgrade(&state);
+        Ok(state)
+    }
+    // A leave and immediate re-entry share the existing timer. Stop on
+    // the first idle interval without disturbing the precise debounce.
+    fn watch_hover(self: &Rc<Self>, scale: &gtk::Scale) {
+        if self.watching.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
         let scale = scale.downgrade();
         glib::timeout_add_local(Duration::from_millis(40), move || {
             let (Some(state), Some(scale)) = (weak.upgrade(), scale.upgrade()) else {
                 return glib::ControlFlow::Break;
             };
+            if state.hover.get().is_none() {
+                state.watching.set(false);
+                return glib::ControlFlow::Break;
+            }
             state.tick(&scale);
             glib::ControlFlow::Continue
         });
-        Ok(state)
     }
     fn target_at(&self, scale: &gtk::Scale, x: f64) -> Option<PreviewTarget> {
         let rect = scale.range_rect();
@@ -224,6 +237,7 @@ impl Timeline {
         // Pointer motion inside the same quantized timestamp must not
         // restart debounce, cancel a valid decode, or blank a matching tile.
         self.hover.set(Some(x));
+        self.watch_hover(scale);
         let target = self.target_at(scale, x);
         if target.is_some() && self.target.get() == target && self.retry_on_motion.replace(false) {
             // Preserve the old explicit retry after a failed preview, without

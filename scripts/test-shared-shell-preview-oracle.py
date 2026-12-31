@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from PIL import Image
-from fixtures.shell_screenshots import pixel_data, screenshot_path
+from fixtures.shell_screenshots import activity_center, pixel_data, screenshot_path
 
 spec = importlib.util.spec_from_file_location(
     "shared_shell", Path(__file__).with_name("test-shared-sidebar-shell-x11.py")
@@ -15,6 +15,19 @@ spec.loader.exec_module(fixture)
 
 
 class ScreenshotTests(unittest.TestCase):
+    def test_activity_follows_the_free_gap_and_ignores_other_updates(self):
+        before = Image.new("RGBA", (1280, 90), "#303030")
+        noise = before.copy()
+        for box in [(20, 12, 52, 40), (640, 20, 710, 29), (420, 46, 560, 88)]:
+            noise.paste("#eeeeee", box)
+        self.assertIsNone(activity_center(before, noise))
+        for left in [318, 416, 800]:
+            after = noise.copy()
+            after.paste("#225ada", (left, 11, left + 164, 41))
+            self.assertEqual(activity_center(before, after), (left + 82, 26))
+            after.paste("#478832", (1000, 11, 1140, 41))
+            self.assertIsNone(activity_center(before, after))
+
     def test_result_paths_resolve_inside_and_outside_the_repository(self):
         root = Path("/tmp/jwm")
         for name in ("artifacts/shared-shell/desktop.png", "/tmp/jwm-evidence/桌面.png"):

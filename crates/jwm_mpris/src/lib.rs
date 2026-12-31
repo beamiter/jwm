@@ -22,10 +22,19 @@ pub struct Snapshot {
     pub artists: Vec<String>,
     pub album: String,
     pub length_us: Option<i64>,
+    /// A current engine observation. Use `UNKNOWN_POSITION` when a flush
+    /// temporarily prevents a query. Only observed positions confirm seeks.
     pub position_us: i64,
     pub volume: f64,
     pub can_play: bool,
     pub can_seek: bool,
+}
+impl Snapshot {
+    pub const UNKNOWN_POSITION: i64 = -1;
+
+    fn observed_position(&self) -> Option<i64> {
+        (self.position_us >= 0).then_some(self.position_us)
+    }
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -58,6 +67,11 @@ pub enum Command {
 pub trait Controls {
     fn snapshot(&self) -> Snapshot;
     fn command(&self, command: Command) -> Result<(), String>;
+    /// Read the public Position property. During a transient failure a
+    /// player can return the last confirmed position of the same track.
+    fn position_us(&self) -> Option<i64> {
+        self.snapshot().observed_position()
+    }
     fn rate(&self) -> f64 {
         1.
     }
@@ -89,12 +103,24 @@ struct PendingSeek {
     target: i64,
     deadline: Instant,
 }
+impl PendingSeek {
+    // During a flush, chain relative requests from the accepted destination.
+    // This is never a public position or evidence that the seek completed.
+    fn relative_origin(&self, state: &Snapshot) -> Option<i64> {
+        (state.status != "Stopped"
+            && self.track.as_ref().is_some_and(|id| !id.is_empty())
+            && self.track == state.track_id
+            && self.target >= 0
+            && Instant::now() < self.deadline)
+            .then_some(self.target)
+    }
+}
 pub struct Service {
     connection: gio::DBusConnection,
     registrations: Vec<gio::RegistrationId>,
     name: String,
     controls: Rc<dyn Controls>,
-    previous: RefCell<HashMap<String, glib::Variant>>,
+    previous: RefCell<Option<Publication>>,
     seek: Rc<RefCell<Option<PendingSeek>>>,
 }
 impl Service {
@@ -117,7 +143,7 @@ impl Service {
     ) -> Result<Self, glib::Error> {
         let node = gio::DBusNodeInfo::for_xml(include_str!("interfaces.xml"))?;
         let mut registrations = Vec::new();
-        let seek = Rc::new(RefCell::new(None));
+        let seek = Rc::new(RefCell::new(None::<PendingSeek>));
         for interface in [ROOT, PLAYER] {
             let method_controls = Rc::clone(&controls);
             let property_controls = Rc::clone(&controls);
@@ -134,7 +160,15 @@ impl Service {
                 )
                 .method_call(move |_, _, _, _, method, args, invocation| {
                     let state = method_controls.snapshot();
-                    match dispatch(method, &args, &state, method_controls.as_ref()) {
+                    let origin = if method == "Seek" && state.observed_position().is_none() {
+                        pending
+                            .borrow()
+                            .as_ref()
+                            .and_then(|s| s.relative_origin(&state))
+                    } else {
+                        None
+                    };
+                    match dispatch(method, &args, &state, method_controls.as_ref(), origin) {
                         Ok(target) => {
                             if let Some(target) = target {
                                 *pending.borrow_mut() = Some(PendingSeek {
@@ -142,6 +176,10 @@ impl Service {
                                     target,
                                     deadline: Instant::now() + Duration::from_secs(2),
                                 });
+                            } else if method == "Stop" {
+                                // A restart can keep the same track ID and
+                                // naturally pass an abandoned seek target.
+                                pending.take();
                             }
                             invocation.return_value(Some(&().to_variant()));
                         }
@@ -159,9 +197,7 @@ impl Service {
                             _ => Vec::<String>::new().to_variant(),
                         }
                     } else {
-                        player_properties(property_controls.as_ref())
-                            .remove(property)
-                            .unwrap_or_else(|| false.to_variant())
+                        player_property(property_controls.as_ref(), property)
                     }
                 })
                 .set_property(move |_, _, _, _, property, value| match property {
@@ -225,7 +261,7 @@ impl Service {
             registrations,
             name: name.to_owned(),
             controls,
-            previous: RefCell::new(HashMap::new()),
+            previous: RefCell::new(None),
             seek,
         })
     }
@@ -238,21 +274,29 @@ impl Service {
             deadline: Instant::now() + Duration::from_secs(2),
         });
     }
+
+    /// A local Stop can abandon a seek while retaining the track ID.
+    /// Cancel before a quick restart can pass the old target naturally.
+    pub fn cancel_expected_seek(&self) {
+        self.seek.take();
+    }
+
     /// Publish confirmed engine state after its bus/events have been drained.
     /// Position is queried on demand and intentionally excluded from changes.
     pub fn publish(&self) {
         if self.connection.is_closed() {
             return;
         }
-        let state = self.controls.snapshot();
-        let mut values = player_properties(self.controls.as_ref());
-        values.remove("Position");
-        let mut previous = self.previous.borrow_mut();
-        let changed: HashMap<_, _> = values
-            .iter()
-            .filter(|(key, value)| previous.get(*key) != Some(*value))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        // The track advertised in Metadata and the position used for
+        // Seeked must come from the same engine observation.
+        let publication = Publication::observe(self.controls.as_ref());
+        let changed = publication.changes(self.previous.borrow().as_ref());
+        let seeked = observe_seek(
+            &mut self.seek.borrow_mut(),
+            &publication.state,
+            Instant::now(),
+        );
+        self.previous.replace(Some(publication));
         if !changed.is_empty() {
             let _ = self.connection.emit_signal(
                 None,
@@ -262,21 +306,14 @@ impl Service {
                 Some(&(PLAYER, changed, Vec::<String>::new()).to_variant()),
             );
         }
-        *previous = values;
-        let mut pending = self.seek.borrow_mut();
-        if let Some(seek) = pending.as_ref() {
-            if state.track_id != seek.track || Instant::now() >= seek.deadline {
-                *pending = None;
-            } else if state.position_us.abs_diff(seek.target) <= 300_000 {
-                let _ = self.connection.emit_signal(
-                    None,
-                    PATH,
-                    PLAYER,
-                    "Seeked",
-                    Some(&(state.position_us,).to_variant()),
-                );
-                *pending = None;
-            }
+        if let Some(position) = seeked {
+            let _ = self.connection.emit_signal(
+                None,
+                PATH,
+                PLAYER,
+                "Seeked",
+                Some(&(position,).to_variant()),
+            );
         }
     }
 }
@@ -305,6 +342,7 @@ fn dispatch(
     args: &glib::Variant,
     state: &Snapshot,
     controls: &dyn Controls,
+    pending_origin: Option<i64>,
 ) -> Result<Option<i64>, String> {
     let command = match method {
         "Raise" => Command::Raise,
@@ -324,7 +362,14 @@ fn dispatch(
         "Play" | "Pause" | "PlayPause" | "Next" | "Previous" => return Ok(None),
         "Seek" if state.can_seek => {
             let (offset,) = args.get::<(i64,)>().ok_or("Invalid seek offset")?;
-            let target = state.position_us.saturating_add(offset).max(0);
+            let Some(current) = state
+                .observed_position()
+                .or(pending_origin)
+                .or_else(|| controls.position_us().filter(|p| *p >= 0))
+            else {
+                return Ok(None);
+            };
+            let target = current.saturating_add(offset).max(0);
             if state.length_us.is_some_and(|length| target > length) {
                 return Ok(None);
             }
@@ -364,20 +409,44 @@ fn set_player_rate(controls: &dyn Controls, rate: f64) -> Result<(), String> {
     controls.set_rate(rate)
 }
 
-fn player_properties(controls: &dyn Controls) -> HashMap<String, glib::Variant> {
-    let mut values = properties(&controls.snapshot());
-    let (minimum, maximum) = controls.rate_limits();
-    values.insert("Rate".into(), controls.rate().to_variant());
-    values.insert("MinimumRate".into(), minimum.to_variant());
-    values.insert("MaximumRate".into(), maximum.to_variant());
-    values.insert("CanGoNext".into(), controls.can_go_next().to_variant());
-    values.insert(
-        "CanGoPrevious".into(),
-        controls.can_go_previous().to_variant(),
-    );
-    values
+fn observe_seek(pending: &mut Option<PendingSeek>, state: &Snapshot, now: Instant) -> Option<i64> {
+    let seek = pending.as_ref()?;
+    if state.track_id != seek.track || now >= seek.deadline {
+        *pending = None;
+    } else if let Some(position) = state.observed_position()
+        && position.abs_diff(seek.target) <= 300_000
+    {
+        *pending = None;
+        return Some(position);
+    }
+    None
 }
-fn properties(state: &Snapshot) -> HashMap<String, glib::Variant> {
+
+// GIO calls the property handler separately for each requested key. Never
+// reuse a prior publication for a live read, particularly for Position.
+fn player_property(controls: &dyn Controls, property: &str) -> glib::Variant {
+    match property {
+        "CanControl" => true.to_variant(),
+        "Rate" => controls.rate().to_variant(),
+        "MinimumRate" => controls.rate_limits().0.to_variant(),
+        "MaximumRate" => controls.rate_limits().1.to_variant(),
+        "CanGoNext" => controls.can_go_next().to_variant(),
+        "CanGoPrevious" => controls.can_go_previous().to_variant(),
+        "PlaybackStatus" => controls.snapshot().status.to_variant(),
+        "Metadata" => metadata(&controls.snapshot()),
+        "Volume" => controls.snapshot().volume.to_variant(),
+        "Position" => controls
+            .position_us()
+            .unwrap_or_default()
+            .max(0)
+            .to_variant(),
+        "CanPlay" | "CanPause" => controls.snapshot().can_play.to_variant(),
+        "CanSeek" => controls.snapshot().can_seek.to_variant(),
+        _ => false.to_variant(),
+    }
+}
+
+fn metadata(state: &Snapshot) -> glib::Variant {
     let mut metadata = BTreeMap::<String, glib::Variant>::new();
     if let Some(track) = &state.track_id {
         if let Ok(track) = glib::variant::ObjectPath::try_from(track.as_str()) {
@@ -391,21 +460,78 @@ fn properties(state: &Snapshot) -> HashMap<String, glib::Variant> {
         metadata.insert("xesam:artist".into(), state.artists.to_variant());
         metadata.insert("xesam:album".into(), state.album.to_variant());
     }
-    HashMap::from([
-        ("PlaybackStatus".into(), state.status.to_variant()),
-        ("Rate".into(), 1f64.to_variant()),
-        ("MinimumRate".into(), 1f64.to_variant()),
-        ("MaximumRate".into(), 1f64.to_variant()),
-        ("Metadata".into(), metadata.to_variant()),
-        ("Volume".into(), state.volume.to_variant()),
-        ("Position".into(), state.position_us.max(0).to_variant()),
-        ("CanGoNext".into(), false.to_variant()),
-        ("CanGoPrevious".into(), false.to_variant()),
-        ("CanPlay".into(), state.can_play.to_variant()),
-        ("CanPause".into(), state.can_play.to_variant()),
-        ("CanSeek".into(), state.can_seek.to_variant()),
-        ("CanControl".into(), true.to_variant()),
-    ])
+    metadata.to_variant()
+}
+
+struct Publication {
+    state: Snapshot,
+    rate: f64,
+    limits: (f64, f64),
+    next: bool,
+    previous: bool,
+}
+
+impl Publication {
+    fn observe(controls: &dyn Controls) -> Self {
+        Self {
+            state: controls.snapshot(),
+            rate: controls.rate(),
+            limits: controls.rate_limits(),
+            next: controls.can_go_next(),
+            previous: controls.can_go_previous(),
+        }
+    }
+
+    // Compare the native values first. Normal playback only advances the
+    // position, which needs no PropertiesChanged dictionary or variants.
+    fn changes(&self, last: Option<&Self>) -> HashMap<&'static str, glib::Variant> {
+        let mut changed = HashMap::new();
+        let state = &self.state;
+        let old = last.map(|last| &last.state);
+        if last.is_none() {
+            changed.insert("CanControl", true.to_variant());
+        }
+        if old.is_none_or(|old| state.status != old.status) {
+            changed.insert("PlaybackStatus", state.status.to_variant());
+        }
+        for (key, value, prior) in [
+            ("Rate", self.rate, last.map(|p| p.rate)),
+            ("MinimumRate", self.limits.0, last.map(|p| p.limits.0)),
+            ("MaximumRate", self.limits.1, last.map(|p| p.limits.1)),
+            ("Volume", state.volume, old.map(|s| s.volume)),
+        ] {
+            if prior.is_none_or(|previous| value.to_bits() != previous.to_bits()) {
+                changed.insert(key, value.to_variant());
+            }
+        }
+        for (key, value, prior) in [
+            ("CanGoNext", self.next, last.map(|p| p.next)),
+            ("CanGoPrevious", self.previous, last.map(|p| p.previous)),
+            ("CanPlay", state.can_play, old.map(|s| s.can_play)),
+            ("CanPause", state.can_play, old.map(|s| s.can_play)),
+            ("CanSeek", state.can_seek, old.map(|s| s.can_seek)),
+        ] {
+            if prior != Some(value) {
+                changed.insert(key, value.to_variant());
+            }
+        }
+        if old.is_none_or(|old| {
+            state.track_id != old.track_id
+                || state.uri != old.uri
+                || state.title != old.title
+                || state.artists != old.artists
+                || state.album != old.album
+                || state.length_us != old.length_us
+        }) {
+            // Missing tracks, malformed object paths and negative lengths
+            // can produce identical public metadata from different inputs.
+            let current = metadata(state);
+            if old.is_none_or(|old| metadata(old) != current) {
+                changed.insert("Metadata", current);
+            }
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -457,7 +583,7 @@ mod tests {
         }
         let rated = Rated(Cell::new(1.));
         set_player_rate(&rated, 2.).unwrap();
-        let values = player_properties(&rated);
+        let values = Publication::observe(&rated).changes(None);
         assert_eq!(values["Rate"].get::<f64>(), Some(2.));
         assert_eq!(values["MinimumRate"].get::<f64>(), Some(0.25));
         assert_eq!(values["MaximumRate"].get::<f64>(), Some(4.));
@@ -489,7 +615,8 @@ mod tests {
                     "SetPosition",
                     &(track, position).to_variant(),
                     &fake.state,
-                    &fake
+                    &fake,
+                    None
                 )
                 .unwrap()
                 .is_none()
@@ -497,7 +624,14 @@ mod tests {
         }
         assert!(fake.commands.borrow().is_empty());
         assert_eq!(
-            dispatch("Seek", &(-2_000_000i64,).to_variant(), &fake.state, &fake).unwrap(),
+            dispatch(
+                "Seek",
+                &(-2_000_000i64,).to_variant(),
+                &fake.state,
+                &fake,
+                None
+            )
+            .unwrap(),
             Some(0)
         );
         assert!(matches!(fake.commands.borrow()[0], Command::SeekTo(0)));
@@ -507,7 +641,8 @@ mod tests {
                 "SetPosition",
                 &(track, 3_000_000i64).to_variant(),
                 &fake.state,
-                &fake
+                &fake,
+                None
             )
             .unwrap(),
             Some(3_000_000)
@@ -517,11 +652,52 @@ mod tests {
             ..fake.state.clone()
         };
         assert!(
-            dispatch("Seek", &(1i64,).to_variant(), &disabled, &fake)
+            dispatch("Seek", &(1i64,).to_variant(), &disabled, &fake, None)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(fake.commands.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_missing_position_is_not_a_relative_seek_origin_or_a_confirmed_zero() {
+        let fake = Fake {
+            state: Snapshot {
+                can_seek: true,
+                track_id: Some("/current".into()),
+                position_us: Snapshot::UNKNOWN_POSITION,
+                ..Default::default()
+            },
+            commands: RefCell::new(Vec::new()),
+        };
+        assert_eq!(fake.position_us(), None);
+        assert_eq!(player_property(&fake, "Position"), 0_i64.to_variant());
+        assert_eq!(
+            dispatch(
+                "Seek",
+                &(100_000_i64,).to_variant(),
+                &fake.state,
+                &fake,
+                None
+            )
+            .unwrap(),
+            None
+        );
+        assert!(fake.commands.borrow().is_empty());
+        let now = Instant::now();
+        let mut pending = Some(PendingSeek {
+            track: fake.state.track_id.clone(),
+            target: 0,
+            deadline: now + Duration::from_secs(2),
+        });
+        assert_eq!(observe_seek(&mut pending, &fake.state, now), None);
+        assert!(pending.is_some());
+        let other = Snapshot {
+            track_id: Some("/next".into()),
+            ..fake.state
+        };
+        assert_eq!(observe_seek(&mut pending, &other, now), None);
+        assert!(pending.is_none());
     }
     #[test]
     fn metadata_has_object_path_track_and_microsecond_duration() {
@@ -532,9 +708,13 @@ mod tests {
             length_us: Some(2_500_000),
             ..Default::default()
         };
-        let values = properties(&state);
+        let fake = Fake {
+            state,
+            commands: RefCell::new(Vec::new()),
+        };
+        let values = Publication::observe(&fake).changes(None);
         for _ in 0..20 {
-            assert_eq!(values["Metadata"], properties(&state)["Metadata"]);
+            assert_eq!(values["Metadata"], player_property(&fake, "Metadata"));
         }
         let metadata = &values["Metadata"];
         assert_eq!(metadata.type_().as_str(), "a{sv}");
@@ -545,7 +725,77 @@ mod tests {
             metadata["xesam:artist"].get::<Vec<String>>(),
             Some(vec!["An artist".into()])
         );
-        assert!(values["Position"].get::<i64>().unwrap() >= 0);
+        assert!(player_property(&fake, "Position").get::<i64>().unwrap() >= 0);
+    }
+
+    #[test]
+    fn changes_match_public_values_including_omitted_metadata() {
+        let mut fake = Fake {
+            state: Snapshot::default(),
+            commands: RefCell::new(Vec::new()),
+        };
+        let mut previous = Publication::observe(&fake);
+        let mut check = |update: fn(&mut Snapshot), keys: &[&str]| {
+            update(&mut fake.state);
+            let current = Publication::observe(&fake);
+            let changed = current.changes(Some(&previous));
+            assert_eq!(changed.len(), keys.len(), "{changed:?}");
+            for &key in keys {
+                assert_eq!(changed[key], player_property(&fake, key));
+            }
+            previous = current;
+        };
+        check(|s| s.position_us = 4_000_000, &[]);
+        check(|s| s.title = "hidden".into(), &[]);
+        check(|s| s.track_id = Some("/a".into()), &["Metadata"]);
+        check(|s| s.title = "Track".into(), &["Metadata"]);
+        check(|s| s.album = "Album".into(), &["Metadata"]);
+        check(|s| s.artists.push("Artist".into()), &["Metadata"]);
+        check(|s| s.uri = "file:///track".into(), &["Metadata"]);
+        check(|s| s.length_us = Some(0), &["Metadata"]);
+        check(|s| s.length_us = Some(-1), &["Metadata"]);
+        check(|s| s.length_us = None, &[]);
+        check(|s| s.track_id = Some("invalid".into()), &["Metadata"]);
+        check(|s| s.track_id = Some("still invalid".into()), &[]);
+        check(|s| s.track_id = None, &["Metadata"]);
+        check(|s| s.can_play = true, &["CanPlay", "CanPause"]);
+        check(|s| s.can_seek = true, &["CanSeek"]);
+        check(|s| s.volume = 0., &["Volume"]);
+        check(|s| s.volume = -0., &["Volume"]);
+        check(|s| s.volume = f64::NAN, &["Volume"]);
+        check(|s| s.volume = f64::NAN, &[]);
+    }
+
+    #[test]
+    fn seek_needs_a_matching_observation_before_its_deadline() {
+        let now = Instant::now();
+        let mut state = Snapshot {
+            track_id: Some("/a".into()),
+            position_us: 1_300_001,
+            ..Default::default()
+        };
+        let seek = || {
+            Some(PendingSeek {
+                track: Some("/a".into()),
+                target: 1_000_000,
+                deadline: now + Duration::from_secs(2),
+            })
+        };
+        let mut pending = seek();
+        assert_eq!(observe_seek(&mut pending, &state, now), None);
+        state.position_us -= 1;
+        assert_eq!(observe_seek(&mut pending, &state, now), Some(1_300_000));
+        assert_eq!(observe_seek(&mut pending, &state, now), None);
+        pending = seek();
+        assert_eq!(
+            observe_seek(&mut pending, &state, now + Duration::from_secs(2)),
+            None
+        );
+        assert!(pending.is_none());
+        pending = seek();
+        state.track_id = Some("/b".into());
+        assert_eq!(observe_seek(&mut pending, &state, now), None);
+        assert!(pending.is_none());
     }
 }
 
@@ -554,8 +804,9 @@ mod next_tests {
     use super::*;
     use std::cell::Cell;
 
-    #[test]
-    fn private_bus_disconnect_leaves_a_live_service_safe_to_drop() {
+    const NAME: &str = "org.mpris.MediaPlayer2.jwm_test";
+
+    fn on_private_bus(test: impl FnOnce(&glib::MainContext, &mut std::process::Child, &str)) {
         use std::{
             io::{BufRead, BufReader},
             process::{Child, Command as ProcessCommand, Stdio},
@@ -580,56 +831,84 @@ mod next_tests {
         assert!(!address.is_empty());
         let context = glib::MainContext::new();
         context
-            .with_thread_default(|| {
-                let connection = gio::DBusConnection::for_address_sync(
-                    address.trim(),
-                    gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
-                        | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
-                    None,
-                    gio::Cancellable::NONE,
-                )
-                .unwrap();
-                connection.set_exit_on_close(false);
-                let service = Service::on_connection(
-                    connection.clone(),
-                    "org.mpris.MediaPlayer2.jwm_test",
-                    "test",
-                    "jwm_test",
-                    Rc::new(QueueControls {
-                        available: Cell::new(false),
-                        calls: Cell::new(0),
-                        previous_calls: Cell::new(0),
-                    }),
-                )
-                .unwrap();
-                bus.0.kill().unwrap();
-                bus.0.wait().unwrap();
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !connection.is_closed() {
-                    while context.pending() {
-                        context.iteration(false);
-                    }
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+            .with_thread_default(|| test(&context, &mut bus.0, address.trim()))
+            .unwrap();
+    }
+
+    fn connect(address: &str) -> gio::DBusConnection {
+        let connection = gio::DBusConnection::for_address_sync(
+            address,
+            gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+            None,
+            gio::Cancellable::NONE,
+        )
+        .unwrap();
+        connection.set_exit_on_close(false);
+        connection
+    }
+
+    #[test]
+    fn private_bus_disconnect_leaves_a_live_service_safe_to_drop() {
+        on_private_bus(|context, bus, address| {
+            let connection = connect(address);
+            let service = Service::on_connection(
+                connection.clone(),
+                NAME,
+                "test",
+                "jwm_test",
+                Rc::new(QueueControls::default()),
+            )
+            .unwrap();
+            bus.kill().unwrap();
+            bus.wait().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !connection.is_closed() {
                 while context.pending() {
                     context.iteration(false);
                 }
-                service.publish();
-                drop(service);
-            })
-            .unwrap();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            while context.pending() {
+                context.iteration(false);
+            }
+            service.publish();
+            drop(service);
+        });
     }
+
+    #[derive(Default)]
     struct QueueControls {
         available: Cell<bool>,
         calls: Cell<usize>,
         previous_calls: Cell<usize>,
+        state: RefCell<Snapshot>,
+        snapshots: Cell<usize>,
+        last_position: Cell<Option<i64>>,
+        position_reads: Cell<usize>,
+        last_seek: Cell<Option<i64>>,
+        reject_seek: Cell<bool>,
     }
     impl Controls for QueueControls {
         fn snapshot(&self) -> Snapshot {
-            Snapshot::default()
+            self.snapshots.set(self.snapshots.get() + 1);
+            self.state.borrow().clone()
         }
-        fn command(&self, _: Command) -> Result<(), String> {
+        fn position_us(&self) -> Option<i64> {
+            self.position_reads.set(self.position_reads.get() + 1);
+            self.state
+                .borrow()
+                .observed_position()
+                .or(self.last_position.get())
+        }
+        fn command(&self, command: Command) -> Result<(), String> {
+            if let Command::SeekTo(target) = command {
+                if self.reject_seek.get() {
+                    return Err("seek rejected".into());
+                }
+                self.last_seek.set(Some(target));
+            }
             Ok(())
         }
         fn can_go_previous(&self) -> bool {
@@ -647,15 +926,263 @@ mod next_tests {
             Ok(())
         }
     }
+
+    #[test]
+    fn private_bus_relative_seeks_during_flush_follow_the_latest_accepted_target() {
+        on_private_bus(|context, _, address| {
+            let controls = Rc::new(QueueControls::default());
+            controls.state.replace(Snapshot {
+                status: "Paused",
+                track_id: Some("/a".into()),
+                can_seek: true,
+                length_us: Some(12_000_000),
+                position_us: Snapshot::UNKNOWN_POSITION,
+                ..Default::default()
+            });
+            controls.last_position.set(Some(5_000_000));
+            let service = Service::on_connection(
+                connect(address),
+                NAME,
+                "test",
+                "jwm_test",
+                controls.clone(),
+            )
+            .unwrap();
+            let client = connect(address);
+            let call = |method, args: glib::Variant| {
+                context.block_on(client.call_future(
+                    Some(NAME),
+                    PATH,
+                    PLAYER,
+                    method,
+                    Some(&args),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    2000,
+                ))
+            };
+            let seek = |delta: i64| {
+                call("Seek", (delta,).to_variant()).unwrap();
+                controls.last_seek.take()
+            };
+            assert_eq!(seek(1_000_000), Some(6_000_000));
+            assert_eq!(seek(1_000_000), Some(7_000_000));
+            assert_eq!(seek(-2_000_000), Some(5_000_000));
+            assert_eq!(controls.position_reads.get(), 1);
+            assert_eq!(controls.snapshots.get(), 3);
+            let track = glib::variant::ObjectPath::try_from("/a").unwrap();
+            call("SetPosition", (track, 8_000_000_i64).to_variant()).unwrap();
+            assert_eq!(controls.last_seek.take(), Some(8_000_000));
+            controls.reject_seek.set(true);
+            assert!(call("Seek", (-1_000_000_i64,).to_variant()).is_err());
+            controls.reject_seek.set(false);
+            assert_eq!(seek(5_000_000), None);
+            assert_eq!(seek(1_000_000), Some(9_000_000));
+            assert_eq!(
+                player_property(controls.as_ref(), "Position"),
+                5_000_000_i64.to_variant()
+            );
+
+            // A fresh observation wins. Neither an expired nor an abandoned
+            // intent can move the starting point for a later command.
+            controls.state.borrow_mut().position_us = 6_000_000;
+            assert_eq!(seek(-1_000_000), Some(5_000_000));
+            controls.state.borrow_mut().position_us = Snapshot::UNKNOWN_POSITION;
+            service.expect_seek(8_000_000);
+            service.seek.borrow_mut().as_mut().unwrap().deadline = Instant::now();
+            assert_eq!(seek(1_000_000), Some(6_000_000));
+            call("Stop", ().to_variant()).unwrap();
+            assert_eq!(seek(1_000_000), Some(6_000_000));
+            controls.state.borrow_mut().track_id = Some("/b".into());
+            controls.last_position.set(Some(2_000_000));
+            assert_eq!(seek(1_000_000), Some(3_000_000));
+            controls.state.borrow_mut().status = "Stopped";
+            service.expect_seek(8_000_000);
+            assert_eq!(seek(1_000_000), Some(3_000_000));
+            controls.state.borrow_mut().status = "Playing";
+            service.expect_seek(-1);
+            assert_eq!(seek(1_000_000), Some(3_000_000));
+            controls.state.borrow_mut().track_id = None;
+            service.expect_seek(8_000_000);
+            controls.last_position.set(None);
+            assert_eq!(seek(1_000_000), None);
+        });
+    }
+
+    #[test]
+    fn private_bus_publishes_one_snapshot_and_only_confirmed_seeks() {
+        const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+        type Properties = HashMap<String, glib::Variant>;
+        on_private_bus(|context, _, address| {
+            let controls = Rc::new(QueueControls::default());
+            controls.state.replace(Snapshot {
+                track_id: Some("/a".into()),
+                can_seek: true,
+                can_play: true,
+                ..Default::default()
+            });
+            let service = Service::on_connection(
+                connect(address),
+                NAME,
+                "test",
+                "jwm_test",
+                controls.clone(),
+            )
+            .unwrap();
+            let client = connect(address);
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let received = events.clone();
+            let _subscription = client.subscribe_to_signal(
+                service.connection.unique_name().as_deref(),
+                None,
+                None,
+                Some(PATH),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    received
+                        .borrow_mut()
+                        .push((signal.signal_name.to_owned(), signal.parameters.clone()));
+                },
+            );
+            let call = |interface, method, args: glib::Variant| {
+                context
+                    .block_on(client.call_future(
+                        Some(NAME),
+                        PATH,
+                        interface,
+                        method,
+                        Some(&args),
+                        None,
+                        gio::DBusCallFlags::NONE,
+                        2000,
+                    ))
+                    .unwrap()
+            };
+            // A reply on the same connection also drains earlier signals.
+            let get = |key: &str| {
+                call(PROPERTIES, "Get", (PLAYER, key).to_variant())
+                    .get::<(glib::Variant,)>()
+                    .unwrap()
+                    .0
+            };
+            let changed = |event: &(String, glib::Variant)| {
+                assert_eq!(event.0, "PropertiesChanged");
+                let (interface, changed, invalidated) =
+                    event.1.get::<(String, Properties, Vec<String>)>().unwrap();
+                assert_eq!(interface, PLAYER);
+                assert!(invalidated.is_empty());
+                changed
+            };
+            assert_eq!(get("CanControl"), true.to_variant());
+            assert_eq!(get("Rate"), 1_f64.to_variant());
+            assert_eq!(get("CanGoNext"), false.to_variant());
+            assert_eq!(controls.snapshots.get(), 0);
+            service.publish();
+            assert_eq!(controls.snapshots.get(), 1);
+            let (mut all,) = call(PROPERTIES, "GetAll", (PLAYER,).to_variant())
+                .get::<(Properties,)>()
+                .unwrap();
+            assert_eq!(all.remove("Position"), Some(0_i64.to_variant()));
+            assert_eq!(all.len(), 12);
+            let initial = events.take();
+            assert_eq!(initial.len(), 1);
+            assert_eq!(changed(&initial[0]), all);
+
+            controls.state.borrow_mut().position_us = 800_000;
+            service.publish();
+            controls.state.borrow_mut().position_us = 900_000;
+            assert_eq!(get("Position"), 900_000_i64.to_variant());
+            assert!(events.borrow().is_empty());
+
+            service.expect_seek(900_000);
+            controls.state.borrow_mut().track_id = Some("/b".into());
+            service.publish();
+            service.publish();
+            let new_track = get("Metadata");
+            let switched = events.take();
+            assert_eq!(switched.len(), 1);
+            assert_eq!(
+                changed(&switched[0]),
+                Properties::from([("Metadata".into(), new_track)])
+            );
+
+            service.expect_seek(2_000_000);
+            controls.state.borrow_mut().position_us = 2_100_000;
+            controls.state.borrow_mut().status = "Playing";
+            controls.snapshots.set(0);
+            service.publish();
+            service.publish();
+            assert_eq!(controls.snapshots.get(), 2);
+            assert_eq!(get("PlaybackStatus"), "Playing".to_variant());
+            let confirmed = events.take();
+            assert_eq!(confirmed.len(), 2);
+            assert_eq!(
+                changed(&confirmed[0]),
+                Properties::from([("PlaybackStatus".into(), "Playing".to_variant())])
+            );
+            assert_eq!(
+                confirmed[1],
+                ("Seeked".into(), (2_100_000_i64,).to_variant())
+            );
+
+            let track = glib::variant::ObjectPath::try_from("/b").unwrap();
+            call(PLAYER, "SetPosition", (track, 1_200_000_i64).to_variant());
+            assert!(service.seek.borrow().is_some());
+            call(PLAYER, "Stop", ().to_variant());
+            call(PLAYER, "Play", ().to_variant());
+            controls.state.borrow_mut().position_us = 950_000;
+            service.publish();
+            assert_eq!(get("Position"), 950_000_i64.to_variant());
+            assert!(events.borrow().is_empty());
+
+            // The player can also stop locally and resume between two
+            // publications. A later seek on this same track still works.
+            service.expect_seek(1_400_000);
+            service.cancel_expected_seek();
+            controls.state.borrow_mut().position_us = 1_150_000;
+            service.publish();
+            assert_eq!(get("Position"), 1_150_000_i64.to_variant());
+            assert!(events.borrow().is_empty());
+            service.expect_seek(2_500_000);
+            controls.state.borrow_mut().position_us = 2_500_000;
+            service.publish();
+            assert_eq!(get("Position"), 2_500_000_i64.to_variant());
+            assert_eq!(
+                events.take(),
+                [("Seeked".into(), (2_500_000_i64,).to_variant())]
+            );
+
+            // Position remains readable during a flush but the old value
+            // cannot confirm an intended jump to the beginning.
+            controls.last_position.set(Some(150_000));
+            controls.state.borrow_mut().position_us = Snapshot::UNKNOWN_POSITION;
+            service.expect_seek(0);
+            controls.snapshots.set(0);
+            controls.position_reads.set(0);
+            service.publish();
+            assert_eq!(controls.snapshots.get(), 1);
+            assert_eq!(controls.position_reads.get(), 0);
+            assert_eq!(get("Position"), 150_000_i64.to_variant());
+            let (all,) = call(PROPERTIES, "GetAll", (PLAYER,).to_variant())
+                .get::<(Properties,)>()
+                .unwrap();
+            assert_eq!(all["Position"], 150_000_i64.to_variant());
+            assert!(events.borrow().is_empty());
+            assert!(service.seek.borrow().is_some());
+            controls.state.borrow_mut().position_us = 0;
+            service.publish();
+            service.publish();
+            assert_eq!(get("Position"), 0_i64.to_variant());
+            assert_eq!(events.take(), [("Seeked".into(), (0_i64,).to_variant())]);
+        });
+    }
+
     #[test]
     fn previous_is_dispatched_only_while_the_application_exposes_capability() {
-        let controls = QueueControls {
-            available: Cell::new(false),
-            calls: Cell::new(0),
-            previous_calls: Cell::new(0),
-        };
+        let controls = QueueControls::default();
         assert_eq!(
-            player_properties(&controls)["CanGoPrevious"].get::<bool>(),
+            player_property(&controls, "CanGoPrevious").get::<bool>(),
             Some(false)
         );
         dispatch(
@@ -663,12 +1190,13 @@ mod next_tests {
             &().to_variant(),
             &controls.snapshot(),
             &controls,
+            None,
         )
         .unwrap();
         assert_eq!(controls.previous_calls.get(), 0);
         controls.available.set(true);
         assert_eq!(
-            player_properties(&controls)["CanGoPrevious"].get::<bool>(),
+            player_property(&controls, "CanGoPrevious").get::<bool>(),
             Some(true)
         );
         dispatch(
@@ -676,32 +1204,50 @@ mod next_tests {
             &().to_variant(),
             &controls.snapshot(),
             &controls,
+            None,
         )
         .unwrap();
         assert_eq!(controls.previous_calls.get(), 1);
     }
     #[test]
     fn next_is_dispatched_only_while_the_application_exposes_capability() {
-        let controls = QueueControls {
-            available: Cell::new(false),
-            calls: Cell::new(0),
-            previous_calls: Cell::new(0),
-        };
+        let controls = QueueControls::default();
         assert_eq!(
-            player_properties(&controls)["CanGoNext"].get::<bool>(),
+            player_property(&controls, "CanGoNext").get::<bool>(),
             Some(false)
         );
-        dispatch("Next", &().to_variant(), &controls.snapshot(), &controls).unwrap();
+        dispatch(
+            "Next",
+            &().to_variant(),
+            &controls.snapshot(),
+            &controls,
+            None,
+        )
+        .unwrap();
         assert_eq!(controls.calls.get(), 0);
         controls.available.set(true);
         assert_eq!(
-            player_properties(&controls)["CanGoNext"].get::<bool>(),
+            player_property(&controls, "CanGoNext").get::<bool>(),
             Some(true)
         );
-        dispatch("Next", &().to_variant(), &controls.snapshot(), &controls).unwrap();
+        dispatch(
+            "Next",
+            &().to_variant(),
+            &controls.snapshot(),
+            &controls,
+            None,
+        )
+        .unwrap();
         assert_eq!(controls.calls.get(), 1);
         controls.available.set(false);
-        dispatch("Next", &().to_variant(), &controls.snapshot(), &controls).unwrap();
+        dispatch(
+            "Next",
+            &().to_variant(),
+            &controls.snapshot(),
+            &controls,
+            None,
+        )
+        .unwrap();
         assert_eq!(controls.calls.get(), 1);
     }
 }

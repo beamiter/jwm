@@ -119,8 +119,22 @@ def publish_foreign_owner(display, resource):
     finally:
         xlib.XCloseDisplay(connection)
 
+def check_restart_log(directory, pid, expected):
+    # Several execs can share a timestamp and rotate a single basename.
+    # Count markers across the PID's files after the last orderly shutdown.
+    starts = restarts = 0
+    for path in directory.glob(f"*_p{pid}_*.log"):
+        with path.open("rb") as stream:
+            for line in stream:
+                starts += b"[main] begin" in line
+                restarts += b"[application] restarting via exec" in line
+    if starts != expected + 1 or restarts != expected:
+        raise RuntimeError(f"expected {expected} logged restarts, found {starts} starts and {restarts} restarts")
+    return {"starts": starts, "restarts": restarts}
+
+
 def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout, stale_owner, two_outputs,
-             inactive_tag_focus):
+             inactive_tag_focus, check_logs=False):
     work = Path(tempfile.mkdtemp(prefix=f"jwm-restart-{backend}-"))
     work.chmod(0o700)
     children = FIXTURE.Children()
@@ -129,6 +143,8 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
     wm_pid = None
     try:
         env = FIXTURE.isolated_environment()
+        if check_logs:
+            env["JWM_LOG_DIR"] = str(work.resolve() / "logs")
         for key, leaf in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
                           ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"), ("XDG_RUNTIME_DIR", "runtime")):
             (work / leaf).mkdir(mode=0o700)
@@ -466,6 +482,11 @@ def run_case(binary, backend, compositor, triggers, windows, keep, case_timeout,
 
                 wait(recalled, "restart recalls tag 5 native focus without an explicit focus command")
                 report["inactive_focus"]["after_restart"] = "passed"
+        if check_logs:
+            FIXTURE.command(socket, "quit", {})
+            if wm.wait(timeout=15) != 0:
+                raise RuntimeError("JWM did not exit normally after restart")
+            report["file_log"] = check_restart_log(work / "logs", wm_pid, len(report["steps"]))
         report["status"] = "passed"
     except BaseException as error:
         report["error"] = f"{type(error).__name__}: {error}"
@@ -504,6 +525,8 @@ def main():
     parser.add_argument("--two-outputs", action="store_true", help="use two named RandR regions on private Xvfb")
     parser.add_argument("--inactive-tag-focus", action="store_true",
                         help="also check native focus recall on a previously hidden tag")
+    parser.add_argument("--check-logs", action="store_true",
+                        help="verify private file logs survive each exec and normal shutdown")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--timeout", type=float, default=90, help="per-stage deadline; cold software GL compiles shaders")
     parser.add_argument("--preflight", action="store_true")
@@ -539,7 +562,7 @@ def main():
     report = {"schema_version": 1, "binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
               "uses_user_desktop": False, "runs_cargo": False,
               "runs": [run_case(binary, backend, state, triggers, args.windows, args.keep, args.timeout,
-                                args.stale_published_owner, args.two_outputs, args.inactive_tag_focus)
+                                args.stale_published_owner, args.two_outputs, args.inactive_tag_focus, args.check_logs)
                        for backend in backends for state in states]}
     text = json.dumps(report, indent=2) + "\n"
     if args.report:

@@ -5,6 +5,7 @@ use super::{
     error_text, list_row,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::results::current_row_index;
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     store::{SpaceId, Store},
@@ -152,9 +153,11 @@ impl Pane {
             }
         });
         let weak = Rc::downgrade(view);
-        self.list.connect_row_activated(move |_, row| {
-            if let Some(view) = weak.upgrade() {
-                view.request_backlink_context(row.index());
+        self.list.connect_row_activated(move |list, row| {
+            if let Some(view) = weak.upgrade()
+                && let Some(index) = current_row_index(list, row)
+            {
+                view.request_backlink_context(index);
             }
         });
         let weak = Rc::downgrade(view);

@@ -169,8 +169,9 @@ impl Palette {
         list.connect_row_selected({
             let count = count.clone();
             let visible = visible.clone();
-            move |_, row| {
-                if let Some(index) = row.and_then(|row| usize::try_from(row.index()).ok()) {
+            move |list, row| {
+                if let Some(index) = row.and_then(|row| results::current_row_index(list, row)) {
+                    let index = index as usize;
                     let total = visible.borrow().len();
                     if index < total {
                         count.set_text(&(labels.count)(index + 1, total));
@@ -276,15 +277,16 @@ impl Palette {
             }),
         };
         refresh("", false);
-        search.connect_changed(move |entry| refresh(&entry.text(), false));
+        // Replacing text may emit changed for both deletion and insertion.
+        // Rank only the final value so no intermediate full list is exposed.
+        search.connect_text_notify(move |entry| refresh(&entry.text(), false));
 
         let activate = Rc::new({
             let window = window.downgrade();
             let fired = Cell::new(false);
-            move |row: &gtk::ListBoxRow| {
-                let Some(index) = usize::try_from(row.index())
-                    .ok()
-                    .and_then(|index| visible.borrow().get(index).copied())
+            move |list: &gtk::ListBox, row: &gtk::ListBoxRow| {
+                let Some(index) = results::current_row_index(list, row)
+                    .and_then(|index| visible.borrow().get(index as usize).copied())
                 else {
                     return;
                 };
@@ -301,12 +303,14 @@ impl Palette {
             let list = list.downgrade();
             let activate = activate.clone();
             move |_| {
-                if let Some(row) = list.upgrade().and_then(|list| list.selected_row()) {
-                    activate(&row);
+                if let Some(list) = list.upgrade()
+                    && let Some(row) = list.selected_row()
+                {
+                    activate(&list, &row);
                 }
             }
         });
-        list.connect_row_activated(move |_, row| activate(row));
+        list.connect_row_activated(move |list, row| activate(list, row));
         bind_navigation(window, &search, &list, &clear, adjustment);
         (Self { root, search, list }, updates)
     }

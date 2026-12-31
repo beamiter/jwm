@@ -137,6 +137,7 @@ def exercise(args, children, work, out):
         location.mkdir(mode=0o700)
         env[variable] = str(location)
     env.update(LIBGL_ALWAYS_SOFTWARE="1", WINIT_X11_SCALE_FACTOR="1", RUST_LOG="info",
+               JWM_NESTED_XWAYLAND="0",
                DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "absent-system"))
     env["DISPLAY"] = children.display("Xvfb", env, out)
     binary = args.jwm.resolve()

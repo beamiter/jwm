@@ -3,6 +3,7 @@ use gtk4::{self as gtk, gio, glib, prelude::*};
 use std::{
     ffi::OsStr,
     fs,
+    io::Write,
     os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -296,6 +297,68 @@ fn native_sort_headings_toggle_order_and_preserve_the_exact_selection() {
         true,
         true,
     );
+    let check_details = |seconds, bytes| {
+        let stamp = UNIX_EPOCH + Duration::from_secs(seconds);
+        let date = |format| crate::primary_list::format_modified(stamp, format).unwrap();
+        until(
+            || {
+                let Some(file) = descendants(list.upcast_ref())
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Label>().ok())
+                    .find(|label| label.text() == jwm_file_core::display_native_name(raw))
+                else {
+                    return false;
+                };
+                let size = file.next_sibling().and_downcast::<gtk::Label>().unwrap();
+                let time = size.next_sibling().and_downcast::<gtk::Label>().unwrap();
+                time.text() == date("%Y-%m-%d %H:%M")
+                    && time.tooltip_text() == Some(date("%Y-%m-%d %H:%M:%S"))
+                    && size.tooltip_text().as_deref() == Some(format!("{bytes} 字节").as_str())
+            },
+            "visible size and timestamp follow the current row",
+        );
+    };
+    // Setting just mtime through a read-only handle need not generate
+    // IN_ATTRIB or IN_CLOSE_WRITE on Linux.
+    fs::File::open(source.join(raw))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(500))
+        .unwrap();
+    verify(
+        "modified-asc",
+        &[small, peer, large, raw],
+        &modified,
+        true,
+        true,
+    );
+    check_details(500, 100);
+    let mut writer = fs::OpenOptions::new()
+        .append(true)
+        .open(source.join(raw))
+        .unwrap();
+    until(
+        || {
+            writer.write_all(b"x").unwrap();
+            model
+                .snapshot()
+                .iter()
+                .any(|row| row.name == raw && row.bytes.is_some_and(|bytes| bytes > 100))
+        },
+        "continuous writes update an open file before close",
+    );
+    writer.set_len(150).unwrap();
+    writer
+        .set_modified(UNIX_EPOCH + Duration::from_secs(150))
+        .unwrap();
+    drop(writer);
+    verify(
+        "modified-asc",
+        &[small, raw, peer, large],
+        &modified,
+        true,
+        true,
+    );
+    check_details(150, 150);
     click(&name);
     verify("name-asc", &[small, raw, peer, large], &name, true, true);
     click(&name);

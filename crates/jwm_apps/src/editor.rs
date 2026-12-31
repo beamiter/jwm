@@ -15,10 +15,154 @@ struct Edit {
     removed: String,
     inserted: String,
 }
+
+// At most 48 KiB of positions for an 8 MiB file, even for one long line.
+const POSITION_STRIDE: usize = 4096;
+
+// Track both bytes independently and the pairs they form, so a draft
+// can gain or lose its last CR, LF, or CRLF without scanning every line.
+#[derive(Default)]
+struct Newlines {
+    cr: usize,
+    lf: usize,
+    pairs: usize,
+}
+
+impl Newlines {
+    // A pair can span either edge of a replacement, or both when empty.
+    // Count the pair but leave its outside bytes in the unchanged prefix
+    // or suffix totals.
+    fn count(text: &str, mut after_cr: bool, before_lf: bool) -> Self {
+        let mut result = Self::default();
+        for byte in text.bytes() {
+            match byte {
+                b'\r' => result.cr += 1,
+                b'\n' => {
+                    result.lf += 1;
+                    result.pairs += usize::from(after_cr);
+                }
+                _ => (),
+            }
+            after_cr = byte == b'\r';
+        }
+        result.pairs += usize::from(after_cr && before_lf);
+        result
+    }
+
+    fn label(&self) -> &'static str {
+        match (self.cr, self.lf, self.pairs) {
+            (0, 0, 0) => "无换行",
+            (0, _, 0) => "LF",
+            (_, 0, 0) => "CR",
+            (cr, lf, pairs) if cr == pairs && lf == pairs => "CRLF",
+            _ => "混合换行",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Metrics {
-    position: Option<(u64, usize, (usize, usize))>,
-    newlines: Option<(u64, &'static str)>,
+    revision: u64,
+    position: Option<(usize, (usize, usize))>,
+    checkpoints: Vec<(usize, (usize, usize))>,
+    newlines: Option<Newlines>,
+}
+
+impl Metrics {
+    fn for_revision(&mut self, revision: u64) -> &mut Self {
+        if self.revision != revision {
+            *self = Self {
+                revision,
+                ..Self::default()
+            };
+        }
+        self
+    }
+
+    fn position(&mut self, text: &str, end: usize) -> (usize, usize) {
+        if let Some((offset, position)) = self.position
+            && offset == end
+        {
+            return position;
+        }
+        let points = &mut self.checkpoints;
+        let count = points.partition_point(|&(offset, _)| offset <= end);
+        let (mut start, mut position) = points[..count].last().copied().unwrap_or((0, (1, 1)));
+        // A complete line resets the column. Count only its line break, and
+        // checkpoint on a new line instead of segmenting the previous one.
+        // Stop at a long line so arbitrary jumps within it also get anchors.
+        if count == points.len() && end - start > POSITION_STRIDE {
+            let mut line = position.0;
+            let bytes = text.as_bytes();
+            let origin = start;
+            for i in origin..end {
+                if i - start >= 2 * POSITION_STRIDE {
+                    break;
+                }
+                if bytes[i] == b'\n' || bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+                    line += 1;
+                    if i + 1 - start >= POSITION_STRIDE {
+                        start = i + 1;
+                        position = (line, 1);
+                        points.push((start, position));
+                    }
+                }
+            }
+        }
+        let mut next = points.last().map_or(0, |&(offset, _)| offset) + POSITION_STRIDE;
+        let mut advance = |i, newline| {
+            // Only the start of a grapheme is safe to reuse. The cursor
+            // might truncate a cluster immediately after its first scalar.
+            if start + i >= next {
+                points.push((start + i, position));
+                next = start + i + POSITION_STRIDE;
+            }
+            if newline {
+                position = (position.0 + 1, 1);
+            } else {
+                position.1 += 1;
+            }
+        };
+        let tail = &text[start..end];
+        if tail.is_ascii() {
+            // CRLF is the only multi-byte grapheme in ASCII.
+            for (i, byte) in tail.bytes().enumerate() {
+                if byte != b'\n' || i == 0 || tail.as_bytes()[i - 1] != b'\r' {
+                    advance(i, matches!(byte, b'\r' | b'\n'));
+                }
+            }
+        } else {
+            for (i, grapheme) in tail.grapheme_indices(true) {
+                advance(i, matches!(grapheme, "\n" | "\r\n" | "\r"));
+            }
+        }
+        self.position = Some((end, position));
+        position
+    }
+
+    fn edited(&mut self, text: &str, range: Range<usize>, inserted: &str) {
+        self.revision += 1;
+        self.position = None;
+        // Inserting a combining mark at a checkpoint can merge it into
+        // the previous grapheme. Keep only the strictly earlier prefix.
+        let keep = self.checkpoints.partition_point(|&(i, _)| i < range.start);
+        self.checkpoints.truncate(keep);
+        if let Some(counts) = &mut self.newlines {
+            // After a large replacement, recounting what remains is no
+            // more work than scanning both the removed and inserted text.
+            if range.len() >= text.len() - range.len() {
+                self.newlines = None;
+                return;
+            }
+            let after_cr = text[..range.start].ends_with('\r');
+            let before_lf = text[range.end..].starts_with('\n');
+            let old = Newlines::count(&text[range], after_cr, before_lf);
+            let new = Newlines::count(inserted, after_cr, before_lf);
+            counts.cr = counts.cr - old.cr + new.cr;
+            counts.lf = counts.lf - old.lf + new.lf;
+            counts.pairs = counts.pairs - old.pairs + new.pairs;
+        }
+    }
 }
 #[derive(PartialEq)]
 struct LayoutKey {
@@ -50,6 +194,7 @@ pub(crate) struct Editor {
     layout_key: Option<LayoutKey>,
     area: Rect,
     reveal: bool,
+    caret_offscreen: bool,
 }
 impl Editor {
     pub fn new(text: String) -> Self {
@@ -76,22 +221,10 @@ impl Editor {
     /// Logical lines, not visual wraps; one-based extended grapheme columns.
     /// Tabs count as one column. CRLF is a single line break.
     pub fn position(&mut self) -> (usize, usize) {
-        if let Some((revision, cursor, position)) = self.metrics.position
-            && revision == self.revision
-            && cursor == self.cursor
-        {
-            return position;
-        }
-        let mut position = (1, 1);
-        for grapheme in self.text[..self.before_crlf(self.cursor)].graphemes(true) {
-            if matches!(grapheme, "\n" | "\r\n" | "\r") {
-                position = (position.0 + 1, 1);
-            } else {
-                position.1 += 1;
-            }
-        }
-        self.metrics.position = Some((self.revision, self.cursor, position));
-        position
+        let end = self.before_crlf(self.cursor);
+        self.metrics
+            .for_revision(self.revision)
+            .position(&self.text, end)
     }
     /// Restore a logical caret in changed text, clamping at line/document end.
     pub fn move_to_position(&mut self, line: usize, column: usize) {
@@ -113,33 +246,11 @@ impl Editor {
         self.select(target..target);
     }
     pub fn line_endings(&mut self) -> &'static str {
-        if let Some((revision, label)) = self.metrics.newlines
-            && revision == self.revision
-        {
-            return label;
-        }
-        let mut kinds = 0;
-        let mut bytes = self.text.bytes().peekable();
-        while let Some(byte) = bytes.next() {
-            match byte {
-                b'\r' if bytes.peek() == Some(&b'\n') => {
-                    bytes.next();
-                    kinds |= 2;
-                }
-                b'\r' => kinds |= 4,
-                b'\n' => kinds |= 1,
-                _ => (),
-            }
-        }
-        let label = match kinds {
-            0 => "无换行",
-            1 => "LF",
-            2 => "CRLF",
-            4 => "CR",
-            _ => "混合换行",
-        };
-        self.metrics.newlines = Some((self.revision, label));
-        label
+        self.metrics
+            .for_revision(self.revision)
+            .newlines
+            .get_or_insert_with(|| Newlines::count(&self.text, false, false))
+            .label()
     }
     pub fn selection(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
@@ -235,6 +346,12 @@ impl Editor {
             inserted: text.into(),
         });
         self.redo.clear();
+        self.replace(range, text);
+    }
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.metrics
+            .for_revision(self.revision)
+            .edited(&self.text, range.clone(), text);
         self.text.replace_range(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = self.cursor;
@@ -266,13 +383,7 @@ impl Editor {
         } else {
             (&edit.inserted, &edit.removed)
         };
-        self.text
-            .replace_range(edit.start..edit.start + old.len(), new);
-        self.cursor = edit.start + new.len();
-        self.anchor = self.cursor;
-        self.revision += 1;
-        self.layout = None;
-        self.reveal = true;
+        self.replace(edit.start..edit.start + old.len(), new);
         if redo {
             self.undo.push(edit);
         } else {
@@ -646,6 +757,11 @@ impl Editor {
         self.scroll = self
             .scroll
             .clamp(0., (layout.pixel_size().1 as f64 - area.h).max(0.));
+        // A wheel scroll can hide the caret without moving it. Leave a
+        // pixel for fractional clips and keep both blink phases identical.
+        let caret_height = ch.max(17.);
+        self.caret_offscreen =
+            cy + caret_height < self.scroll - 1. || cy > self.scroll + area.h + 1.;
         if let (Some(gutter), Some(bounds)) = (&self.gutter, gutter) {
             gutter.draw(cr, bounds, self.scroll, self.cursor);
         }
@@ -656,29 +772,13 @@ impl Editor {
         let range = self.selection();
         if (focused || self.highlight_selection) && !range.is_empty() {
             ui::color(cr, ui::select());
-            for line in layout.lines_readonly() {
-                let start = (line.start_index() as usize).max(range.start);
-                let end = ((line.start_index() + line.length()) as usize).min(range.end);
-                if start >= end {
-                    continue;
-                }
-                let rect = layout.index_to_pos(line.start_index());
-                for pair in line.x_ranges(start as i32, end as i32).as_chunks::<2>().0 {
-                    cr.rectangle(
-                        pair[0] as f64 / pango::SCALE as f64,
-                        rect.y() as f64 / pango::SCALE as f64,
-                        (pair[1] - pair[0]) as f64 / pango::SCALE as f64,
-                        rect.height() as f64 / pango::SCALE as f64,
-                    );
-                }
-            }
-            let _ = cr.fill();
+            draw_selection(cr, &layout, range);
         }
         ui::color(cr, ui::text_color());
         cr.move_to(0., 0.);
         pangocairo::functions::show_layout(cr, &layout);
         if focused && caret {
-            ui::fill(cr, Rect::new(cx, cy, 1.5, ch.max(17.)), ui::accent());
+            ui::fill(cr, Rect::new(cx, cy, 1.5, caret_height), ui::accent());
         }
         if focused && !self.preedit.is_empty() {
             let preedit = ui::layout(cr, &self.preedit, 15., area.w - cx, false);
@@ -703,6 +803,10 @@ impl Editor {
         self.area = area;
         self.layout = Some(layout);
     }
+    pub(crate) fn caret_may_be_visible(&self) -> bool {
+        !self.caret_offscreen || self.reveal || self.layout.is_none() || !self.preedit.is_empty()
+    }
+
     pub fn caret_position(&self) -> (f64, f64) {
         let pos = self
             .layout
@@ -716,6 +820,54 @@ impl Editor {
         })
         .unwrap_or((self.area.x, self.area.y))
     }
+}
+
+fn draw_selection(cr: &cairo::Context, layout: &pango::Layout, range: Range<usize>) {
+    // index_to_pos can walk the whole layout. Use line bounds to skip
+    // offscreen rows before measuring the selected glyphs and bidi runs.
+    let Ok((_, top, _, bottom)) = cr.clip_extents() else {
+        return;
+    };
+    let units = f64::from(pango::SCALE);
+    let mut iter = layout.iter();
+    loop {
+        let (y0, y1) = iter.line_yrange();
+        if f64::from(y0) > bottom * units {
+            break;
+        }
+        if f64::from(y1) >= top * units
+            && let Some(line) = iter.line_readonly()
+        {
+            let offset = line.start_index();
+            if offset as usize >= range.end {
+                break;
+            }
+            let start = (offset as usize).max(range.start);
+            let end = ((offset + line.length()) as usize).min(range.end);
+            if start < end {
+                // index_to_pos uses the logical height of the run containing
+                // the first byte. The visual iterator may start elsewhere
+                // in a bidirectional line. Keep the logical lookup then.
+                let rect = if iter.index() == offset {
+                    iter.run_extents().1
+                } else {
+                    layout.index_to_pos(offset)
+                };
+                for pair in line.x_ranges(start as i32, end as i32).as_chunks::<2>().0 {
+                    cr.rectangle(
+                        f64::from(pair[0]) / units,
+                        f64::from(rect.y()) / units,
+                        f64::from(pair[1] - pair[0]) / units,
+                        f64::from(rect.height()) / units,
+                    );
+                }
+            }
+        }
+        if !iter.next_line() {
+            break;
+        }
+    }
+    let _ = cr.fill();
 }
 
 #[cfg(test)]
@@ -1014,6 +1166,201 @@ mod tests {
         e.insert("");
         assert_eq!(e.position(), (1, 1));
         assert_eq!(e.line_endings(), "无换行");
+    }
+
+    #[test]
+    fn cached_positions_match_full_scans_across_grapheme_and_newline_boundaries() {
+        let mut text = "x".repeat(POSITION_STRIDE - 1);
+        text.push_str("\r\n中e\u{301}\t👩🏽‍💻🇨🇳🇬🇧\r尾\n");
+        text.push_str(&"z".repeat(POSITION_STRIDE));
+        text.push_str(&"\u{301}".repeat(POSITION_STRIDE));
+        text.push_str("!\r\n");
+        let mut editor = Editor::new(text);
+        let mut positions = vec![0, editor.text.len()];
+        positions.extend(editor.text.char_indices().filter_map(|(i, c)| {
+            ((i.abs_diff(POSITION_STRIDE) <= 56)
+                || i.abs_diff(POSITION_STRIDE * 2) <= 56
+                || i.abs_diff(editor.text.len()) <= 16
+                || c == '\r')
+                .then_some(i)
+        }));
+        for &cursor in positions.iter().rev().chain(&positions) {
+            editor.select(cursor..cursor);
+            let mut expected = (1, 1);
+            for g in editor.text[..editor.before_crlf(cursor)].graphemes(true) {
+                if matches!(g, "\r" | "\n" | "\r\n") {
+                    expected = (expected.0 + 1, 1);
+                } else {
+                    expected.1 += 1;
+                }
+            }
+            assert_eq!(editor.position(), expected, "offset {cursor}");
+        }
+        assert!(editor.metrics.checkpoints.len() <= editor.text.len() / POSITION_STRIDE);
+    }
+
+    #[test]
+    fn editing_at_a_checkpoint_invalidates_the_joined_grapheme_and_preserves_the_prefix() {
+        let mut editor = Editor::new("x".repeat(8 * POSITION_STRIDE + 1));
+        let end = |editor: &mut Editor| {
+            let offset = editor.text.len();
+            editor.select(offset..offset);
+            assert_eq!(
+                editor.position(),
+                (1, editor.text.graphemes(true).count() + 1)
+            );
+        };
+        end(&mut editor);
+        assert_eq!(editor.metrics.checkpoints.len(), 8);
+        let at = 6 * POSITION_STRIDE;
+        editor.select(at..at);
+        editor.insert("\u{301}");
+        assert_eq!(editor.metrics.checkpoints.len(), 5);
+        assert_eq!(editor.position(), (1, at + 1));
+        end(&mut editor);
+        editor.undo(false);
+        end(&mut editor);
+        editor.undo(true);
+        end(&mut editor);
+        editor.select_all();
+        editor.insert("");
+        assert_eq!(editor.position(), (1, 1));
+        assert!(editor.metrics.checkpoints.is_empty());
+    }
+
+    #[test]
+    fn editing_between_cr_and_lf_updates_cached_newline_metrics() {
+        let mut editor = Editor::new("\r\n".into());
+        assert_eq!(editor.line_endings(), "CRLF");
+        editor.select(2..2);
+        editor.insert("尾");
+        assert_eq!(
+            editor.metrics.newlines.as_ref().map(Newlines::label),
+            Some("CRLF")
+        );
+        editor.select(1..1);
+        editor.insert("a");
+        assert_eq!(
+            editor.metrics.newlines.as_ref().map(Newlines::label),
+            Some("混合换行")
+        );
+        assert_eq!(editor.line_endings(), "混合换行");
+        assert_eq!(editor.position(), (2, 2));
+        editor.undo(false);
+        assert_eq!(editor.line_endings(), "CRLF");
+        assert_eq!(editor.position(), (1, 1));
+        editor.undo(true);
+        assert_eq!(editor.line_endings(), "混合换行");
+        editor.select(1..2);
+        editor.insert("");
+        assert_eq!(editor.line_endings(), "CRLF");
+        assert_eq!(editor.position(), (1, 1));
+    }
+
+    #[test]
+    fn newline_counts_match_full_scans_after_replacement_undo_and_redo() {
+        fn check(editor: &mut Editor) {
+            editor.line_endings();
+            let counts = editor.metrics.newlines.as_ref().unwrap();
+            let text = &editor.text;
+            assert_eq!(
+                (counts.cr, counts.lf, counts.pairs),
+                (
+                    text.matches('\r').count(),
+                    text.matches('\n').count(),
+                    text.matches("\r\n").count()
+                ),
+                "{text:?}"
+            );
+        }
+        let pieces = ["", "\r", "\n", "\r\n", "\n\r", "中💡"];
+        for left in pieces {
+            for removed in pieces {
+                for right in pieces {
+                    for added in pieces {
+                        let mut editor = Editor::new(format!("{left}{removed}{right}"));
+                        check(&mut editor);
+                        editor.select(left.len()..left.len() + removed.len());
+                        editor.insert(added);
+                        check(&mut editor);
+                        editor.undo(false);
+                        check(&mut editor);
+                        editor.undo(true);
+                        check(&mut editor);
+                    }
+                }
+            }
+        }
+        let mut editor = Editor::new(format!("{}\r\n尾", "x".repeat(POSITION_STRIDE - 1)));
+        check(&mut editor);
+        editor.select(POSITION_STRIDE..POSITION_STRIDE);
+        editor.insert("\n中\r");
+        assert_eq!(editor.line_endings(), "CRLF");
+        check(&mut editor);
+        editor.select_all();
+        editor.insert("🧭\n");
+        assert!(editor.metrics.newlines.is_none());
+        assert_eq!(editor.line_endings(), "LF");
+        editor.undo(false);
+        check(&mut editor);
+    }
+
+    #[test]
+    fn clipped_selection_matches_full_layout_for_wrapped_and_mixed_runs() {
+        let text = "Latin العربية abc שלום 中🙂 e\u{301} long wrapping words\r\n\n\t尾\r\
+                    אבג abc العربية\n\u{200c}\u{fffd}𓂀ॐ\u{200f}🇺🇳ດॐ\u{2067}\n"
+            .repeat(4);
+        let units = f64::from(pango::SCALE);
+        for scale in [1., 1.25, 2.] {
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 160).unwrap();
+            surface.set_device_scale(scale, scale);
+            let context = cairo::Context::new(&surface).unwrap();
+            let layout = ui::layout(&context, &text, 15., 145., true);
+            let height = f64::from(layout.pixel_size().1);
+            assert!(layout.line_count() > 12);
+            for scroll in [0., 18.5, height / 2., height - 55.5, height + 20.] {
+                for range in [0..text.len(), 3..text.find('中').unwrap()] {
+                    let mask = |clipped| {
+                        let mut image =
+                            cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 160).unwrap();
+                        image.set_device_scale(scale, scale);
+                        let cr = cairo::Context::new(&image).unwrap();
+                        cr.rectangle(7.25, 3.75, 145., 55.5);
+                        cr.clip();
+                        cr.translate(7.25, 3.75 - scroll);
+                        if clipped {
+                            draw_selection(&cr, &layout, range.clone());
+                        } else {
+                            // Reference: let Cairo clip every rectangle in the document.
+                            for line in layout.lines_readonly() {
+                                let start = line.start_index().max(range.start as i32);
+                                let end =
+                                    (line.start_index() + line.length()).min(range.end as i32);
+                                if start < end {
+                                    let rect = layout.index_to_pos(line.start_index());
+                                    for x in line.x_ranges(start, end).chunks_exact(2) {
+                                        cr.rectangle(
+                                            f64::from(x[0]) / units,
+                                            f64::from(rect.y()) / units,
+                                            f64::from(x[1] - x[0]) / units,
+                                            f64::from(rect.height()) / units,
+                                        );
+                                    }
+                                }
+                            }
+                            cr.fill().unwrap();
+                        }
+                        drop(cr);
+                        image.data().unwrap().to_vec()
+                    };
+                    let expected = mask(false);
+                    if scroll == 0. {
+                        assert!(expected.iter().any(|&byte| byte != 0));
+                    }
+                    assert!(mask(true) == expected, "{scale} {scroll} {range:?}");
+                }
+            }
+        }
     }
 
     #[test]

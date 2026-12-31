@@ -125,6 +125,19 @@ monorepo use independent Semantic Versions.
 
 ### Desktop performance
 
+- Large sessions restore window placements and stacking order faster.
+  Restore skips ambiguous matches.
+- Nested Wayland on Winit reuses undamaged pixels across compatible
+  frames and gives fullscreen clients a short opportunity to fill an
+  enlarged window. Resizes and lock changes force a full redraw.
+- X11 keeps idle areas at the chosen brightness during partial redraws.
+  Inversion and grayscale also cover system panels and their previews.
+- X11 applies color vision correction and the magnifier at startup even
+  when no other effects are enabled. You can also enable the magnifier
+  by reloading the configuration.
+- The window manager queues file logging. Set `JWM_LOG_DIR` to a private
+  directory or leave its value empty to use stderr alone.
+
 - Unit conversions and arithmetic share one pass over the input for
   normalization and tokenization. The world clock collapses spaces and
   normalizes full-width characters in a single buffer.
@@ -149,6 +162,14 @@ monorepo use independent Semantic Versions.
   movement. Long screenshots skip alignments that cannot match the page.
 - On nested Wayland with winit, taking a screenshot keeps the window
   surface attached so the compositor can present the same frame.
+- Quitting a nested Wayland session with an EGL application still open
+  no longer crashes during buffer cleanup on Mesa. Both the X11 and
+  winit hosts release client buffers before unbinding the renderer.
+- Pasting large selections from XWayland into a native Wayland app no
+  longer loses chunks when the receiving app reads slowly. Quitting
+  during a paste also releases the XWayland display lock and socket.
+- Quick right-clicks in a focused GTK window on Wayland now keep the
+  context menu open when the release arrives before the menu request.
 
 ### Clipboard history
 
@@ -239,6 +260,15 @@ monorepo use independent Semantic Versions.
 
 ### Files
 
+- Sorting a large directory keeps the selection and reuses existing rows.
+  Background updates can refresh a single file without rebuilding the list.
+- **Ctrl+F** in Quick Preview searches the current document. Use **Enter**
+  and **Shift+Enter** to move between matches and **Esc** to leave search.
+  Previews of long lines and deeply nested JSON open faster.
+- The location entry and folder search preserve filenames that contain
+  bytes outside UTF-8. Knowledge exports finish even if you close the
+  source window while saving.
+
 - In the tab list and directory history, use **Alt+Home** or **Alt+End**
   to jump to the first or last match without moving the filter caret.
 - In the tab list (**Ctrl+Shift+L**) and directory history (**Alt+Down**),
@@ -251,6 +281,15 @@ monorepo use independent Semantic Versions.
   and can reveal a process still using a replaced executable after an upgrade.
 
 ### Window navigation and workspaces
+
+- Scrollable workspaces remember each tile's place and column width across
+  minimize, maximize, fullscreen and picture-in-picture transitions.
+  Moving one visible tile leaves its hidden neighbors
+  in place. Moving the whole column takes them along. Restoring many
+  windows at once no longer shifts the strip once per hidden column.
+- Nested Wayland hit testing and rendering follow subsurfaces when a
+  client changes only their positions. The pointer stays aligned when
+  movement and host resize arrive together.
 
 - While searching in **Alt+O**, use **Ctrl+Tab** or **Ctrl+wheel** to
   browse matches on one workspace. The caption identifies the chosen
@@ -305,6 +344,9 @@ monorepo use independent Semantic Versions.
   unpinned. Restoring a nonempty snapshot with no unique match reports failure.
 
 ### Shell pickers and input diagnostics
+
+- Search fields follow layout changes, including AltGr characters on X11.
+  Copy selected text with **Ctrl+C** and undo edits with **Ctrl+Z**.
 
 - Group windows by app with **F3** in **Alt+Tab**. Use backtick to
   change the document on a card without cycling past other apps.
@@ -639,6 +681,15 @@ the LAN. **Application protocol 5: update `jwm-remote` on both machines.**
 
 ### Music and video playback
 
+- Music and Video honor a quick pause after starting playback. Repeated
+  MPRIS seeks on a paused video accumulate on the same track.
+- Music keeps the last accepted track selection when the queue is busy.
+  If you skip from a playing queue entry and quit before the next track
+  opens, Music waits for the queue update before saving.
+- Video keeps the last saved position if you quit before a seek reports
+  a valid time. The timeline stops redrawing while paused. Closing a
+  paused background window preserves the active window's saved pause
+  position for the same file.
 - When seeking cancels a prepared Music track change, playback keeps the
   latest position you selected and respects Play or Pause during reload.
 - Closing Music just after a gapless track change now saves the new track’s

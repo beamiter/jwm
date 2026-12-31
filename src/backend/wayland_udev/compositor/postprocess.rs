@@ -1,67 +1,136 @@
 use super::*;
 use smithay::backend::renderer::gles::ffi;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PostprocessPass {
+    Combined,
+    LensOnly,
+    ColorsOnly,
+}
+
 impl WaylandCompositor {
-    /// Run the post-processing pass. Called from render_frame when postprocess_active is true.
-    /// Copies the output FBO to postprocess FBO, applies effects, writes back to output FBO.
-    #[allow(dead_code)]
-    pub(crate) fn render_postprocess(&self, gl: &ffi::Gles2) {
-        unsafe {
-            // Copy output to postprocess FBO as source
-            gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, self.output_fbo);
-            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, self.postprocess_fbo);
-            gl.BlitFramebuffer(
-                0,
-                0,
-                self.screen_w as i32,
-                self.screen_h as i32,
-                0,
-                0,
-                self.screen_w as i32,
-                self.screen_h as i32,
-                ffi::COLOR_BUFFER_BIT,
-                ffi::NEAREST,
+    /// Compositor chrome must pass through accessibility filters before we
+    /// derive the screen capture. Keep the original single pass for a bare
+    /// scene, including when the magnifier and color filters are both on.
+    pub(super) fn filter_after_chrome(&self) -> bool {
+        if !self.invert_colors && !self.grayscale && self.colorblind_mode == 0 {
+            return false;
+        }
+        let tail = self.tail_overlay_visibility();
+        tail.waterlily
+            || tail.debug_hud
+            || tail.toast
+            || tail.osd
+            || tail.system_ui
+            || self.pair_divider.palette_open()
+            || self.eva_overlay.visible()
+            || self.companion_node.is_some()
+            || self
+                .desktop_visual
+                .as_ref()
+                .is_some_and(|layer| layer.visible())
+    }
+
+    /// Reuse the frame's postprocess copy for the selected effects. User
+    /// brightness has its own final pass, after external elements.
+    pub(super) fn render_postprocess(
+        &self,
+        gl: &ffi::Gles2,
+        projection: &[f32; 16],
+        scene_linear: bool,
+        pass: PostprocessPass,
+    ) {
+        let colors = pass != PostprocessPass::LensOnly;
+        let magnifier = self.magnifier_enabled && pass != PostprocessPass::ColorsOnly;
+        // Common-linear-aware: the filters are authored on encoded sRGB, so
+        // the source copy is always encoded. On deferred routes the linear
+        // target is encoded into the (8-bit) postprocess copy — a raw blit
+        // would store linear light in 8 bits, which bands in the shadows —
+        // and the result is decoded back into the linear target, which stays
+        // bound for later passes.
+        debug_assert_eq!(
+            tail_domain::TailOverlayClass::Postprocess.domain(),
+            tail_domain::TailOverlayDomain::CommonLinearAware
+        );
+        let postprocess_target = if scene_linear {
+            use crate::backend::wayland_udev::color_pipeline::{IDENTITY_CTM, TransferKind};
+            let srgb = TransferKind::Srgb;
+            self.dispatch_scene_linear_encode_pass(
+                gl,
+                projection,
+                self.postprocess_fbo,
+                srgb.shader_id(),
+                srgb.gamma_for_shader(),
+                IDENTITY_CTM,
+                crate::backend::wayland_udev::color_pipeline::OutputToneMapPlan::IDENTITY,
+                None,
             );
+            self.linear_fbo
+        } else {
+            self.blit_fbo(
+                gl,
+                self.output_fbo,
+                self.postprocess_fbo,
+                self.screen_w,
+                self.screen_h,
+            );
+            self.output_fbo
+        };
 
-            // Now render back to output FBO with post-processing shader
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, self.output_fbo);
+        unsafe {
+            // Bind the frame's current target for the post-processed result
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, postprocess_target);
             gl.Viewport(0, 0, self.screen_w as i32, self.screen_h as i32);
+            if colors {
+                gl.Clear(ffi::COLOR_BUFFER_BIT);
+            } else {
+                // The composited desktop is already opaque. The separate
+                // lens emits transparent black outside its disk so the usual
+                // premultiplied blend preserves the corners of the scissor.
+                self.enable_premultiplied_blend(gl);
+            }
 
-            // Use the magnifier version of postprocess shader (superset of basic)
             gl.UseProgram(self.postprocess_program);
-
-            // Bind postprocess texture as input
-            gl.ActiveTexture(ffi::TEXTURE0);
-            gl.BindTexture(ffi::TEXTURE_2D, self.postprocess_texture);
+            self.set_projection_uniform(gl, self.postprocess_uniforms.projection, projection);
+            self.set_rect_uniform(
+                gl,
+                self.postprocess_uniforms.rect,
+                0.0,
+                0.0,
+                self.screen_w as f32,
+                self.screen_h as f32,
+            );
             gl.Uniform1i(self.postprocess_uniforms.texture, 0);
-
-            // Set all post-processing uniforms
-            gl.Uniform1f(self.postprocess_uniforms.color_temp, self.color_temperature);
-            gl.Uniform1f(self.postprocess_uniforms.saturation, self.saturation);
+            gl.Uniform1f(
+                self.postprocess_uniforms.color_temp,
+                if colors { self.color_temperature } else { 0.0 },
+            );
+            gl.Uniform1f(
+                self.postprocess_uniforms.saturation,
+                if colors { self.saturation } else { 1.0 },
+            );
+            // Idle dim / user brightness is applied after toast/OSD/system UI.
             gl.Uniform1f(self.postprocess_uniforms.brightness, 1.0);
-            gl.Uniform1f(self.postprocess_uniforms.contrast, self.contrast);
+            gl.Uniform1f(
+                self.postprocess_uniforms.contrast,
+                if colors { self.contrast } else { 1.0 },
+            );
             gl.Uniform1i(
                 self.postprocess_uniforms.invert,
-                if self.invert_colors { 1 } else { 0 },
+                i32::from(self.invert_colors),
             );
             gl.Uniform1i(
                 self.postprocess_uniforms.grayscale,
-                if self.grayscale { 1 } else { 0 },
+                i32::from(colors && self.grayscale),
             );
-
-            // Magnifier
             gl.Uniform1i(
                 self.postprocess_uniforms.magnifier_enabled,
-                if self.magnifier_enabled { 1 } else { 0 },
+                if colors { i32::from(magnifier) } else { 2 },
             );
-            if self.magnifier_enabled {
-                let center_x = self.mouse_x / self.screen_w as f32;
-                let center_y = self.mouse_y / self.screen_h as f32;
-                gl.Uniform2f(
-                    self.postprocess_uniforms.magnifier_center,
-                    center_x,
-                    center_y,
-                );
+            if magnifier {
+                let cx = self.mouse_x / self.screen_w as f32;
+                let cy = self.mouse_y / self.screen_h as f32;
+                gl.Uniform2f(self.postprocess_uniforms.magnifier_center, cx, 1.0 - cy);
                 gl.Uniform1f(
                     self.postprocess_uniforms.magnifier_radius,
                     self.magnifier_radius,
@@ -71,47 +140,31 @@ impl WaylandCompositor {
                     self.magnifier_zoom,
                 );
             }
-
-            // Colorblind correction
             gl.Uniform1i(
                 self.postprocess_uniforms.colorblind_mode,
-                self.colorblind_mode,
+                if colors { self.colorblind_mode } else { 0 },
             );
-
-            // HDR tone mapping
             gl.Uniform1i(
                 self.postprocess_uniforms.hdr_enabled,
-                if self.hdr_enabled { 1 } else { 0 },
+                i32::from(colors && self.hdr_enabled),
             );
             gl.Uniform1f(self.postprocess_uniforms.hdr_peak_nits, self.hdr_peak_nits);
             gl.Uniform1i(
                 self.postprocess_uniforms.tone_mapping_method,
                 self.tone_mapping_method,
             );
-
-            // Draw fullscreen quad
-            let proj = ortho(0.0, self.screen_w as f32, self.screen_h as f32, 0.0);
-            let rect_loc =
-                gl.GetUniformLocation(self.postprocess_program, b"u_rect\0".as_ptr() as *const _);
-            let proj_loc = gl.GetUniformLocation(
-                self.postprocess_program,
-                b"u_projection\0".as_ptr() as *const _,
+            gl.Uniform1i(
+                self.postprocess_uniforms.scene_linear,
+                i32::from(scene_linear),
             );
-            if rect_loc >= 0 {
-                gl.Uniform4f(
-                    rect_loc,
-                    0.0,
-                    0.0,
-                    self.screen_w as f32,
-                    self.screen_h as f32,
-                );
-            }
-            if proj_loc >= 0 {
-                gl.UniformMatrix4fv(proj_loc, 1, ffi::FALSE as u8, proj.as_ptr());
-            }
 
+            gl.ActiveTexture(ffi::TEXTURE0);
+            gl.BindTexture(ffi::TEXTURE_2D, self.postprocess_texture);
             gl.BindVertexArray(self.quad_vao);
             self.draw_arrays(gl, ffi::TRIANGLE_STRIP, 0, 4);
+
+            gl.BindVertexArray(0);
+            gl.UseProgram(0);
         }
     }
 

@@ -222,8 +222,30 @@ starting an effectively unbounded run. At 60 Hz, the maxima are approximately
 jwm --log 'info,jwm=debug,smithay=warn'
 ```
 
-`--log` uses the same filter syntax as `RUST_LOG`. Without an explicit filter,
-JWM keeps its own diagnostics useful while reducing noisy third-party logs.
+`--log` uses the same filter syntax as `RUST_LOG`. JWM defaults to `info`
+in release builds and `debug` in development builds. Focus changes, window
+rule and placement details, and periodic X11 render rates are debug
+messages. Enable just those traces during a reproduction with
+
+```bash
+jwm --log 'info,jwm::jwm::focus_manager=debug,jwm::jwm::client=debug,jwm::backend::x11::compositor::render=debug'
+```
+
+JWM writes files in a per-user directory under `/var/tmp`, falling back to
+the temporary directory. To choose a different directory, set `JWM_LOG_DIR`
+to an absolute path owned by your user with mode `0700`. JWM can create the
+final directory. An empty value sends logs to stderr only. Private display
+tests use this mode so each test keeps its own output.
+
+The window manager sends file writes and rotation to a worker. Its queue
+holds up to 512 lines. A full queue or a message over 8 KiB can make the
+producer wait. Normal exit and restart drain the queue. Abrupt termination
+can lose queued lines. Terminal output is still synchronous.
+
+To check the log across real hotkey and IPC restarts, run
+`python3 scripts/test-restart-x11.py --jwm target/debug/jwm --check-logs`.
+The fixture uses a private log directory, requests a normal exit and checks
+the start and restart messages across rotated files for the same WM process.
 
 ## Restart behavior
 

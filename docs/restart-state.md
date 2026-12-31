@@ -116,6 +116,13 @@ are pruned under the existing visible-membership contract. There is no dormant
 hidden-column or hidden-anchor promise. New windows use ordinary insertion
 policy. The saved monitor selection retains normal precedence over column focus.
 
+While JWM stays running, a tiled window temporarily removed by minimizing
+or entering fullscreen can return to its previous row, group and column
+width on the same output and tag set. A surviving group keeps any width
+changes made while that window was away. These temporary positions are
+private to the live layout and expire when the window leaves it. They do
+not change the restart file or expose hidden windows in the overview.
+
 Shape references must pass the existing generation check and retain the exact
 adopted runtime client identity. Missing or ambiguous outputs never transfer a
 shape to a fallback output. If configured tags change, an optional context whose

@@ -276,6 +276,12 @@ impl<'a, F> TextTerm<'a, F> {
         }
     }
 
+    /// Picker-specific aliases and prefix checks use the same normalized
+    /// spelling as the general substring matcher.
+    pub(super) fn value(&self) -> &'a str {
+        self.value
+    }
+
     /// The cache belongs to one original field for the duration of this query.
     pub(super) fn contains(&self, field: &str, folded: &mut Option<String>) -> bool {
         let needle = self.value;

@@ -816,6 +816,7 @@ fn reconcile_button_routes(state: &mut JwmWaylandState, shared: &Arc<Mutex<Share
     if releases.is_empty() && !suspend && !restore {
         return;
     }
+    state.cancel_popup_click();
     for code in &releases {
         state.ime_pressed_buttons.remove(code);
     }
@@ -2093,6 +2094,12 @@ fn open_active_libseat_session() -> Result<(LibSeatSession, LibSeatSessionNotifi
         drop(notifier);
         drop(session);
         std::thread::sleep(retry_interval);
+    }
+}
+
+impl Drop for UdevBackend {
+    fn drop(&mut self) {
+        self.state.cancel_xwayland_transfers();
     }
 }
 
@@ -3474,6 +3481,7 @@ impl UdevBackend {
                         if let Err(err) = display.borrow_mut().dispatch_clients(state) {
                             log::warn!("wayland dispatch_clients failed: {err:?}");
                         }
+                        state.finish_ime_key_releases();
                         if !flush_pending.swap(true, Ordering::SeqCst) {
                             let _ = flush_tx.send(());
                         }
@@ -3662,7 +3670,6 @@ impl UdevBackend {
             xwayland_environment.remove("DISPLAY");
             let xw_client = xwayland_client.clone();
             let loop_handle = event_loop.handle();
-            let xw_loop_handle = loop_handle.clone();
             let xw_signal = event_loop.get_signal();
             loop_handle
                 .insert_source(xwayland, move |event, _, wl_state| {
@@ -3676,7 +3683,8 @@ impl UdevBackend {
                             // Our `JwmWaylandState` implements all three.
                             let dh = wl_state.display_handle.clone();
                             match X11Wm::start_wm(
-                                xw_loop_handle.clone(),
+                                // The registered source must not own its own event loop.
+                                wl_state.loop_handle.clone(),
                                 &dh,
                                 x11_socket,
                                 xw_client.clone(),
@@ -4342,6 +4350,12 @@ impl CompositorBenchmark for UdevBackend {
 }
 
 impl BackendDiagnostics for UdevBackend {
+    fn compositor_benchmark_system(
+        &self,
+    ) -> Option<crate::backend::compositor_common::benchmark::SystemInfo> {
+        self.compositor.as_ref().map(|c| c.benchmark_system())
+    }
+
     fn compositor_fps(&self) -> f32 {
         self.compositor
             .as_ref()

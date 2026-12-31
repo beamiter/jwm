@@ -3,7 +3,7 @@ mod marquee;
 use crate::{
     drop_copy_ui::{FolderRowTargets, RowDragView},
     grid_thumbnails::{EDGE, Thumbnails},
-    row_model::{FileRowModel, RowPresentation},
+    row_model::{FileRowModel, MAX_COMBINED_CHANGE, RowPresentation},
 };
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -232,7 +232,16 @@ pub(crate) struct GridInitializer {
 }
 
 impl GridInitializer {
-    pub(crate) fn park_hidden_factory(&self) {
+    // After a visit to the grid GTK keeps binding its hidden factory on
+    // every list refresh. Park it until the next explicit grid activation.
+    pub(crate) fn prepare_snapshot(&self, views: &glib::WeakRef<gtk::Stack>, old: u32, new: usize) {
+        if (old as usize).max(new) <= MAX_COMBINED_CHANGE
+            || views
+                .upgrade()
+                .is_none_or(|views| views.visible_child_name().as_deref() != Some("list"))
+        {
+            return;
+        }
         let Some(view) = self.view.upgrade() else {
             return;
         };

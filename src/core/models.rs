@@ -5,13 +5,23 @@ use crate::backend::common_define::WindowId;
 use crate::core::layout::LayoutEnum;
 use crate::core::types::Rect;
 use slotmap::DefaultKey;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+
+mod scrolling_slots;
+mod visible_clients;
+use visible_clients::PendingClients;
 
 pub type ClientKey = DefaultKey;
 pub type MonitorKey = DefaultKey;
 
+/// The visible columns and viewport for one scrolling workspace.
+///
+/// Use [`ScrollingState::new`] to create an empty strip. Code that imports
+/// columns directly should call [`Self::ensure_column_metadata`] afterward.
+/// JWM also tracks tiles hidden by temporary window modes.
+/// These gaps belong to the live workspace and stay out of session snapshots.
 #[derive(Debug, Clone)]
 pub struct ScrollingState {
     pub columns: Vec<Vec<ClientKey>>,
@@ -20,6 +30,7 @@ pub struct ScrollingState {
     pub focused_column: Option<usize>,
     pub attach_new_windows_to_focused_column: bool,
     pub viewport_x: f32,
+    suspended: Vec<scrolling_slots::SuspendedColumn>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,14 +53,13 @@ impl ScrollingState {
             focused_column: None,
             attach_new_windows_to_focused_column: false,
             viewport_x: 0.0,
+            suspended: Vec::new(),
         }
     }
 
     pub fn ensure_column_metadata(&mut self) {
         self.column_width_factors.resize(self.columns.len(), 1.0);
         self.focused_clients.resize(self.columns.len(), None);
-        self.column_width_factors.truncate(self.columns.len());
-        self.focused_clients.truncate(self.columns.len());
     }
 
     pub fn remember_focus(&mut self, client_key: ClientKey) {
@@ -114,46 +124,39 @@ impl ScrollingState {
     pub fn retain_non_empty_columns(&mut self) {
         self.ensure_column_metadata();
 
-        let old_focused_column = self.focused_column;
-        let mut old_idx = 0;
-        let mut retained_len = 0;
-        let mut retained_focused_column = None;
-        let columns = &mut self.columns;
-        let widths = &mut self.column_width_factors;
-        let focuses = &mut self.focused_clients;
-
-        // Compact all three parallel vectors in place. This method runs on
-        // every scrolling-layout sync; rebuilding the vectors made even the
-        // no-change steady state allocate fresh backing storage each time.
-        columns.retain(|col| {
-            let idx = old_idx;
-            old_idx += 1;
-            if col.is_empty() {
-                return false;
+        // A valid remembered focus also proves that the column isn't empty.
+        // Only repair the suffix starting at the first gap or stale focus.
+        let start = self
+            .columns
+            .iter()
+            .zip(&self.focused_clients)
+            .position(|(column, focus)| focus.is_none_or(|key| !column.contains(&key)))
+            .unwrap_or(self.columns.len());
+        let mut kept = start;
+        let mut new_focus = self.focused_column.filter(|&i| i < start);
+        for i in start..self.columns.len() {
+            let column = &self.columns[i];
+            let Some(&first) = column.first() else {
+                continue;
+            };
+            if self.focused_clients[i].is_none_or(|key| !column.contains(&key)) {
+                self.focused_clients[i] = Some(first);
             }
-
-            let width = widths[idx];
-            let focus = focuses[idx]
-                .filter(|key| col.contains(key))
-                .or_else(|| col.first().copied());
-            widths[retained_len] = width;
-            focuses[retained_len] = focus;
-            if old_focused_column == Some(idx) {
-                retained_focused_column = Some(retained_len);
+            if kept != i {
+                // Every slot between kept and i is now empty.
+                self.columns.swap(i, kept);
+                self.column_width_factors[kept] = self.column_width_factors[i];
+                self.focused_clients[kept] = self.focused_clients[i];
             }
-            retained_len += 1;
-            true
-        });
-        widths.truncate(retained_len);
-        focuses.truncate(retained_len);
-
-        self.focused_column = retained_focused_column
-            .or_else(|| {
-                self.focused_clients
-                    .iter()
-                    .position(|focus| focus.is_some())
-            })
-            .filter(|&idx| idx < self.columns.len());
+            if self.focused_column == Some(i) {
+                new_focus = Some(kept);
+            }
+            kept += 1;
+        }
+        self.columns.truncate(kept);
+        self.column_width_factors.truncate(kept);
+        self.focused_clients.truncate(kept);
+        self.focused_column = new_focus.or((kept > 0).then_some(0));
     }
 
     pub fn insert_new_client(&mut self, client_key: ClientKey) {
@@ -177,13 +180,36 @@ impl ScrollingState {
     pub fn sync_visible_clients(
         &mut self,
         visible: impl Iterator<Item = ClientKey> + Clone,
-        mut initial_width: impl FnMut(ClientKey) -> Option<f32>,
+        initial_width: impl FnMut(ClientKey) -> Option<f32>,
     ) {
-        let mut pending: HashSet<_> = visible.clone().collect();
+        self.sync_layout_clients(visible, initial_width, |_| false);
+    }
+
+    /// A temporarily suspended key is neither a visible tile nor a new
+    /// admission on return. Only remember keys already in this strip.
+    pub(crate) fn sync_layout_clients(
+        &mut self,
+        visible: impl Iterator<Item = ClientKey> + Clone,
+        mut initial_width: impl FnMut(ClientKey) -> Option<f32>,
+        suspended: impl Fn(ClientKey) -> bool,
+    ) {
+        let mut pending = PendingClients::new(visible.clone());
+        self.restore_suspended_if_changed(|key| pending.contains(&key), &suspended);
+        let mut hide_rows = false;
         for column in &mut self.columns {
-            column.retain(|key| pending.remove(key));
+            column.retain(|key| {
+                if pending.remove(key) {
+                    return true;
+                }
+                let hidden = suspended(*key);
+                hide_rows |= hidden;
+                hidden
+            });
         }
         self.retain_non_empty_columns();
+        if hide_rows {
+            self.suspend_rows(suspended);
+        }
         if pending.is_empty() {
             return;
         }
@@ -218,7 +244,7 @@ impl ScrollingState {
     /// Return visible clients in stable scrolling-strip order: left-to-right
     /// columns first, then any visible clients not yet synced into the strip.
     pub fn ordered_visible_clients(&self, visible_clients: &[ClientKey]) -> Vec<ClientKey> {
-        let mut pending: HashSet<_> = visible_clients.iter().copied().collect();
+        let mut pending = PendingClients::new(visible_clients.iter().copied());
         let mut ordered = Vec::with_capacity(pending.len());
         for key in self.columns.iter().flatten().chain(visible_clients) {
             if pending.remove(key) {
@@ -238,7 +264,7 @@ impl ScrollingState {
         // Store weights directly in the result until we know the denominator.
         // This avoids a separate set of all column members, a parallel width
         // vector and a temporary client list for every column.
-        let mut pending: HashSet<_> = visible_clients.iter().copied().collect();
+        let mut pending = PendingClients::new(visible_clients.iter().copied());
         let mut geometry = Vec::with_capacity(pending.len());
         let focused_column = self.focused_column_index();
         let mut cursor = 0.0;
@@ -1665,6 +1691,42 @@ mod tests {
         assert_eq!(s.column_width_factors, vec![1.25, 1.5]);
         assert_eq!(s.focused_clients, vec![Some(a), Some(b)]);
         assert_eq!(s.focused_column_index(), Some(1));
+    }
+
+    #[test]
+    fn scrolling_compaction_preserves_valid_focus_before_and_after_multiple_gaps() {
+        let mut keys = slotmap::SlotMap::<ClientKey, ()>::with_key();
+        let [a, b, c, d, e, f] = std::array::from_fn(|_| keys.insert(()));
+        for (selected, expected) in [
+            (Some(0), Some(0)),
+            (Some(1), Some(1)),
+            (Some(2), Some(0)),
+            (Some(4), Some(2)),
+            (Some(6), Some(3)),
+            (Some(usize::MAX), Some(0)),
+            (None, Some(0)),
+        ] {
+            let mut state = ScrollingState::new();
+            state.columns = vec![
+                vec![a, b],
+                vec![c],
+                vec![],
+                vec![],
+                vec![d, e],
+                vec![],
+                vec![f],
+            ];
+            state.focused_clients = vec![Some(b), Some(a), None, None, Some(e)];
+            state.column_width_factors = vec![1.2, 0.8, 0.6, 0.7, 1.4, 1.1, 0.9, 1.7];
+            state.focused_column = selected;
+            for _ in 0..2 {
+                state.retain_non_empty_columns();
+                assert_eq!(state.columns, [vec![a, b], vec![c], vec![d, e], vec![f]]);
+                assert_eq!(state.focused_clients, [Some(b), Some(c), Some(e), Some(f)]);
+                assert_eq!(state.column_width_factors, [1.2, 0.8, 1.4, 0.9]);
+                assert_eq!(state.focused_column, expected);
+            }
+        }
     }
 
     #[test]

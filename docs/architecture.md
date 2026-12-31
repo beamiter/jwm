@@ -14,6 +14,24 @@ active only after successful host submission. EGL binding, damage history
 and presentation remain specific to each host. The [nested acceptance
 test](native-wayland-terminal-exit.md) covers both Xvfb and private DRI3.
 
+All three Wayland backends record real keyboard deliveries for popup
+grabs. A toolkit can open a menu on key press or on the matching release,
+as GTK does with Space and Return. Those serials share one history entry,
+one use and the original five-second deadline. Pairing ends on a focus
+change. An isolated release cannot start a grab.
+
+GTK can request a menu with the original button-down serial after a
+primary click or a quick right-click. A completed local click can open
+one direct popup on the same focused, mapped XDG toplevel within 250 ms
+of release and five seconds of press. The press and release must use
+the same button and pointer resource. The direct backend also checks
+the input device. Nested backends see a single host pointer. Changing
+focus, moving beyond four logical pixels on either axis, another press,
+or handing input to the shell cancels the click. The
+implicit pointer grab still ends on release. A completed click cannot
+start a move, resize or drag. Synthetic and remote button delivery never
+create a completed local click.
+
 ```text
 src/main.rs                 process setup (CLI, logging, locale, D-Bus)
     |
@@ -435,12 +453,19 @@ and [validation guidance](../CONTRIBUTING.md#ui-changes).
 - Session snapshots load through an explicit version-probed migration
   (`session::migrate_session_json`): version 1 parses through a tolerant
   representation whose invalid floating state is normalized rather than
-  rejected, version 2 gains an empty per-monitor order list, and the current
-  version 3 records each monitor's tiled client order as ordered
-  class/instance identities. Unknown versions fail without partial state, and
+  rejected, version 2 gains an empty per-monitor order list, and version 3
+  introduced ordered class/instance identities for each monitor. Later
+  versions through v17 add placement and window-state fields. Unknown
+  versions fail without partial state, and
   loading never rewrites the on-disk snapshot, so a crash mid-restore or a
-  downgrade always finds the previous file intact. Recorded v1/v2/v3 fixtures
-  freeze every generation before any future schema change.
+  downgrade always finds the previous file intact. Recorded v1–v4 fixtures
+  and migration tests cover older snapshots.
+  Placement accepts a match only when both sides have a unique best
+  candidate. ASCII case is ignored. A missing instance allows class-only
+  matching, while monitor order requires an exact class and instance pair.
+  When both lists exceed 16 entries, temporary indexes over borrowed
+  fields resolve both directions without scanning every pair. Smaller
+  lists use a bounded scan to avoid building indexes for a few windows.
 
 Each step should be behavior-preserving and land independently. Avoid moving a
 module and changing its behavior in the same change unless tests cover it.

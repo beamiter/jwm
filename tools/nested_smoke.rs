@@ -231,6 +231,9 @@ pub fn child_env_overrides(
         // This XWayland client can otherwise appear halfway through a
         // minimize/restore observation and change the sibling set.
         ("JWM_DESKTOP_CLOCK".to_string(), "0".to_string()),
+        // stderr already goes to this run's jwm.log. A second sink would
+        // leave files in the invoking desktop's log directory.
+        ("JWM_LOG_DIR".to_string(), String::new()),
     ];
     set.extend(private_user_env_overrides(private_runtime_dir));
     let mut remove = Vec::new();
@@ -252,7 +255,7 @@ pub fn child_env_overrides(
         NestedBackendKind::X11 => {
             // The smithay X11 backend uses DISPLAY only; a live host
             // WAYLAND_DISPLAY must not leak into the nested session.
-            remove.push("WAYLAND_DISPLAY");
+            remove.extend(["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]);
         }
         NestedBackendKind::X11rb | NestedBackendKind::Xcb => {
             // The X11 transports manage the private Xephyr display; the
@@ -265,7 +268,10 @@ pub fn child_env_overrides(
             // nested fixture to GLX so an OFF -> ON transition exercises a
             // real compositor instead of host-dependent EGL probing.
             set.push(("JWM_COMPOSITOR_API".to_string(), "glx".to_string()));
-            remove.push("WAYLAND_DISPLAY");
+            // A nested X server's missing touchpad must never trigger
+            // discovery of the host seat's physical devices via logind.
+            set.push(("JWM_X11_GESTURE_FALLBACK".to_string(), "0".to_string()));
+            remove.extend(["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]);
         }
     }
     (set, remove)
@@ -2838,7 +2844,10 @@ fn spawn_nested_client(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env("XDG_RUNTIME_DIR", &context.runtime_dir);
+        .env("XDG_RUNTIME_DIR", &context.runtime_dir)
+        // An inherited connection fd takes precedence over the private
+        // WAYLAND_DISPLAY, even for a client with an explicit backend.
+        .env_remove("WAYLAND_SOCKET");
     for (key, value) in private_user_env_overrides(&context.runtime_dir) {
         command.env(key, value);
     }
@@ -3009,6 +3018,7 @@ fn run_screenshot_step(spec: &StepSpec, context: &RunContext) -> StepReport {
         .stderr(Stdio::null())
         .env("XDG_RUNTIME_DIR", &context.runtime_dir)
         .env("WAYLAND_DISPLAY", &nested_socket)
+        .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY");
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -3795,6 +3805,7 @@ mod tests {
         let private_user_env = private_user_env_overrides(&private);
         let assert_private_user_dirs = |set: &[(String, String)]| {
             assert!(set.contains(&("JWM_DESKTOP_CLOCK".to_string(), "0".to_string())));
+            assert!(set.contains(&("JWM_LOG_DIR".to_string(), String::new())));
             for (name, value) in &private_user_env {
                 assert!(
                     set.contains(&(name.clone(), value.clone())),
@@ -3829,6 +3840,7 @@ mod tests {
         assert!(set.contains(&("JWM_BACKEND".to_string(), "wayland-x11".to_string())));
         assert_private_user_dirs(&set);
         assert!(remove.contains(&"WAYLAND_DISPLAY"));
+        assert!(remove.contains(&"WAYLAND_SOCKET"));
 
         // Each X11 transport gets its own Xephyr session and private config,
         // so the x11rb scenario cannot persist a new baseline for xcb.
@@ -3846,8 +3858,10 @@ mod tests {
             assert!(set.contains(&("JWM_BACKEND".to_string(), backend.to_string())));
             assert!(set.contains(&("DISPLAY".to_string(), ":91".to_string())));
             assert!(set.contains(&("JWM_COMPOSITOR_API".to_string(), "glx".to_string())));
+            assert!(set.contains(&("JWM_X11_GESTURE_FALLBACK".to_string(), "0".to_string())));
             assert_private_user_dirs(&set);
             assert!(remove.contains(&"WAYLAND_DISPLAY"));
+            assert!(remove.contains(&"WAYLAND_SOCKET"));
         }
     }
 

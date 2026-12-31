@@ -72,7 +72,7 @@ fn fixtures() -> Arc<[PathBuf]> {
 fn gtk_bridge() {
     let paths = fixtures();
     let count = paths.len();
-    let mut view = PhotoSearch::new(paths, Cache::new(), 1).unwrap();
+    let mut view = PhotoSearch::new(paths, Cache::new(), 1, Default::default()).unwrap();
     println!("JWM_BRIDGE {}", json!({"ready": true, "count": count}));
     for line in std::io::stdin().lock().lines() {
         let query = line.unwrap();

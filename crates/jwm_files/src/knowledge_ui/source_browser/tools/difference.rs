@@ -269,8 +269,8 @@ impl Pane {
         glib::spawn_future_local(async move {
             let _hold = hold;
             let result = gio::spawn_blocking(move || {
-                let left = preview::load(space, &left, &cancel)?;
-                let right = preview::load(space, &right, &cancel)?;
+                let left = preview::load_for_comparison(space, &left, &cancel)?;
+                let right = preview::load_for_comparison(space, &right, &cancel)?;
                 compare(&left, &right)
             })
             .await;

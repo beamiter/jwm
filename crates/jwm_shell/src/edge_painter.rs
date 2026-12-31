@@ -2787,6 +2787,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compact_dock_replaces_overflow_with_a_painted_launcher_and_cancels_old_presses() {
+        let snapshot = xbar_core::BarModel::default().snapshot();
+        let tasks = [1, 2].map(|id| crate::ipc::Task {
+            id,
+            incarnation: 1,
+            name: format!("Task {id}"),
+            class: String::new(),
+            monitor: 0,
+            is_focused: id == 1,
+            is_minimized: false,
+            is_dock: false,
+            is_desktop: false,
+            is_swallowed: false,
+        });
+        for (width, density, dark) in [(61., 0.8, false), (131., 1., true), (224., 1.25, false)] {
+            let mut tokens = ShellPalette::for_dark(dark).tokens();
+            tokens.density = density;
+            tokens.motion_ms = 0;
+            tokens.radius = 3.;
+            let mut dock = panel(BarEdge::Bottom, 0);
+            let draw = |dock: &mut Panel, count| {
+                dock.hits.clear();
+                let total = (width + 80.) * f64::from(density);
+                let mut surface =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, total.ceil() as i32, 64)
+                        .unwrap();
+                Painter {
+                    ctx: &Context::new(&surface).unwrap(),
+                    panel: dock,
+                    snapshot: &snapshot,
+                    tasks: &tasks[..count],
+                    dark,
+                    tokens: Some(tokens),
+                    agents: None,
+                }
+                .draw_with_keyboard(0., 0., total, 64., false)
+                .unwrap();
+                dock.validate_press();
+                let task = dock.hits.iter().find(|hit| hit.is_task()).unwrap();
+                let action = if count == 2 {
+                    Action::CycleTasks
+                } else {
+                    Action::Model(UserAction::OpenShellHub(ShellRoute::Applications))
+                };
+                let button = dock.hits.iter().find(|hit| hit.action == action).unwrap();
+                let [x, y, w, h] = button.rect;
+                assert!(task.rect[0] + task.rect[2] < x);
+                let (cx, cy) = (x + w / 2., y + h / 2.);
+                assert!(button.contains(cx, cy));
+                assert_eq!(
+                    dock.hits.iter().filter(|hit| hit.contains(cx, cy)).count(),
+                    1
+                );
+                let offset = cy as usize * surface.stride() as usize + cx as usize * 4;
+                let pixels = surface.data().unwrap();
+                let pixel = u32::from_ne_bytes(pixels[offset..offset + 4].try_into().unwrap());
+                assert_ne!(pixel >> 24, 0);
+                (task.rect, button.clone())
+            };
+            let (task, more) = draw(&mut dock, 2);
+            let previous = more.rect;
+            dock.pressed = Some(more);
+            let (remaining, launcher) = draw(&mut dock, 1);
+            assert_eq!((task, previous), (remaining, launcher.rect));
+            assert!(dock.pressed.is_none());
+        }
+    }
+
     fn compact_dock_frame(
         snapshot: &BarSnapshot,
         tasks: &[crate::ipc::Task],

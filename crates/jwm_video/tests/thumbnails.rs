@@ -531,6 +531,13 @@ fn two_audio_tracks_match_video_packet(codec: &str, container: &str, marker: &st
                 codec,
             ])
             .args(if stereo { &["-ac", "2"][..] } else { &[] })
+            // Preserve Opus preroll before zero. FFmpeg 4.4 otherwise
+            // shifts every copied Matroska video packet forward by 7 ms.
+            .args(if codec == "libopus" {
+                &["-avoid_negative_ts", "disabled"][..]
+            } else {
+                &[]
+            })
             .arg(&av)
             .status()
             .unwrap()
@@ -561,7 +568,11 @@ fn two_audio_tracks_match_video_packet(codec: &str, container: &str, marker: &st
     for seconds in ["0", "0.75", "1.5", "2.5"] {
         let without = decode(&video, seconds);
         let with = decode(&av, seconds);
-        assert_eq!(without, with, "video packet differed at {seconds}");
+        assert!(
+            without == with,
+            "video packet differed at {seconds}s starting at byte {:?}",
+            without.iter().zip(&with).position(|(a, b)| a != b)
+        );
         println!("{marker} two audio tracks at {seconds}s");
     }
 }

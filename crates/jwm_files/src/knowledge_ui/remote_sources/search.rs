@@ -7,6 +7,7 @@ use crate::{
     remote_ssh,
 };
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_content_ui::results::{connect_single_selection, current_row_index};
 use jwm_knowledge::store::Store;
 use std::{
     cell::{Cell, RefCell},
@@ -78,13 +79,17 @@ pub(super) fn present(source: &Rc<Session>) {
     let Some(parent) = source.window.upgrade() else {
         return;
     };
+    let (window, _) = build(source, &parent);
+    window.present();
+}
+
+fn build(source: &Rc<Session>, parent: &gtk::Window) -> (gtk::Window, Rc<SearchWindow>) {
     let window = gtk::Window::builder()
         .title("远程资料全库查询")
-        .transient_for(&parent)
-        .destroy_with_parent(true)
         .default_width(1080)
         .default_height(760)
         .build();
+    jwm_content_ui::forms::bind_transient_window(&window, parent);
     window.set_application(parent.application().as_ref());
     window.set_widget_name("jwm-knowledge-remote-search-window");
     crate::browser_chrome::style(&window);
@@ -142,6 +147,7 @@ pub(super) fn present(source: &Rc<Session>) {
     options.append(&tracked_only);
     body.append(&options);
     let status = gtk::Label::builder()
+        .accessible_role(gtk::AccessibleRole::Status)
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -235,8 +241,9 @@ pub(super) fn present(source: &Rc<Session>) {
         rendering: Cell::default(),
     });
     state.connect();
-    window.connect_destroy(move |_| state.stop());
-    window.present();
+    let shutdown = state.clone();
+    window.connect_unrealize(move |_| shutdown.stop());
+    (window, state)
 }
 
 struct SearchWindow {
@@ -287,8 +294,13 @@ impl SearchWindow {
         let weak = Rc::downgrade(self);
         self.cancel.connect_clicked(move |_| {
             if let Some(state) = weak.upgrade() {
+                let message = if state.pending.borrow().is_some() {
+                    "已取消远程查询。"
+                } else {
+                    "已取消读取远程预览。"
+                };
                 state.stop();
-                state.status.set_text("已取消远程查询。");
+                state.show_error(message);
             }
         });
         for (button, back) in [(&self.previous, true), (&self.next, false)] {
@@ -305,11 +317,15 @@ impl SearchWindow {
             });
         }
         let weak = Rc::downgrade(self);
-        self.results.connect_row_selected(move |_, row| {
-            if let Some(state) = weak.upgrade().filter(|state| !state.rendering.get())
-                && let Some(row) = row
-            {
-                state.preview_hit(row.index());
+        connect_single_selection(&self.results, move |index| {
+            let Some(state) = weak.upgrade().filter(|state| !state.rendering.get()) else {
+                return;
+            };
+            if let Some(index) = index {
+                state.preview_hit(index);
+            } else if state.selected.borrow().is_some() {
+                state.clear_selection();
+                state.preview_message("选择一个结果以预览内容。");
             }
         });
         let weak = Rc::downgrade(self);
@@ -319,28 +335,65 @@ impl SearchWindow {
             }
         });
         let weak = Rc::downgrade(self);
-        self.results.connect_row_activated(move |_, _| {
-            if let Some(state) = weak.upgrade() {
+        self.results.connect_row_activated(move |list, row| {
+            if let Some(state) = weak.upgrade()
+                && current_row_index(list, row).is_some()
+                && list.selected_row().as_ref() == Some(row)
+            {
                 state.reveal();
             }
         });
     }
 
+    fn show_error(&self, message: &str) {
+        self.status.set_text(message);
+        self.preview_message(message);
+    }
+
+    fn preview_message(&self, message: &str) {
+        self.document.show_message(message);
+        self.preview.set_visible_child_name("text");
+    }
+
+    fn begin_preview(&self) -> gio::Cancellable {
+        let cancel = gio::Cancellable::new();
+        self.preview_cancel.replace(Some(cancel.clone()));
+        jwm_content_ui::accessibility::set_busy(&self.preview, true);
+        self.cancel.set_sensitive(true);
+        self.document.show_message("正在读取远程预览…");
+        cancel
+    }
+
+    fn finish_preview(&self) -> Option<gio::Cancellable> {
+        let current = self.preview_cancel.take()?;
+        jwm_content_ui::accessibility::set_busy(&self.preview, false);
+        self.cancel.set_sensitive(self.pending.borrow().is_some());
+        Some(current)
+    }
+
     fn stop_preview(&self) {
-        if let Some(cancel) = self.preview_cancel.take() {
-            cancel.cancel();
-        }
         self.preview_epoch
             .set(self.preview_epoch.get().wrapping_add(1));
-    }
-    fn stop(&self) {
-        if let Some(cancel) = self.pending.take() {
+        if let Some(cancel) = self.finish_preview() {
             cancel.cancel();
         }
-        self.epoch.set(self.epoch.get().wrapping_add(1));
-        self.stop_preview();
-        self.cancel.set_sensitive(false);
+    }
+
+    fn finish_search(&self) -> Option<gio::Cancellable> {
+        let current = self.pending.take()?;
+        jwm_content_ui::accessibility::set_busy(&self.results, false);
+        self.cancel
+            .set_sensitive(self.preview_cancel.borrow().is_some());
         self.submit.set_sensitive(true);
+        Some(current)
+    }
+
+    fn stop(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        if let Some(cancel) = self.finish_search() {
+            cancel.cancel();
+        }
+        self.stop_preview();
     }
 
     fn start(self: &Rc<Self>) {
@@ -386,6 +439,7 @@ impl SearchWindow {
         let epoch = self.epoch.get();
         let cancel = gio::Cancellable::new();
         self.pending.replace(Some(cancel.clone()));
+        jwm_content_ui::accessibility::set_busy(&self.results, true);
         self.submit.set_sensitive(false);
         self.cancel.set_sensitive(true);
         self.status.set_text("正在查询远程资料…");
@@ -406,10 +460,8 @@ impl SearchWindow {
                         if let Some(state) =
                             weak.upgrade().filter(|state| state.epoch.get() == epoch)
                         {
-                            state.pending.take();
-                            state.submit.set_sensitive(true);
-                            state.cancel.set_sensitive(false);
-                            state.status.set_text(&format!("无法读取远程来源。{error}"));
+                            state.finish_search();
+                            state.show_error(&format!("无法读取远程来源。{error}"));
                         }
                         return;
                     }
@@ -417,10 +469,8 @@ impl SearchWindow {
                         if let Some(state) =
                             weak.upgrade().filter(|state| state.epoch.get() == epoch)
                         {
-                            state.pending.take();
-                            state.submit.set_sensitive(true);
-                            state.cancel.set_sensitive(false);
-                            state.status.set_text("无法读取已保存的远程来源。");
+                            state.finish_search();
+                            state.show_error("无法读取已保存的远程来源。");
                         }
                         return;
                     }
@@ -443,23 +493,27 @@ impl SearchWindow {
             let Some(state) = weak.upgrade().filter(|state| state.epoch.get() == epoch) else {
                 return;
             };
-            state.pending.take();
-            state.submit.set_sensitive(true);
-            state.cancel.set_sensitive(false);
+            state.finish_search();
             match result {
                 Ok(outcome) => {
                     state.outcome.replace(outcome);
                     state.render();
                 }
-                Err(error) => state.status.set_text(&error),
+                Err(error) => state.show_error(&error),
             }
         });
     }
 
-    fn render(self: &Rc<Self>) {
+    fn clear_selection(&self) {
         self.stop_preview();
         self.selected.take();
         self.open.set_sensitive(false);
+        self.title.set_text("");
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+    }
+
+    fn render(self: &Rc<Self>) {
+        self.clear_selection();
         self.rendering.set(true);
         super::super::clear_rows(&self.results);
         let result = self.outcome.borrow();
@@ -542,12 +596,11 @@ impl SearchWindow {
         if let Some(row) = self.results.row_at_index(0) {
             self.results.select_row(Some(&row));
         } else {
-            self.document.show(
-                "没有符合条件的远程资料。",
-                "没有符合条件的远程资料。",
-                super::reports::Format::Plain,
-            );
-            self.preview.set_visible_child_name("text");
+            self.preview_message(if self.pending.borrow().is_some() {
+                "正在查询远程资料…"
+            } else {
+                "没有符合条件的远程资料。"
+            });
         }
     }
 
@@ -570,24 +623,23 @@ impl SearchWindow {
         });
         self.picture.set_paintable(None::<&gdk::Paintable>);
         self.preview.set_visible_child_name("text");
-        let path = target_path(&hit.target);
+        let path = hit.target.path();
         let format = crate::preview_ui::image_format(path);
         if !is_content_path(path) && format.is_none() {
-            self.document.show(
-                "选择「在来源目录中查看」可打开此资料的预览或播放器。",
-                "选择「在来源目录中查看」可打开此资料的预览或播放器。",
-                super::reports::Format::Plain,
-            );
+            self.document
+                .show_message("选择「在来源目录中查看」可打开此资料的预览或播放器。");
             return;
         }
-        self.document.show(
-            "正在读取远程预览…",
-            "正在读取远程预览…",
-            super::reports::Format::Plain,
-        );
+        if format.is_some()
+            && hit
+                .bytes
+                .is_some_and(|size| size > jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT as u64)
+        {
+            self.document.show_message("图片超过远程预览大小上限。");
+            return;
+        }
         let epoch = self.preview_epoch.get();
-        let cancel = gio::Cancellable::new();
-        self.preview_cancel.replace(Some(cancel.clone()));
+        let cancel = self.begin_preview();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let limit = if format.is_some() {
@@ -613,7 +665,7 @@ impl SearchWindow {
             else {
                 return;
             };
-            state.preview_cancel.take();
+            state.finish_preview();
             match result {
                 Ok((Content::Image(image), _)) => {
                     let texture = gdk::MemoryTexture::new(
@@ -626,27 +678,13 @@ impl SearchWindow {
                     state.picture.set_paintable(Some(&texture));
                     state.preview.set_visible_child_name("image");
                 }
-                Ok((Content::Text(text), passage)) => {
-                    let format = match target_path(&hit.target)
-                        .extension()
-                        .and_then(OsStr::to_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "md" | "markdown" => super::reports::Format::Markdown,
-                        "htm" | "html" => super::reports::Format::Html,
-                        "txt" => super::reports::Format::Plain,
-                        _ => super::reports::Format::Code,
-                    };
-                    state.document.show(&text.text, &text.text, format);
+                Ok((Content::Text { document, .. }, passage)) => {
+                    state.document.show_document(document);
                     if let Some(passage) = passage {
                         state.document.reveal_passage(passage);
                     }
                 }
-                Err(error) => state
-                    .document
-                    .show(&error, &error, super::reports::Format::Plain),
+                Err(error) => state.document.show_message(&error),
             }
         });
     }
@@ -799,7 +837,7 @@ async fn scan_with_limit(
                 {
                     continue;
                 }
-                let path = target_path(&target);
+                let path = target.path();
                 if all_git
                     && !tracked
                     && super::super::source_browser::catalog::FileCategory::of_path(path).is_none()
@@ -808,7 +846,7 @@ async fn scan_with_limit(
                 }
                 if !tracked
                     && path
-                        .strip_prefix(target_path(&root))
+                        .strip_prefix(root.path())
                         .ok()
                         .and_then(Path::parent)
                         .is_some_and(|parent| {
@@ -826,7 +864,7 @@ async fn scan_with_limit(
                     continue;
                 }
                 let relative = path
-                    .strip_prefix(target_path(&root))
+                    .strip_prefix(root.path())
                     .unwrap_or(path)
                     .to_string_lossy()
                     .into_owned();
@@ -944,12 +982,6 @@ pub(in crate::knowledge_ui) fn fold(text: &str, case_sensitive: bool) -> String 
         text.to_lowercase()
     }
 }
-fn target_path(location: &RemoteLocation) -> &Path {
-    match location {
-        RemoteLocation::Sftp { path, .. } => path,
-        RemoteLocation::Docker(location) => &location.path,
-    }
-}
 pub(in crate::knowledge_ui) fn kind_matches(kind: &str, path: &Path) -> bool {
     if kind == "all" {
         return true;
@@ -1002,6 +1034,113 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    #[ignore = "isolated XDG and GTK display"]
+    fn native_empty_remote_search_and_oversized_preview_release_actions() {
+        use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
+        use std::path::PathBuf;
+
+        gtk::init().unwrap();
+        let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG data"));
+        assert!(data.starts_with(std::env::temp_dir()));
+        let space = Store::from_environment()
+            .unwrap()
+            .create_space("Offline search")
+            .unwrap();
+        let owner = gtk::ApplicationWindow::builder().build();
+        let source = super::super::create_session(Weak::new(), &owner, space, owner.upcast_ref());
+        owner.set_child(Some(&source.page_widget));
+        owner.present();
+        let (window, state) = build(&source, owner.upcast_ref());
+        window.present();
+        wait(|| window.is_mapped(), "remote search mapped");
+
+        // No saved roots. Both the cancelled request and its replacement
+        // end locally, irrespective of the desktop's GIO configuration.
+        state.scope.set_active_id(Some("all"));
+        state.start();
+        assert_busy(&state.results, true);
+        let first = state.pending.borrow().clone().unwrap();
+        state.cancel.emit_clicked();
+        assert!(first.is_cancelled());
+        assert_busy(&state.results, false);
+        assert!(state.submit.is_sensitive());
+        state.start();
+        wait(
+            || state.pending.borrow().is_none(),
+            "empty search completed",
+        );
+        assert_busy(&state.results, false);
+        assert!(!state.cancel.is_sensitive());
+        assert!(state.document.comparison_text().is_none());
+
+        let root = parse_root("sftp://example.invalid/fixtures").unwrap();
+        state.outcome.borrow_mut().hits.push(Hit {
+            target: root.child(OsStr::new("large.png")).unwrap(),
+            root,
+            name: "large.png".into(),
+            relative: "large.png".into(),
+            detail: String::new(),
+            passage: None,
+            modified: None,
+            rank: 0,
+            bytes: Some(jwm_file_core::IMAGE_PREVIEW_BYTE_LIMIT as u64 + 1),
+            git_tracked: false,
+        });
+        state.render();
+        let preview = find::<gtk::TextView>(
+            state.document.widget().upcast_ref(),
+            "jwm-knowledge-remote-search-preview-text",
+        )
+        .unwrap();
+        let buffer = preview.buffer();
+        assert!(
+            buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .contains("上限")
+        );
+        assert!(state.preview_cancel.borrow().is_none());
+        assert!(state.document.comparison_text().is_none());
+        assert!(state.open.is_sensitive());
+        let row = state.results.selected_row().unwrap();
+        let reading = state.begin_preview();
+        assert_busy(&state.preview, true);
+        state.results.unselect_all();
+        assert!(state.results.selected_row().is_none());
+        assert!(state.selected.borrow().is_none());
+        assert!(!state.open.is_sensitive());
+        assert!(reading.is_cancelled());
+        assert_busy(&state.preview, false);
+        assert!(!state.cancel.is_sensitive());
+        assert!(state.title.text().is_empty());
+        assert!(state.document.comparison_text().is_none());
+        // A delayed signal can still refer to a live but unselected row.
+        state.results.emit_by_name::<()>("row-selected", &[&row]);
+        assert!(!state.open.is_sensitive());
+        state.results.select_row(Some(&row));
+        assert!(state.open.is_sensitive());
+        let cancelled = state.begin_preview();
+        assert_busy(&state.preview, true);
+        assert!(state.cancel.is_sensitive());
+        state.cancel.emit_clicked();
+        assert!(cancelled.is_cancelled());
+        assert_busy(&state.preview, false);
+        assert!(state.status.text().contains("已取消读取远程预览"));
+        assert!(!state.cancel.is_sensitive());
+        state.outcome.replace(Outcome::default());
+        state.render();
+        assert!(state.title.text().is_empty());
+        assert!(!state.open.is_sensitive());
+        let closing = state.begin_preview();
+        owner.destroy();
+        wait(
+            || closing.is_cancelled(),
+            "closing the owner cancels a retained preview",
+        );
+        assert!(window.transient_for().is_none());
+        assert_busy(&state.preview, false);
     }
 
     fn wait(check: impl Fn() -> bool, message: &str) {

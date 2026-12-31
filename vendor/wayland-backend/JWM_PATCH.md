@@ -1,4 +1,4 @@
-# Local filtered-global lifecycle fix
+# Local Wayland server lifecycle fixes
 
 Base: official crates.io `wayland-backend` 0.3.17, MIT (`LICENSE.txt`).
 The downloaded `.crate` SHA-256 is
@@ -73,3 +73,17 @@ events now return InvalidId when the client lookup fails, releasing any
 array arguments already converted. Live objects still require matching
 clients and interfaces. The remote virtual KMS test closes a focused text
 client and its input method together, then checks for a normal JWM exit.
+
+## Connected clients on compositor shutdown
+
+The system backend's `with_all_clients` now walks the circular list from the
+first client and stops at its fixed sentinel. Previously the loop advanced
+its own termination marker and passed the sentinel to `wl_client_from_link`.
+The callback still runs under the backend lock.
+
+JWM's nested compositors collect the client IDs, then disconnect them after
+the visitor returns, while EGL is still bound. This lets Mesa release live
+`wl_drm` buffers before renderer teardown. The Wayland display itself must
+remain alive through EGL unbinding. The root test
+`nested_shutdown_retires_only_its_clients_while_the_display_is_live` covers
+zero, one and several clients on a display beside an independent display.

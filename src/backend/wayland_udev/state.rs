@@ -65,8 +65,8 @@ impl IdleFrameCallbacks {
     }
 }
 
-fn popup_key_delivery_candidate(known: bool, forwarded: bool, pressed: bool, locked: bool) -> bool {
-    known && forwarded && pressed && !locked
+fn popup_key_delivery_candidate(known: bool, forwarded: bool, locked: bool) -> bool {
+    known && forwarded && !locked
 }
 
 fn popup_chain_serial_authorized(
@@ -84,7 +84,21 @@ fn popup_input_authorized(continuation: bool, pointer: bool, touch: bool, keyboa
 // A serial is authority only for a recent key actually forwarded to this client.
 // A live nested popup chain has its own, separately bounded grab lifetime.
 struct RecentPopupKeys<C> {
-    entries: std::collections::VecDeque<(u32, C, Instant)>,
+    entries: std::collections::VecDeque<PopupKeyPress<C>>,
+}
+
+struct PopupKeyPress<C> {
+    serial: u32,
+    client: C,
+    at: Instant,
+    release: PopupKeyRelease,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PopupKeyRelease {
+    Pending { keycode: u32 },
+    Delivered { serial: u32 },
+    Cancelled,
 }
 
 impl<C> Default for RecentPopupKeys<C> {
@@ -99,23 +113,61 @@ impl<C: PartialEq> RecentPopupKeys<C> {
     const MAX_ENTRIES: usize = 16;
     const MAX_AGE: Duration = Duration::from_secs(5);
 
-    fn record(&mut self, serial: u32, client: C, now: Instant) {
-        self.entries
-            .retain(|(_, _, at)| now.saturating_duration_since(*at) <= Self::MAX_AGE);
+    // GTK can open a menu on key-up. Either serial consumes the same press
+    // exactly once, with the original deadline and no extra history slot.
+    fn observe(
+        &mut self,
+        keycode: u32,
+        pressed: bool,
+        serial: u32,
+        client: Option<C>,
+        now: Instant,
+    ) {
+        self.expire(now);
+        if let Some(press) = self
+            .entries
+            .iter_mut()
+            .find(|press| press.release == PopupKeyRelease::Pending { keycode })
+        {
+            press.release = if !pressed && client.as_ref() == Some(&press.client) {
+                PopupKeyRelease::Delivered { serial }
+            } else {
+                PopupKeyRelease::Cancelled
+            };
+        }
+        if !pressed {
+            return;
+        }
+        let Some(client) = client else { return };
         while self.entries.len() >= Self::MAX_ENTRIES {
             self.entries.pop_front();
         }
-        self.entries.push_back((serial, client, now));
+        self.entries.push_back(PopupKeyPress {
+            serial,
+            client,
+            at: now,
+            release: PopupKeyRelease::Pending { keycode },
+        });
+    }
+
+    fn focus_changed(&mut self) {
+        for press in &mut self.entries {
+            press.release = PopupKeyRelease::Cancelled;
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.entries
+            .retain(|press| now.saturating_duration_since(press.at) <= Self::MAX_AGE);
     }
 
     fn consume(&mut self, serial: u32, client: &C, now: Instant) -> bool {
-        self.entries
-            .retain(|(_, _, at)| now.saturating_duration_since(*at) <= Self::MAX_AGE);
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|(s, c, _)| *s == serial && c == client)
-        else {
+        self.expire(now);
+        let Some(index) = self.entries.iter().position(|press| {
+            &press.client == client
+                && (press.serial == serial
+                    || press.release == PopupKeyRelease::Delivered { serial })
+        }) else {
             return false;
         };
         self.entries.remove(index);
@@ -659,12 +711,14 @@ pub struct JwmWaylandState {
     popup_manager: PopupManager,
     active_popup_grab: Option<PopupGrab<Self>>,
     recent_popup_keys: RecentPopupKeys<ClientId>,
+    popup_click: Option<popup_click::PopupClick>,
 
     pub im_popups: Vec<ImPopupSurface>,
     pub(crate) ime_pointer_regions: Mutex<Vec<super::ime::ImePointerRegion>>,
     pub(crate) ime_pressed_buttons: HashSet<u32>,
     virtual_keyboards:
         HashMap<smithay::wayland::virtual_keyboard::VirtualKeyboardDevice, VirtualKeyboardDelivery>,
+    ime_keys: HashMap<u32, virtual_keyboard::ImeKey>,
     pub im_client_id: Option<ObjectId>,
     /// Input method popups have no xdg app ID. Cache the peer's executable
     /// basename once per connection for compositor class rules.
@@ -903,6 +957,7 @@ impl JwmWaylandState {
             return;
         }
         if !mapped {
+            self.cancel_unmapped_click(win);
             self.forget_x11_focus(win);
         }
         if self.mapped_windows.contains(&win) != mapped
@@ -1031,6 +1086,7 @@ impl JwmWaylandState {
     }
 
     fn take_window_mapping(&mut self, win: WindowId) -> bool {
+        self.cancel_unmapped_click(win);
         // Invalidate before mutation: per-window commit counters may reset on
         // unmap, so checking only current mapped state cannot detect an ABA.
         self.invalidate_presentation_generation();
@@ -2009,6 +2065,7 @@ impl SessionLockHandler for JwmWaylandState {
             self.pending_pointer_dispatch = None;
         }
         crate::backend::wayland_udev::image_copy_capture::stop_all_toplevel_capture_sessions(self);
+        self.ime_keys.clear();
         self.session_lock_epoch = self.session_lock_epoch.wrapping_add(1);
         self.revoke_unlocked_input();
         self.discard_locked_wm_input();
@@ -2105,6 +2162,7 @@ impl JwmWaylandState {
         let mode = crate::backend::scroll::ScrollMode::Locked(self.session_lock_epoch);
         crate::backend::wayland_scroll::set_mode(self, mode);
         self.recent_popup_keys.entries.clear();
+        self.cancel_popup_click();
         if let Some(mut grab) = self.active_popup_grab.take() {
             grab.ungrab(PopupUngrabStrategy::All);
         }
@@ -2333,6 +2391,8 @@ impl JwmWaylandState {
     #[cfg(feature = "backend-wayland-udev")]
     pub(crate) fn reset_vt_keyboard_delivery(&mut self, physical_released: bool) {
         self.recent_popup_keys.entries.clear();
+        self.cancel_popup_click();
+        self.ime_keys.clear();
         let mut virtual_held = false;
         for delivery in self.virtual_keyboards.values_mut() {
             virtual_held |= delivery.has_held();
@@ -2554,14 +2614,23 @@ impl JwmWaylandState {
         ) -> smithay::input::keyboard::FilterResult<()>,
     {
         use smithay::input::keyboard::FilterResult;
+        self.cancel_popup_click();
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let known_delivery = !keyboard.is_grabbed()
-            || self
-                .active_popup_grab
-                .as_ref()
-                .is_some_and(|grab| keyboard.has_grab(grab.serial()));
+        // The default handler and our popup grab deliver to current_focus.
+        // Check both sides of the filter since it can change grabs.
+        let known_grab = |state: &Self| {
+            !keyboard.is_grabbed()
+                || state
+                    .active_popup_grab
+                    .as_ref()
+                    .is_some_and(|grab| keyboard.has_grab(grab.serial()))
+        };
+        let known_delivery = known_grab(self);
+        let ime_modifiers =
+            (!known_delivery || !self.ime_keys.is_empty()).then(|| keyboard.modifier_state());
+        let mut duplicate_release = None;
         let mut forwarded = false;
         keyboard.input(
             self,
@@ -2572,35 +2641,50 @@ impl JwmWaylandState {
             |state, mods, key| {
                 let result = filter(state, mods, key);
                 forwarded = matches!(result, FilterResult::Forward);
-                result
+                if forwarded
+                    && let Some(previous) = ime_modifiers
+                    && state.track_ime_key(
+                        &keyboard,
+                        keycode.into(),
+                        key_state,
+                        time,
+                        (previous.serialized.depressed, mods.serialized.depressed),
+                    )
+                {
+                    duplicate_release = Some(previous != *mods);
+                    forwarded = false;
+                    FilterResult::Intercept(())
+                } else {
+                    result
+                }
             },
         );
-        if !popup_key_delivery_candidate(
-            known_delivery,
+        if let Some(modifiers_changed) = duplicate_release {
+            keyboard.retire_forwarded_keys(&[keycode]);
+            if modifiers_changed {
+                keyboard.advertise_modifier_state(self);
+            }
+        }
+        let recipient = if popup_key_delivery_candidate(
+            known_delivery && known_grab(self),
             forwarded,
-            key_state == smithay::backend::input::KeyState::Pressed,
             self.session_locked,
         ) {
-            return;
-        }
-        // Only the default handler and our PopupKeyboardGrab are known to
-        // forward to current_focus. A third-party grab is not delivery proof.
-        if keyboard.is_grabbed()
-            && !self
-                .active_popup_grab
-                .as_ref()
-                .is_some_and(|grab| keyboard.has_grab(grab.serial()))
-        {
-            return;
-        }
-        let Some(focus) = keyboard.current_focus() else {
-            return;
+            keyboard
+                .current_focus()
+                .and_then(|focus| focus.client())
+                .filter(|client| keyboard.client_keyboards(client).next().is_some())
+                .map(|client| client.id())
+        } else {
+            None
         };
-        let Some(client) = focus.client() else { return };
-        if keyboard.client_keyboards(&client).next().is_some() {
-            self.recent_popup_keys
-                .record(serial.into(), client.id(), Instant::now());
-        }
+        self.recent_popup_keys.observe(
+            u32::from(keycode),
+            key_state == smithay::backend::input::KeyState::Pressed,
+            serial.into(),
+            recipient,
+            Instant::now(),
+        );
     }
 
     /// Return true when the lock owns this key. All backends take this path
@@ -3474,6 +3558,7 @@ impl XwmHandler for JwmWaylandState {
         if self.x11_wm.as_ref().is_none_or(|wm| wm.id() != xwm) {
             return;
         }
+        self.cancel_xwayland_transfers();
         #[cfg(feature = "backend-wayland-udev")]
         self.x11_feedback.take();
         if let Some(environment) = self.x11_environment.take() {
@@ -4123,6 +4208,12 @@ impl JwmWaylandState {
 }
 
 impl JwmWaylandState {
+    pub(crate) fn cancel_xwayland_transfers(&mut self) {
+        if let Some(wm) = self.x11_wm.as_mut() {
+            wm.cancel_selection_transfers(&self.loop_handle);
+        }
+    }
+
     pub fn record_protocol_bind(&mut self, protocol: &'static str) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4147,6 +4238,7 @@ impl JwmWaylandState {
         environment: &crate::child_environment::ChildEnvironment,
         display: String,
     ) {
+        self.cancel_xwayland_transfers();
         self.x11_wm = Some(wm);
         self.x11_environment = Some(environment.clone());
         if let Err(error) = self.replay_xwm_desktop() {
@@ -4743,11 +4835,13 @@ impl JwmWaylandState {
                 popup_manager: PopupManager::default(),
                 active_popup_grab: None,
                 recent_popup_keys: RecentPopupKeys::default(),
+                popup_click: None,
 
                 im_popups: Vec::new(),
                 ime_pointer_regions: Mutex::new(Vec::new()),
                 ime_pressed_buttons: HashSet::new(),
                 virtual_keyboards: HashMap::new(),
+                ime_keys: HashMap::new(),
                 im_client_id: None,
                 #[cfg(feature = "backend-wayland-udev")]
                 im_popup_class: String::new(),
@@ -5007,6 +5101,7 @@ impl JwmWaylandState {
             })
             .collect();
         if next != self.monitor_shades {
+            self.cancel_popup_click();
             self.monitor_shades = next;
             self.invalidate_presentation_generation();
         }
@@ -5096,7 +5191,7 @@ impl JwmWaylandState {
             .any(|shade| shade.overlaps(output))
     }
 
-    #[cfg(feature = "backend-wayland-udev")]
+    #[cfg(any(feature = "backend-wayland-udev", feature = "backend-wayland-nested"))]
     pub(crate) fn any_output_locked(&self) -> bool {
         self.session_locked || !self.monitor_shades.is_empty()
     }
@@ -6034,6 +6129,18 @@ impl CompositorHandler for JwmWaylandState {
             self, parent,
         );
     }
+    fn subsurface_removed(&mut self, surface: &WlSurface) {
+        // Releasing just the role immediately unmaps a child. Neither the
+        // wl_surface nor the parent needs to send any further requests.
+        if smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
+            s.view().is_some()
+        })
+        .unwrap_or(false)
+        {
+            self.needs_redraw = true;
+        }
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         crate::backend::wayland_udev::remote_pointer::surface_committed(self, surface);
         crate::backend::wayland_udev::remote_popup::surface_committed(self, surface);
@@ -6078,12 +6185,15 @@ impl CompositorHandler for JwmWaylandState {
             None,
         }
 
-        let (buf_state, has_damage, has_buffer_delta, idle_callback) =
+        let (buf_state, has_damage, geometry_changed, idle_callback) =
             with_states(surface, |states| {
                 let mut cached = states.cached_state.get::<SurfaceAttributes>();
                 let current = cached.current();
                 let has_damage = !current.damage.is_empty();
-                let has_buffer_delta = current.buffer_delta.is_some();
+                // Positions and stacking latch with the parent even when
+                // children commit their own buffers independently.
+                let geometry_changed =
+                    current.buffer_delta.is_some() || states.subsurface_layout_changed;
                 if let Some(delta) = current.buffer_delta
                     && let Some(data) = states
                         .data_map
@@ -6099,11 +6209,11 @@ impl CompositorHandler for JwmWaylandState {
                 (
                     buf_state,
                     has_damage,
-                    has_buffer_delta,
+                    geometry_changed,
                     if self.idle_frame_callbacks.enabled
                         && matches!(buf_state, BufferState::None)
                         && !has_damage
-                        && !has_buffer_delta
+                        && !geometry_changed
                     {
                         current.frame_callbacks.last().map(Resource::downgrade)
                     } else {
@@ -6164,7 +6274,7 @@ impl CompositorHandler for JwmWaylandState {
         // deciding whether this can skip a desktop redraw. A second root,
         // a child, an offset, or any other damage forces the normal path.
         let scanout_repaint = matches!(buf_state, BufferState::NewBuffer)
-            && !has_buffer_delta
+            && !geometry_changed
             && win.is_some_and(|window| {
                 self.scanout_hint == Some(window.raw())
                     && self.scanout_repaint.is_none_or(|pending| pending == window)
@@ -6275,7 +6385,7 @@ impl CompositorHandler for JwmWaylandState {
         // Rendering changes without a buffer attach (damage, buffer offset, etc).
         if scanout_repaint {
             self.scanout_repaint = win;
-        } else if !matches!(buf_state, BufferState::None) || has_damage || has_buffer_delta {
+        } else if !matches!(buf_state, BufferState::None) || has_damage || geometry_changed {
             self.needs_redraw = true;
         }
         if let Some(last) = idle_callback
@@ -6442,6 +6552,9 @@ impl SeatHandler for JwmWaylandState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Self::KeyboardFocus>) {
+        self.ime_keys.clear();
+        self.recent_popup_keys.focus_changed();
+        self.cancel_popup_click();
         self.pending_x11_keyboard_focus = None;
         let owner = focused.and_then(|surface| self.surface_to_window.get(&surface.id()).copied());
         self.sync_x11_keyboard_focus(owner);
@@ -6892,8 +7005,8 @@ impl JwmWaylandState {
                 let _permit = permit;
                 if let Some(payload) = read() {
                     enqueue_clipboard_copy(&mut captured.lock_safe(), generation, payload);
-                    // The DRM loop can sleep with a static desktop. Wake the
-                    // handler after publication. Nested hosts poll on dispatch.
+                    // Wake the handler after publication. Nested hosts
+                    // and the DRM loop can skip idle maintenance.
                     if !notifier.is_some_and(|notifier| notifier.is_healthy() && notifier.notify())
                     {
                         let _ = wake.send(());
@@ -7368,6 +7481,10 @@ impl XdgShellHandler for JwmWaylandState {
         let pointer = seat.get_pointer();
         let touch = seat.get_touch();
         let keyboard = seat.get_keyboard();
+        // Consume the local click on a press-time grab too, so a toolkit
+        // cannot use the release to start a second popup after dismissing it.
+        let click =
+            parent.as_ref() == Some(&root) && self.take_popup_click(&root, serial, Instant::now());
         let pointer_input = pointer.as_ref().is_some_and(|pointer| {
             pointer.has_grab(serial)
                 && pointer.client_pointers(&client).next().is_some()
@@ -7387,7 +7504,12 @@ impl XdgShellHandler for JwmWaylandState {
         let keyboard_input =
             self.recent_popup_keys
                 .consume(serial.into(), &client.id(), Instant::now());
-        if !popup_input_authorized(continuation, pointer_input, touch_input, keyboard_input) {
+        if !popup_input_authorized(
+            continuation,
+            pointer_input || click,
+            touch_input,
+            keyboard_input,
+        ) {
             surface.send_popup_done();
             return;
         }
@@ -8761,6 +8883,10 @@ mod clipboard_io_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "subsurface_tests.rs"]
+mod subsurface_tests;
 
 #[cfg(test)]
 mod protocol_hardening_tests {
@@ -12108,7 +12234,7 @@ mod popup_input_authority_tests {
     fn only_the_delivered_client_can_consume_a_key_serial() {
         let now = Instant::now();
         let mut keys = RecentPopupKeys::default();
-        keys.record(7, 1u8, now);
+        keys.observe(65, true, 7, Some(1u8), now);
         assert!(!keys.consume(7, &2, now));
         assert!(!keys.consume(8, &1, now));
         assert!(keys.consume(7, &1, now));
@@ -12118,7 +12244,7 @@ mod popup_input_authority_tests {
     fn a_key_serial_cannot_reopen_an_ended_popup_chain() {
         let now = Instant::now();
         let mut keys = RecentPopupKeys::default();
-        keys.record(7, 1u8, now);
+        keys.observe(65, true, 7, Some(1u8), now);
         assert!(keys.consume(7, &1, now));
         assert!(!keys.consume(7, &1, now));
         assert!(!popup_input_authorized(false, false, false, false));
@@ -12128,14 +12254,14 @@ mod popup_input_authority_tests {
     fn stale_and_capacity_evicted_serials_are_not_authority() {
         let now = Instant::now();
         let mut keys = RecentPopupKeys::default();
-        keys.record(7, 1u8, now);
+        keys.observe(65, true, 7, Some(1u8), now);
         assert!(!keys.consume(
             7,
             &1,
             now + RecentPopupKeys::<u8>::MAX_AGE + Duration::from_nanos(1)
         ));
         for serial in 0..=16 {
-            keys.record(serial, 1, now);
+            keys.observe(65, true, serial, Some(1), now);
         }
         assert_eq!(keys.entries.len(), 16);
         assert!(!keys.consume(0, &1, now));
@@ -12144,17 +12270,74 @@ mod popup_input_authority_tests {
 
     #[test]
     fn intercepted_absorbed_release_locked_or_unknown_grab_cannot_authorize() {
-        assert!(popup_key_delivery_candidate(true, true, true, false));
-        for (known, forwarded, pressed, locked) in [
-            (false, true, true, false),
-            (true, false, true, false),
-            (true, true, false, false),
-            (true, true, true, true),
+        assert!(popup_key_delivery_candidate(true, true, false));
+        for (known, forwarded, locked) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
         ] {
-            assert!(!popup_key_delivery_candidate(
-                known, forwarded, pressed, locked
-            ));
+            assert!(!popup_key_delivery_candidate(known, forwarded, locked));
         }
+        let mut keys = RecentPopupKeys::default();
+        let now = Instant::now();
+        keys.observe(65, false, 7, Some(1), now);
+        assert!(!keys.consume(7, &1, now));
+    }
+
+    #[test]
+    fn gtk_key_up_and_key_down_consume_one_delivery_in_either_order() {
+        for (first, other) in [(16, 17), (17, 16)] {
+            let now = Instant::now();
+            let mut keys = RecentPopupKeys::default();
+            keys.observe(65, true, 16, Some(1), now);
+            keys.observe(65, false, 17, Some(1), now);
+            assert_eq!(keys.entries.len(), 1);
+            assert!(!keys.consume(first, &2, now));
+            assert!(keys.consume(first, &1, now));
+            assert!(!keys.consume(other, &1, now));
+            assert!(!keys.consume(first, &1, now));
+        }
+        let now = Instant::now();
+        let mut keys = RecentPopupKeys::default();
+        keys.observe(65, true, 16, Some(1), now);
+        assert!(keys.consume(16, &1, now));
+        keys.observe(65, false, 17, Some(1), now);
+        assert!(!keys.consume(17, &1, now));
+    }
+
+    #[test]
+    fn popup_release_requires_the_same_key_client_and_continuous_focus() {
+        let now = Instant::now();
+        for recipient in [None, Some(2)] {
+            let mut keys = RecentPopupKeys::default();
+            keys.observe(65, true, 16, Some(1), now);
+            keys.observe(65, false, 17, recipient, now);
+            assert!(!keys.consume(17, &1, now));
+            assert!(!keys.consume(17, &2, now));
+            keys.observe(65, false, 18, Some(1), now);
+            assert!(!keys.consume(18, &1, now));
+        }
+        let mut keys = RecentPopupKeys::default();
+        keys.observe(65, true, 16, Some(1), now);
+        keys.observe(36, false, 17, Some(1), now);
+        assert!(!keys.consume(17, &1, now));
+        keys.focus_changed();
+        keys.observe(65, false, 18, Some(1), now);
+        assert!(!keys.consume(18, &1, now));
+        keys.observe(36, true, 19, Some(1), now);
+        keys.observe(36, false, 20, Some(1), now);
+        keys.focus_changed();
+        assert!(!keys.consume(20, &1, now));
+    }
+
+    #[test]
+    fn popup_release_cannot_extend_the_original_deadline() {
+        let now = Instant::now();
+        let expires = now + RecentPopupKeys::<u8>::MAX_AGE;
+        let mut keys = RecentPopupKeys::default();
+        keys.observe(65, true, 16, Some(1u8), now);
+        keys.observe(65, false, 17, Some(1u8), expires);
+        assert!(!keys.consume(17, &1, expires + Duration::from_nanos(1)));
     }
 
     #[test]
@@ -12195,6 +12378,9 @@ mod popup_input_authority_tests {
         assert!(!popup_chain_serial_authorized(true, Some(8), 7));
     }
 }
+
+#[path = "popup_click.rs"]
+mod popup_click;
 
 #[path = "virtual_keyboard.rs"]
 mod virtual_keyboard;

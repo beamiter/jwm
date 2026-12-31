@@ -328,6 +328,27 @@ fn nonempty_label(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+fn system_field<'a>(system: &'a Value, name: &str) -> Option<&'a str> {
+    system
+        .get(name)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+}
+
+/// Keep GL_RENDERER and GL_VERSION together. A host can have several GPUs
+/// or use software rendering even when a hardware driver is loaded.
+fn renderer_identity(system: &Value) -> Option<(String, String)> {
+    let gpu = system_field(system, "gpu");
+    let driver = system_field(system, "driver");
+    (gpu.is_some() || driver.is_some()).then(|| {
+        (
+            gpu.unwrap_or("unknown").to_owned(),
+            driver.unwrap_or("unknown").to_owned(),
+        )
+    })
+}
+
 fn cpu_model() -> String {
     read_host_label(Path::new("/proc/cpuinfo"))
         .ok()
@@ -420,12 +441,24 @@ fn screen_extent(monitors: &[Value]) -> Option<String> {
     Some(format!("{width}x{height}"))
 }
 
-/// Renderer API from an explicit configuration choice. `auto` resolves at
-/// runtime and is deliberately not trusted as a label.
-fn renderer_api_from_config(backend: &str) -> Option<String> {
-    let choice = backend.parse::<jwm::application::BackendChoice>().ok()?;
-    let path = jwm::application::config_path(choice);
-    renderer_api_from_config_path(&path)
+/// Only X11 uses `behavior.compositor_api`. Both nested backends create a
+/// GLES renderer even when they offer no desktop compositor metrics. Keep
+/// the label versionless when the session does not report a GLES version.
+fn renderer_api_fallback(backend: &str, status: &Value) -> Option<String> {
+    use jwm::application::BackendChoice;
+
+    let choice = backend.parse::<BackendChoice>().ok()?;
+    match choice {
+        BackendChoice::WaylandWinit | BackendChoice::WaylandX11 => Some("egl/gles".to_owned()),
+        // The direct backend reports its active renderer in get_metrics.
+        BackendChoice::WaylandUdev => None,
+        BackendChoice::X11rb | BackendChoice::Xcb => {
+            if status.get("compositor_active").and_then(Value::as_bool) == Some(false) {
+                return Some("inactive".to_owned());
+            }
+            renderer_api_from_config_path(&jwm::application::config_path(choice))
+        }
+    }
 }
 
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -716,8 +749,7 @@ fn record_baseline(
     scenarios.insert("idle".into(), idle_result);
 
     // -- compositor-backed scenarios ---------------------------------------
-    let mut gpu = "unknown".to_string();
-    let mut driver = "unknown".to_string();
+    let mut renderer = None;
     let mut resolution = "unknown".to_string();
     let mut renderer_api = "unknown".to_string();
 
@@ -727,14 +759,25 @@ fn record_baseline(
     let measured = match compositor_metrics(&status, session.query("get_metrics")) {
         Err(reason) => Err(reason),
         Ok(before) => {
+            if let Some(system) = before.get("system") {
+                renderer = renderer_identity(system);
+                if let Some(extent) = system_field(system, "resolution") {
+                    resolution = extent.to_owned();
+                }
+            }
             renderer_api = before
                 .get("renderer_api")
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty())
                 .unwrap_or("unknown")
                 .to_string();
+            let workload = if options.waterlily_workload {
+                "WaterLily"
+            } else {
+                "ambient"
+            };
             eprintln!(
-                "perf record: benchmarking {} frames (warmup {}) at ambient workload",
+                "perf record: requesting {} frames (warmup {}) with {workload} workload",
                 options.frames, options.warmup
             );
             run_benchmark_window(session, options).map(|window| (before, window))
@@ -777,23 +820,18 @@ fn record_baseline(
                 .or(stopped_report.as_ref())
                 .and_then(|report| report.get("system"))
             {
-                for (field, target) in [
-                    ("gpu", &mut gpu),
-                    ("driver", &mut driver),
-                    ("resolution", &mut resolution),
-                ] {
-                    if let Some(value) = system
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty())
-                    {
-                        *target = value.to_string();
-                    }
+                if let Some(identity) = renderer_identity(system) {
+                    renderer = Some(identity);
+                }
+                if let Some(extent) = system_field(system, "resolution") {
+                    resolution = extent.to_owned();
                 }
                 // Sessions predating the metrics renderer_api field: derive
                 // the API family from the GL version string the benchmark
                 // captured (GLES contexts always embed "OpenGL ES").
-                if renderer_api == "unknown" && driver != "unknown" {
+                if renderer_api == "unknown"
+                    && let Some(driver) = system_field(system, "driver")
+                {
                     renderer_api = if driver.contains("OpenGL ES") {
                         "egl/gles3".to_string()
                     } else {
@@ -928,23 +966,15 @@ fn record_baseline(
         }
     }
 
-    // Host fallbacks for sessions whose report predates GL-string capture,
-    // and for runs that got no report at all (no compositor, a refused
-    // start), which every comparison would otherwise refuse as unlabeled.
-    if gpu == "unknown"
-        && let Some(model) = gpu_fallback()
-    {
-        gpu = model;
-    }
-    if driver == "unknown"
-        && let Some(name) = driver_fallback()
-    {
-        driver = name;
-    }
-    // Explicit configuration choice is an honest last resort for the label;
-    // "auto" resolves at runtime and is deliberately not trusted.
+    // A host inventory is a last resort for sessions without any GL strings.
+    let (gpu, driver) = renderer.unwrap_or_else(|| {
+        (
+            gpu_fallback().unwrap_or_else(|| "unknown".into()),
+            driver_fallback().unwrap_or_else(|| "unknown".into()),
+        )
+    });
     if renderer_api == "unknown"
-        && let Some(api) = renderer_api_from_config(&backend)
+        && let Some(api) = renderer_api_fallback(&backend, &status)
     {
         renderer_api = api;
     }
@@ -2255,6 +2285,30 @@ mod tests {
     }
 
     #[test]
+    fn inactive_x11_backend_never_claims_the_configured_renderer() {
+        for backend in ["x11rb", "xcb", "x11-xcb", "XCB"] {
+            assert_eq!(
+                renderer_api_fallback(backend, &status(false)).as_deref(),
+                Some("inactive")
+            );
+        }
+        assert_eq!(renderer_api_fallback("fake", &status(false)), None);
+    }
+
+    #[test]
+    fn wayland_fallback_does_not_use_the_x11_compositor_setting() {
+        for session in [status(false), status(true), json!({})] {
+            for backend in ["wayland-winit", "wayland-x11", "winit", "windowed"] {
+                assert_eq!(
+                    renderer_api_fallback(backend, &session).as_deref(),
+                    Some("egl/gles")
+                );
+            }
+            assert_eq!(renderer_api_fallback("wayland-udev", &session), None);
+        }
+    }
+
+    #[test]
     fn record_writes_skips_instead_of_failing_without_a_compositor() {
         let mut session = FakeSession::new(status(false), no_compositor_metrics());
         session.refuse_benchmark_start =
@@ -2276,7 +2330,15 @@ mod tests {
     fn refused_benchmark_start_is_skipped_and_restores_waterlily() {
         let mut session = FakeSession::new(
             status(true),
-            json!({ "frame_count": 100, "renderer_api": "egl/gles3" }),
+            json!({
+                "frame_count": 100,
+                "renderer_api": "egl/gles3",
+                "system": {
+                    "gpu": "Mesa Intel Graphics",
+                    "driver": "OpenGL ES 3.2 Mesa",
+                    "resolution": "1280x800",
+                }
+            }),
         );
         session.refuse_benchmark_start = Some("benchmark already running".to_string());
 
@@ -2284,6 +2346,9 @@ mod tests {
             .expect("a refused benchmark still yields a baseline");
 
         assert_compositor_scenarios_skipped(&baseline, "benchmark already running");
+        assert_eq!(baseline.label.gpu, "Mesa Intel Graphics");
+        assert_eq!(baseline.label.driver, "OpenGL ES 3.2 Mesa");
+        assert_eq!(baseline.label.resolution, "1280x800");
         // Enabled, refused, turned back off; the other benchmark is not ours
         // to stop.
         assert_eq!(
@@ -2292,6 +2357,24 @@ mod tests {
         );
         assert!(!session.waterlily_enabled());
         assert_eq!(baseline.label.renderer_api, "egl/gles3");
+    }
+
+    #[test]
+    fn partial_live_identity_never_borrows_an_unrelated_host_driver() {
+        let mut session = FakeSession::new(
+            status(true),
+            json!({
+                "frame_count": 1,
+                "renderer_api": "glx/opengl",
+                "system": {"gpu": " llvmpipe ", "driver": "  ", "resolution": "unknown"}
+            }),
+        );
+        session.waterlily = None;
+        let recorded = record_baseline(&mut session, &options(true)).unwrap();
+        assert_eq!(recorded.label.gpu, "llvmpipe");
+        assert_eq!(recorded.label.driver, "unknown");
+        assert!(session.commands.is_empty());
+        assert_eq!(renderer_identity(&json!({"gpu": 42, "driver": null})), None);
     }
 
     #[test]
@@ -2430,7 +2513,13 @@ mod tests {
             baseline.label.config_fingerprint = "abcd1234".into();
             baseline
         };
-        let metrics = json!({ "frame_count": 100, "renderer_api": "glx/opengl" });
+        // Both the completed and stopped reports supersede the pre-start
+        // snapshot, e.g. if the output changed in between.
+        let metrics = json!({
+            "frame_count": 100,
+            "renderer_api": "glx/opengl",
+            "system": {"gpu": "old", "driver": "old", "resolution": "1200x900"}
+        });
 
         let mut session = FakeSession::new(status(true), metrics.clone());
         session.queries.insert(
@@ -2445,6 +2534,9 @@ mod tests {
             }))),
         );
         let baseline = record(&mut session);
+        assert_eq!(baseline.label.gpu, "Test GPU/PCIe");
+        assert_eq!(baseline.label.driver, "4.6.0 Test 555.0");
+        assert_eq!(baseline.label.resolution, "2560x1440");
 
         let mut session = FakeSession::new(status(true), metrics);
         session.polls_before_deadline = 1;

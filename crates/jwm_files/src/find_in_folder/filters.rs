@@ -1,5 +1,5 @@
 //! Combine the current folder's listed metadata with a snapshot of local tags.
-use super::KindFilter;
+use super::{KindFilter, SparseNames};
 use crate::file_tags::{self, TagColor, TagSnapshot};
 use gtk4::{self as gtk, prelude::*};
 use jwm_file_core::{Cancellation, FileEntry, FileKind, ListError, Location};
@@ -334,15 +334,30 @@ impl Criteria {
             }
             Ok(())
         };
-        if let Some(candidates) = candidates {
-            for (i, row) in candidates.into_iter().enumerate() {
-                check(i, row)?;
+        let sparse_names = match candidates {
+            // A dense, name-only result already is the finished projection.
+            // Transfer its positions directly instead of allocating and
+            // populating a second directory-sized vector.
+            Some(candidates)
+                if self.filter == Filter::default()
+                    && !SparseNames::eligible(source.len(), candidates.len()) =>
+            {
+                rows = candidates;
+                None
             }
-        } else {
-            for i in 0..source.len() {
-                check(i, i)?;
+            Some(candidates) => {
+                for (i, &row) in candidates.iter().enumerate() {
+                    check(i, row)?;
+                }
+                SparseNames::new(source, candidates)
             }
-        }
+            None => {
+                for i in 0..source.len() {
+                    check(i, i)?;
+                }
+                None
+            }
+        };
         cancel.check()?;
         let entries = if rows.len() == source.len() {
             source.clone()
@@ -359,12 +374,14 @@ impl Criteria {
             entries,
             rows,
             name_matches,
+            sparse_names,
         })
     }
 }
 
 pub(super) struct Projection {
     pub name_matches: usize,
+    pub sparse_names: Option<SparseNames>,
     pub entries: Arc<Vec<FileEntry>>,
     pub rows: Vec<usize>,
 }
@@ -425,6 +442,12 @@ mod tests {
         let cancel = Cancellation::default();
         let full = all.project(&source, None, &cancel).unwrap();
         assert!(Arc::ptr_eq(&full.entries, &source));
+        let names = vec![0, 1, 2];
+        let storage = names.as_ptr();
+        let dense = all.project(&source, Some(names), &cancel).unwrap();
+        assert!(Arc::ptr_eq(&dense.entries, &source));
+        assert_eq!(dense.rows.as_ptr(), storage);
+        assert!(dense.sparse_names.is_none());
         let empty = Filter {
             size: Size::Empty,
             ..Filter::default()

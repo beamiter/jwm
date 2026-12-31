@@ -11,6 +11,8 @@ import tempfile
 import threading
 import time
 
+from timeline_visibility import timeline_showing
+
 # One low bit per channel byte; bit_count measures matching pixels, not bytes
 # of color or alpha. Process one scanline at a time to exclude row padding.
 _LOW_CHANNEL = bytes(int(value < 30) for value in range(256))
@@ -209,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-thumb-ui-") as temporary:
             wait(lambda:not children() and not preview_caption())
         def preview_caption():
             return next((n.name for n in nodes() if n.name.startswith("Preview 00:")
-                         and n.getState().contains(pyatspi.STATE_SHOWING)),None)
+                         and timeline_showing(n, slider, process.pid, main, pyatspi)),None)
         # A fixed +/-1px pair can straddle a quantized boundary. Find
         # two distinct points 2px apart with independently painted equal
         # captions, using only a bounded neighborhood of the blue region.

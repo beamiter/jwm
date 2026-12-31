@@ -1446,6 +1446,25 @@ impl X11Wm {
         Ok(())
     }
 
+    /// Cancel outstanding X11 selection transfers before disconnecting the WM.
+    ///
+    /// Call this with the event loop passed to `start_wm`. A disconnected
+    /// X server cannot send the property or destroy events that normally
+    /// retire these sources, including disabled incremental transfers.
+    pub fn cancel_selection_transfers<D>(&mut self, handle: &LoopHandle<'_, D>) {
+        for selection in [&mut self.clipboard, &mut self.primary, &mut self.dnd.selection] {
+            for (_, transfer) in selection.incoming.drain() {
+                transfer.destroy(handle);
+            }
+            for (_, transfer) in selection.outgoing.drain() {
+                transfer.destroy(handle);
+            }
+            if let Ok(mut pending) = selection.pending_transfers.lock() {
+                pending.clear();
+            }
+        }
+    }
+
     /// Updates XSETTINGS with the newly provided name/value-pairs.
     pub fn set_xsettings(
         &mut self,
@@ -2150,7 +2169,6 @@ where
                             return Ok(());
                         };
 
-                        let loop_handle_clone = loop_handle.clone();
                         let incoming_window = *window;
                         let atom = n.selection;
                         let token = loop_handle
@@ -2175,11 +2193,11 @@ where
                                                 return Ok(PostAction::Disable);
                                             }
                                             Ok(_) | Err(_) => {
-                                                selection
-                                                    .incoming
-                                                    .remove(&incoming_window)
-                                                    .unwrap()
-                                                    .destroy(&loop_handle_clone);
+                                                // PostAction::Remove unregisters this very source.
+                                                // Capturing a strong LoopHandle here would retain
+                                                // the loop while waiting for an INCR property.
+                                                transfer.token = None;
+                                                selection.incoming.remove(&incoming_window);
                                             }
                                         };
                                     }
@@ -2449,9 +2467,13 @@ where
                 } {
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
                     if transfer.incr {
+                        // A deletion tells the owner to send its next chunk. Only the
+                        // write callback may acknowledge a nonempty chunk, after the
+                        // Wayland pipe has accepted it. Deleting here as well could
+                        // discard the next chunk before its PropertyNotify is handled.
                         if let Some(prop) = conn
                             .get_property(
-                                true,
+                                false,
                                 *transfer.window,
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
@@ -2461,6 +2483,7 @@ where
                             .reply_unchecked()?
                         {
                             if prop.value_len == 0 {
+                                conn.delete_property(*transfer.window, xwm.atoms._WL_SELECTION)?;
                                 debug!(?transfer, "Incr Transfer complete!");
                                 if transfer.source_data.is_empty() {
                                     selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);

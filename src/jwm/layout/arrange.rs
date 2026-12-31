@@ -2,12 +2,21 @@
 
 use crate::backend::api::Backend;
 use crate::core::layout::LayoutEnum;
-use crate::core::models::MonitorKey;
+use crate::core::models::{ClientKey, MonitorKey};
 use crate::jwm::Jwm;
 use log::{debug, warn};
 
 impl Jwm {
     pub(crate) fn arrangemon(&mut self, backend: &mut dyn Backend, mon_key: MonitorKey) {
+        self.arrangemon_for(backend, mon_key, None);
+    }
+
+    fn arrangemon_for(
+        &mut self,
+        backend: &mut dyn Backend,
+        mon_key: MonitorKey,
+        reveal: Option<ClientKey>,
+    ) {
         if self.restart_adoption_in_progress() {
             return;
         }
@@ -49,7 +58,7 @@ impl Jwm {
             LayoutEnum::THREE_COL => self.three_col(backend, mon_key),
             LayoutEnum::TATAMI => self.tatami(backend, mon_key),
             LayoutEnum::FULLSCREEN => self.fullscreen_layout(backend, mon_key),
-            LayoutEnum::SCROLLING => self.scrolling(backend, mon_key),
+            LayoutEnum::SCROLLING => self.scrolling(backend, mon_key, reveal),
             LayoutEnum::VSTACK => self.vstack(backend, mon_key),
             LayoutEnum::FLOAT | _ => {}
         }
@@ -70,6 +79,17 @@ impl Jwm {
     }
 
     pub(crate) fn arrange_monitors(&mut self, backend: &mut dyn Backend, monitors: &[MonitorKey]) {
+        self.arrange_monitors_for(backend, monitors, None);
+    }
+
+    /// A restore has to place the target in the viewport before the backend
+    /// can verify its geometry. The actual focus is committed only afterwards.
+    pub(in crate::jwm) fn arrange_monitors_for(
+        &mut self,
+        backend: &mut dyn Backend,
+        monitors: &[MonitorKey],
+        reveal: Option<ClientKey>,
+    ) {
         if self.restart_adoption_in_progress() {
             return;
         }
@@ -87,7 +107,7 @@ impl Jwm {
         }
 
         for &mon_key in monitors {
-            self.arrangemon(backend, mon_key);
+            self.arrangemon_for(backend, mon_key, reveal);
             // Every work-area change (strut, dock, layer shell, bar toggle,
             // tab bar, output resize) and every fullscreen/PiP exit ends in
             // an arrange, so this is where realized maximized windows are

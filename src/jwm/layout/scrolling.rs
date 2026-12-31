@@ -185,11 +185,7 @@ impl Jwm {
             cur_col - 1
         };
 
-        state.ensure_column_metadata();
-        state.columns.swap(cur_col, new_col);
-        state.column_width_factors.swap(cur_col, new_col);
-        state.focused_clients.swap(cur_col, new_col);
-        state.set_focused_column(new_col);
+        state.swap_columns(cur_col, new_col);
         self.arrange(backend, Some(mon_key));
         self.broadcast_visible_window_states_on_monitor(backend, mon_key);
         self.broadcast_monitor_bar_ipc(backend, mon_key);
@@ -334,7 +330,7 @@ impl Jwm {
         };
 
         // Remove from current column
-        state.columns[cur_col].remove(cur_pos);
+        state.take_tile(cur_col, cur_pos);
         // Add to target column
         state.columns[target_col].push(sel_key);
         state.remember_focus(sel_key);
@@ -394,7 +390,7 @@ impl Jwm {
         state.ensure_column_metadata();
 
         // Remove from current column
-        state.columns[cur_col].remove(cur_pos);
+        state.take_tile(cur_col, cur_pos);
         let cur_width = state
             .column_width_factors
             .get(cur_col)
@@ -403,10 +399,7 @@ impl Jwm {
 
         // Insert as new column in the given direction
         let insert_idx = if direction > 0 { cur_col + 1 } else { cur_col };
-        state.columns.insert(insert_idx, vec![sel_key]);
-        state.column_width_factors.insert(insert_idx, cur_width);
-        state.focused_clients.insert(insert_idx, Some(sel_key));
-        state.set_focused_column(insert_idx);
+        state.insert_column(insert_idx, sel_key, cur_width);
 
         self.arrange(backend, Some(mon_key));
         self.broadcast_visible_window_states_on_monitor(backend, mon_key);
@@ -632,6 +625,217 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_suspended_rows_rejoin_their_column_behind_other_tiles() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        let original = jwm.scrolling_state_for_monitor(mon).unwrap().clone();
+        let a = original.columns[0][0];
+        let [b, c] = original.columns[1][..] else {
+            panic!("fixture must have two rows");
+        };
+        jwm.arrangemon(&mut backend, mon);
+        jwm.setfullscreen(&mut backend, c, true).unwrap();
+        // Fullscreen bypasses arrange. The shell must see the same live
+        // membership both immediately and after later work-area changes.
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, [vec![a], vec![b]]);
+        for _ in 0..2 {
+            jwm.arrangemon(&mut backend, mon);
+            let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+            assert_eq!(state.columns, [vec![a], vec![b]]);
+            assert_eq!(state.column_width_factors, [0.75, 1.25]);
+        }
+        jwm.setfullscreen(&mut backend, c, false).unwrap();
+        jwm.arrangemon(&mut backend, mon);
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, original.columns);
+        assert_eq!(state.column_width_factors, original.column_width_factors);
+
+        // Minimize the first row and change the *live* column width.
+        // Returning must neither append the row nor undo the user's edit.
+        jwm.state.clients[b].state.is_hidden = true;
+        jwm.arrangemon(&mut backend, mon);
+        jwm.scrolling_set_column_width(&mut backend, &WMArgEnum::Float(0.25))
+            .unwrap();
+        jwm.state.clients[b].state.is_hidden = false;
+        jwm.arrangemon(&mut backend, mon);
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, original.columns);
+        assert_eq!(state.column_width_factors, [0.75, 1.5]);
+        assert_eq!(state.focused_clients, [Some(a), Some(c)]);
+    }
+
+    #[test]
+    fn scrolling_picture_in_picture_returns_to_the_same_row() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        jwm.arrangemon(&mut backend, mon);
+        let original = jwm.scrolling_state_for_monitor(mon).unwrap().clone();
+        let key = original.columns[1][0];
+        assert!(jwm.set_client_pip(&mut backend, key, true).unwrap());
+        jwm.arrangemon(&mut backend, mon);
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns[1], [original.columns[1][1]]);
+        assert!(jwm.set_client_pip(&mut backend, key, false).unwrap());
+        jwm.arrangemon(&mut backend, mon);
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, original.columns);
+        assert_eq!(state.column_width_factors, original.column_width_factors);
+    }
+
+    #[test]
+    fn scrolling_promoted_tile_keeps_its_column_through_nested_modes() {
+        use crate::backend::api::MaximizeAxes;
+        use crate::core::maximize::MaximizeOrigin;
+
+        for nested in [None, Some(false), Some(true)] {
+            let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+            jwm.arrangemon(&mut backend, mon);
+            let original = jwm.scrolling_state_for_monitor(mon).unwrap().clone();
+            let key = original.columns[0][0];
+            jwm.set_client_maximized(&mut backend, key, MaximizeAxes::BOTH, MaximizeOrigin::User)
+                .unwrap();
+            assert!(jwm.state.clients[key].state.maximize_restore_tiled);
+            jwm.arrangemon(&mut backend, mon);
+            if let Some(pip) = nested {
+                for active in [true, false] {
+                    if pip {
+                        jwm.set_client_pip(&mut backend, key, active).unwrap();
+                    } else {
+                        jwm.setfullscreen(&mut backend, key, active).unwrap();
+                    }
+                    jwm.arrangemon(&mut backend, mon);
+                    let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+                    assert_eq!(state.columns, original.columns[1..]);
+                    assert_eq!(state.column_width_factors, [1.25]);
+                }
+            }
+            jwm.set_client_maximized(&mut backend, key, MaximizeAxes::NONE, MaximizeOrigin::User)
+                .unwrap();
+            jwm.arrangemon(&mut backend, mon);
+            let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+            assert_eq!(state.columns, original.columns, "nested={nested:?}");
+            assert_eq!(state.column_width_factors, original.column_width_factors);
+        }
+    }
+
+    #[test]
+    fn scrolling_swallowed_terminal_keeps_its_slot_only_on_the_same_workspace() {
+        for moved in [false, true] {
+            let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+            let original = jwm.scrolling_state_for_monitor(mon).unwrap().clone();
+            let key = original.columns[0][0];
+            let tags = jwm.state.clients[key].state.tags;
+            jwm.state.clients[key].state.is_swallowed = true;
+            jwm.arrangemon(&mut backend, mon);
+            if moved {
+                jwm.state.clients[key].state.tags = 2;
+                assert_eq!(tags & 2, 0);
+                jwm.arrangemon(&mut backend, mon);
+                jwm.state.clients[key].state.tags = tags;
+            }
+            assert_eq!(
+                jwm.scrolling_state_for_monitor(mon).unwrap().columns,
+                original.columns[1..]
+            );
+            jwm.state.clients[key].state.is_swallowed = false;
+            jwm.arrangemon(&mut backend, mon);
+            let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+            if moved {
+                assert_eq!(state.columns[1], [key]);
+                assert_eq!(state.column_width_factors, [1.25, 1.0]);
+            } else {
+                assert_eq!(state.columns, original.columns);
+                assert_eq!(state.column_width_factors, original.column_width_factors);
+            }
+        }
+    }
+
+    #[test]
+    fn moving_one_visible_tile_leaves_minimized_rows_in_their_own_column() {
+        for swap in [false, true] {
+            let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+            let original = jwm.scrolling_state_for_monitor(mon).unwrap();
+            let a = original.columns[0][0];
+            let [b, c] = original.columns[1][..] else {
+                panic!("fixture must have two rows");
+            };
+            jwm.state.clients[b].state.is_hidden = true;
+            jwm.arrangemon(&mut backend, mon);
+            jwm.scrolling_set_column_width(&mut backend, &WMArgEnum::Float(0.25))
+                .unwrap();
+            if swap {
+                jwm.swap_direction(&mut backend, &WMArgEnum::StringVec(vec!["left".into()]))
+                    .unwrap();
+            } else {
+                jwm.scrolling_consume(&mut backend, &WMArgEnum::Int(-1))
+                    .unwrap();
+            }
+            jwm.state.clients[b].state.is_hidden = false;
+            jwm.arrangemon(&mut backend, mon);
+            let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+            if swap {
+                assert_eq!(state.columns, [vec![c], vec![b, a]]);
+            } else {
+                assert_eq!(state.columns, [vec![a, c], vec![b]]);
+            }
+            assert_eq!(state.column_width_factors, [0.75, 1.5]);
+            assert_eq!(state.target_for_column(0), Some(c));
+            assert_eq!(jwm.get_selected_client_key(), Some(c));
+        }
+    }
+
+    #[test]
+    fn scrolling_suspended_column_returns_before_a_survivor_without_stealing_focus() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        let original = jwm.scrolling_state_for_monitor(mon).unwrap().clone();
+        let a = original.columns[0][0];
+        jwm.state.clients[a].state.is_hidden = true;
+        jwm.arrangemon(&mut backend, mon);
+        let state = jwm.scrolling_state_for_monitor_mut(mon).unwrap();
+        assert_eq!(state.columns, original.columns[1..]);
+        assert_eq!(state.focused_column, Some(0));
+        state.attach_new_windows_to_focused_column = true;
+        jwm.state.clients[a].state.is_hidden = false;
+        jwm.arrangemon(&mut backend, mon);
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, original.columns);
+        assert_eq!(state.column_width_factors, original.column_width_factors);
+        assert_eq!(state.focused_column, original.focused_column);
+        assert!(state.attach_new_windows_to_focused_column);
+    }
+
+    #[test]
+    fn scrolling_deiconify_centers_the_returning_tile_before_focus_commits() {
+        let (mut jwm, mut backend, mon) = scrolling_command_fixture();
+        let selected = jwm.get_selected_client_key();
+        let state = jwm.scrolling_state_for_monitor_mut(mon).unwrap();
+        let [a, b, c] = [
+            state.columns[0][0],
+            state.columns[1][0],
+            state.columns[1][1],
+        ];
+        state.columns = vec![vec![a], vec![b], vec![c]];
+        state.column_width_factors = vec![1.25, 1.0, 1.0];
+        jwm.state.clients[a].state.is_hidden = true;
+        jwm.arrange(&mut backend, Some(mon));
+        jwm.state.clients[a].state.is_hidden = false;
+        jwm.arrange_monitors_for(&mut backend, &[mon], Some(a));
+
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, [vec![a], vec![b], vec![c]]);
+        assert_eq!(state.focused_column, Some(0));
+        let geometry = &jwm.state.clients[a].geometry;
+        assert!(geometry.x + geometry.w > 0 && geometry.x < 1920);
+        assert_eq!(jwm.get_selected_client_key(), selected);
+        // A failed backend check rolls the client back. The normal arrange
+        // must use the prior selection again, with no lingering hint.
+        jwm.state.clients[a].state.is_hidden = true;
+        jwm.arrange(&mut backend, Some(mon));
+        let state = jwm.scrolling_state_for_monitor(mon).unwrap();
+        assert_eq!(state.columns, [vec![b], vec![c]]);
+        assert_eq!(state.focused_column, Some(1));
+    }
+
+    #[test]
     fn scrolling_last_tile_retains_width_across_fullscreen_and_minimize() {
         let (mut jwm, mut backend, mon) = scrolling_command_fixture();
         let current = jwm.get_selected_client_key().unwrap();
@@ -640,6 +844,8 @@ mod tests {
         }
         jwm.arrangemon(&mut backend, mon);
         jwm.setfullscreen(&mut backend, current, true).unwrap();
+        let status = jwm.query_scrolling_status();
+        assert_eq!(status["monitors"][0]["column_count"], 0);
         jwm.arrangemon(&mut backend, mon);
         jwm.setfullscreen(&mut backend, current, false).unwrap();
         jwm.state.clients[current].state.is_hidden = true;

@@ -19,6 +19,7 @@ mod preview;
 mod theme;
 mod ui;
 pub mod viewer;
+mod worker_wake;
 
 pub fn run(id: &str, name: &str, notes: bool) -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();

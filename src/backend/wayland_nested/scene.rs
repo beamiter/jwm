@@ -126,6 +126,21 @@ impl Scene {
             || self.eva_overlay.needs_frame()
     }
 
+    /// Continue checking the host's live presentation state for Eva
+    /// and the companion even after their appearance animations settle.
+    pub(crate) fn needs_policy_updates(&self) -> bool {
+        self.panel.overlay.is_some()
+            || self.eva_overlay.visible()
+            || crate::backend::compositor_common::companion_scene::enabled()
+    }
+
+    pub(crate) fn has_locked_panel(&self) -> bool {
+        self.panel
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.locked)
+    }
+
     pub(crate) fn build(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -176,12 +191,7 @@ impl Scene {
             // Never collect client callbacks, previews or input targets from
             // behind the opaque shield, even before the lock surface maps.
             builder.backdrop(shield);
-        } else if self
-            .panel
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.locked)
-        {
+        } else if self.has_locked_panel() {
             // The WM unlock prompt owns an opaque scene even if its texture
             // cannot be imported. Never draw a client behind the card.
             self.panel_renderer

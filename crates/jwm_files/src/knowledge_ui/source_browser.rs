@@ -2,12 +2,15 @@
 
 mod batch;
 pub(in crate::knowledge_ui) mod catalog;
+mod filter;
 pub(in crate::knowledge_ui) mod gallery;
 mod navigation;
 #[cfg(test)]
 mod performance;
 pub(in crate::knowledge_ui) mod preview;
 mod projects;
+mod row;
+mod scan;
 pub(in crate::knowledge_ui) mod tools;
 pub(in crate::knowledge_ui) mod tracked;
 
@@ -15,11 +18,9 @@ use super::{
     Job, TabState, View, asset_marks, clear_rows, display_path, error_text, image, media, pdf,
     scroll, supports_source,
 };
-use catalog::{
-    BrowseScope, FileCategory, FilenameQuery, SortOrder, SourceFile, project_path, scan_roots,
-    sort_files,
-};
+use catalog::{BrowseScope, FileCategory, SortOrder, SourceFile, project_path, scan_roots};
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_content_ui::results::{connect_single_selection, current_row_index};
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     code_workspace, image_workspace, media_workspace, pdf_workspace,
@@ -27,18 +28,28 @@ use jwm_knowledge::{
     text_workspace,
 };
 use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeMap,
+    cell::{Cell, RefCell, RefMut},
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     rc::Rc,
-    time::SystemTime,
+    sync::Arc,
 };
 
 const PAGE_SIZE: usize = 80;
 const DEFER_FILTER_AT: usize = 2_000;
 const FILTER_DELAY: std::time::Duration = std::time::Duration::from_millis(80);
+
+// Order, layout and mark edits can retain the preview if the same source
+// remains selected in the same inventory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceChange {
+    FirstScan,
+    Rescan,
+    Filter,
+    Reorder,
+    Marks,
+}
 
 #[derive(Clone)]
 pub(super) struct Preferences {
@@ -72,6 +83,16 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    fn same_projection(&self, requested: &Self) -> bool {
+        self.kind == requested.kind
+            && self.order == requested.order
+            && self.filter == requested.filter
+            && self.scope == requested.scope
+            && self.mark_filter == requested.mark_filter
+            && self.layout == requested.layout
+            && self.git_tracked == requested.git_tracked
+    }
+
     pub(super) fn reset_location(&mut self) {
         self.kind = FileCategory::All;
         self.filter.clear();
@@ -204,9 +225,9 @@ pub(super) struct Pane {
     page: gtk::Box,
     kind: gtk::ComboBoxText,
     sort: gtk::ComboBoxText,
-    project: gtk::ComboBoxText,
+    project: gtk::DropDown,
     project_picker: gtk::Button,
-    folder: gtk::ComboBoxText,
+    folder: gtk::DropDown,
     folder_path: gtk::Entry,
     folder_completion: gtk::ListStore,
     up: gtk::Button,
@@ -222,6 +243,7 @@ pub(super) struct Pane {
     summary: gtk::Label,
     tracked: tracked::Pane,
     list: gtk::ListBox,
+    descriptions: RefCell<Vec<row::Description>>,
     presentation: gtk::Stack,
     gallery: Rc<gallery::Pane>,
     batch: Rc<batch::Pane>,
@@ -231,11 +253,11 @@ pub(super) struct Pane {
     next: gtk::Button,
     offset: Cell<usize>,
     scope: RefCell<Option<Scope>>,
-    files: RefCell<Vec<SourceFile>>,
+    files: RefCell<Arc<Vec<SourceFile>>>,
+    order: RefCell<Option<filter::Order>>,
     visible: RefCell<Vec<usize>>,
-    filtered: RefCell<Vec<usize>>,
-    projects: RefCell<Vec<PathBuf>>,
-    folders: RefCell<Vec<PathBuf>>,
+    filtered: RefCell<Arc<Vec<usize>>>,
+    folders: RefCell<navigation::Choices>,
     navigation: RefCell<Option<NavigationKey>>,
     directories: RefCell<navigation::Directories>,
     truncated: Cell<bool>,
@@ -243,7 +265,7 @@ pub(super) struct Pane {
     rendered: Cell<bool>,
     updating: Cell<bool>,
     epoch: Cell<u64>,
-    cancel: RefCell<Option<Cancellation>>,
+    scan: RefCell<Option<Rc<scan::Scan>>>,
     reader: gtk::Stack,
     preview: preview::Pane,
     collect: gtk::Button,
@@ -251,6 +273,44 @@ pub(super) struct Pane {
     tools: tools::Pane,
     preview_epoch: Cell<u64>,
     preview_cancel: RefCell<Option<Cancellation>>,
+}
+
+fn directory_selector(name: &str, label: &str, first: &str) -> gtk::DropDown {
+    // GTK 4.6 displays GtkStringObject directly but needs an explicit
+    // expression for its built-in search to filter the rows.
+    let text = gtk::PropertyExpression::new(
+        gtk::StringObject::static_type(),
+        gtk::Expression::NONE,
+        "string",
+    );
+    let control = gtk::DropDown::new(Some(gtk::StringList::new(&[first])), Some(text));
+    control.set_widget_name(name);
+    control.set_hexpand(true);
+    crate::browser_chrome::accessible_text(&control, label, None);
+    control
+}
+
+/// Keep the GtkStringList in place while navigating from a selection
+/// notification. Replacing the model during that callback can invalidate
+/// the emitting selection on GTK 4.6. The first row represents the scope.
+fn set_directory_choices(control: &gtk::DropDown, first: &str, choices: &navigation::Choices) {
+    let labels = std::iter::once(first)
+        .chain(choices.labels())
+        .collect::<Vec<_>>();
+    let model = control
+        .model()
+        .and_downcast::<gtk::StringList>()
+        .expect("directory string model");
+    let searchable = labels.len() > PAGE_SIZE + 1;
+    // Every splice creates fresh GtkStringObjects. On large replacements,
+    // remove the old selection first so GTK does not search every new row
+    // for an object it cannot find. The caller restores the exact path.
+    if searchable && model.n_items() > 0 {
+        model.splice(0, model.n_items(), &[]);
+    }
+    model.splice(0, model.n_items(), &labels);
+    control.set_enable_search(searchable);
+    control.set_selected(0);
 }
 
 impl Pane {
@@ -280,21 +340,13 @@ impl Pane {
         controls.append(&kind);
         controls.append(&sort);
 
-        let project = gtk::ComboBoxText::new();
-        project.set_widget_name("jwm-knowledge-source-project");
-        project.set_hexpand(true);
-        crate::browser_chrome::accessible_text(&project, "项目", None);
-        project.append_text("全部项目");
-        project.set_active(Some(0));
+        let project = directory_selector("jwm-knowledge-source-project", "项目", "全部项目");
         let project_picker = projects::button();
         let project_controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         project_controls.append(&project);
         project_controls.append(&project_picker);
 
-        let folder = gtk::ComboBoxText::new();
-        folder.set_widget_name("jwm-knowledge-source-folder");
-        folder.set_hexpand(true);
-        crate::browser_chrome::accessible_text(&folder, "浏览文件夹", None);
+        let folder = directory_selector("jwm-knowledge-source-folder", "浏览文件夹", "全部文件夹");
         let up = gtk::Button::from_icon_name("go-up-symbolic");
         up.set_widget_name("jwm-knowledge-source-up");
         up.set_tooltip_text(Some("返回上一级文件夹"));
@@ -508,6 +560,7 @@ impl Pane {
             summary,
             tracked,
             list,
+            descriptions: RefCell::default(),
             presentation,
             gallery,
             batch,
@@ -518,9 +571,9 @@ impl Pane {
             offset: Cell::default(),
             scope: RefCell::default(),
             files: RefCell::default(),
+            order: RefCell::default(),
             visible: RefCell::default(),
             filtered: RefCell::default(),
-            projects: RefCell::default(),
             folders: RefCell::default(),
             navigation: RefCell::default(),
             directories: RefCell::default(),
@@ -529,7 +582,7 @@ impl Pane {
             rendered: Cell::default(),
             updating: Cell::default(),
             epoch: Cell::default(),
-            cancel: RefCell::default(),
+            scan: RefCell::default(),
             reader,
             preview,
             collect,
@@ -590,10 +643,12 @@ impl Pane {
                 state.source_preferences.dismissed = false;
             });
             view.source_browser.offset.set(0);
-            view.render_source_files(false, true);
+            view.render_source_files(SourceChange::Filter);
         });
         let weak = Rc::downgrade(view);
-        self.filter.connect_changed(move |entry| {
+        // A replacement can emit two changed signals, the first for an
+        // empty query. Only render the final text and its matching preview.
+        self.filter.connect_text_notify(move |entry| {
             entry.set_icon_from_icon_name(
                 gtk::EntryIconPosition::Secondary,
                 (!entry.text().is_empty()).then_some("edit-clear-symbolic"),
@@ -620,52 +675,48 @@ impl Pane {
             glib::Propagation::Proceed
         });
         self.filter.add_controller(keys);
-        for (combo, sort) in [(&self.kind, false), (&self.sort, true)] {
+        for (combo, change) in [
+            (&self.kind, SourceChange::Filter),
+            (&self.sort, SourceChange::Reorder),
+        ] {
             let weak = Rc::downgrade(view);
             combo.connect_changed(move |_| {
                 if let Some(view) = weak.upgrade() {
-                    view.adapt_source_filters(sort);
+                    view.adapt_source_filters(change);
                 }
             });
         }
         let weak = Rc::downgrade(view);
-        self.project.connect_changed(move |combo| {
+        self.project.connect_selected_notify(move |combo| {
             let Some(view) = weak
                 .upgrade()
                 .filter(|view| !view.source_browser.updating.get())
             else {
                 return;
             };
-            let project = combo
-                .active()
-                .and_then(|index| index.checked_sub(1))
-                .and_then(|index| {
-                    view.source_browser
-                        .projects
-                        .borrow()
-                        .get(index as usize)
-                        .cloned()
-                });
+            let project = view
+                .source_browser
+                .directories
+                .borrow()
+                .projects
+                .path(combo.selected())
+                .cloned();
             view.change_source_folder(project.clone(), project);
         });
         let weak = Rc::downgrade(view);
-        self.folder.connect_changed(move |combo| {
+        self.folder.connect_selected_notify(move |combo| {
             let Some(view) = weak
                 .upgrade()
                 .filter(|view| !view.source_browser.updating.get())
             else {
                 return;
             };
-            let folder = combo
-                .active()
-                .and_then(|index| index.checked_sub(1))
-                .and_then(|index| {
-                    view.source_browser
-                        .folders
-                        .borrow()
-                        .get(index as usize)
-                        .cloned()
-                });
+            let folder = view
+                .source_browser
+                .folders
+                .borrow()
+                .path(combo.selected())
+                .cloned();
             if let Some(folder) = folder {
                 let project = view
                     .current()
@@ -674,55 +725,25 @@ impl Pane {
             }
         });
         let weak = Rc::downgrade(view);
-        self.folder_path.connect_changed(move |entry| {
+        self.folder_path.connect_text_notify(move |entry| {
             let Some(view) = weak.upgrade() else { return };
             let pane = &view.source_browser;
-            if pane.updating.get()
-                || entry.text().is_empty()
-                || pane.folder_completion.iter_first().is_some()
-            {
-                return;
-            }
-            // Most users navigate via the dropdown. Materialize GTK rows
-            // only once someone actually types a path.
-            for path in pane.directories.borrow().completions() {
-                pane.folder_completion
-                    .insert_with_values(None, &[(0, &display_path(path))]);
+            if !pane.updating.get() {
+                pane.suggest_folders(&entry.text());
             }
         });
         let weak = Rc::downgrade(view);
         self.folder_path.connect_activate(move |entry| {
             let Some(view) = weak.upgrade() else { return };
-            let requested = entry.text().trim().to_owned();
             let pane = &view.source_browser;
-            let roots = pane
-                .scope
-                .borrow()
-                .as_ref()
-                .map(|scope| scope.roots.clone())
-                .unwrap_or_default();
-            let candidates: Vec<_> = roots
-                .iter()
-                .map(|root| {
-                    if Path::new(&requested).is_absolute() {
-                        PathBuf::from(&requested)
-                    } else {
-                        root.path.join(&requested)
-                    }
-                })
-                .collect();
-            let folder = candidates.into_iter().find(|candidate| {
-                roots.iter().any(|root| &root.path == candidate)
-                    || pane
-                        .files
-                        .borrow()
-                        .iter()
-                        .any(|file| file.full.starts_with(candidate) && &file.full != candidate)
-            });
-            if let Some(folder) = folder {
-                view.change_source_folder(None, Some(folder));
-            } else {
-                pane.set_summary("此目录未包含可浏览资料，请检查目录路径。");
+            let result = {
+                let scope = pane.scope.borrow();
+                let roots = scope.as_ref().map_or(&[][..], |scope| &scope.roots[..]);
+                pane.directories.borrow().resolve(roots, &entry.text())
+            };
+            match result {
+                Ok(folder) => view.change_source_folder(None, Some(folder)),
+                Err(message) => pane.set_summary(message),
             }
         });
         let weak = Rc::downgrade(view);
@@ -800,8 +821,10 @@ impl Pane {
             body.append(marks.widget());
             dialog.set_child(Some(&body));
             let weak = Rc::downgrade(&view);
-            marks.connect_changed(move |_| {
-                if let Some(view) = weak.upgrade() {
+            marks.connect_changed(move |space, root, _| {
+                if let Some(view) = weak.upgrade()
+                    && view.source_browser.includes_root(space, root)
+                {
                     view.refresh_source_browser();
                 }
             });
@@ -812,60 +835,58 @@ impl Pane {
         let weak = Rc::downgrade(view);
         self.direct_only.connect_toggled(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.adapt_source_filters(false);
+                view.adapt_source_filters(SourceChange::Filter);
             }
         });
         let weak = Rc::downgrade(view);
         self.time.connect_changed(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.adapt_source_filters(false);
+                view.adapt_source_filters(SourceChange::Filter);
             }
         });
         let weak = Rc::downgrade(view);
         self.mark_filter.connect_changed(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.adapt_source_filters(false);
+                view.adapt_source_filters(SourceChange::Filter);
             }
         });
         let weak = Rc::downgrade(view);
         self.layout.connect_changed(move |_| {
             if let Some(view) = weak.upgrade() {
-                view.adapt_source_filters(false);
+                view.adapt_source_filters(SourceChange::Reorder);
             }
         });
         let weak = Rc::downgrade(view);
-        self.marks.connect_changed(move |mark| {
-            let mark = std::sync::Arc::new(mark.clone());
+        self.marks.connect_changed(move |space, root, mark| {
             let Some(view) = weak.upgrade() else { return };
             let pane = &view.source_browser;
-            pane.cancel_scan();
-            for file in pane
-                .files
-                .borrow_mut()
-                .iter_mut()
-                .filter(|file| file.full == mark.path)
-            {
-                file.mark = mark.clone();
+            if !pane.includes_root(space, root) {
+                return;
             }
-            for file in pane
-                .files
-                .borrow_mut()
-                .iter_mut()
-                .filter(|file| project_path(file) == Some(mark.path.as_path()))
-            {
-                file.project_mark = mark.clone();
+            let mark = Arc::new(mark.clone());
+            if let Some(scan) = pane.scan.borrow().as_ref() {
+                scan.committed(&mark);
             }
-            if let Some(state) = view.current() {
-                sort_files(&mut pane.files.borrow_mut(), state.source_preferences.order);
+            for file in pane.files_mut().iter_mut() {
+                if file.full == mark.path {
+                    file.mark = mark.clone();
+                }
+                if project_path(file) == Some(mark.path.as_path()) {
+                    file.project_mark = mark.clone();
+                }
             }
+            view.refresh_source_priority();
             pane.batch.reconcile(&pane.files.borrow());
-            view.render_source_files(true, false);
+            view.render_source_files(SourceChange::Marks);
         });
         for (button, back) in [(&self.previous, true), (&self.next, false)] {
             let weak = Rc::downgrade(view);
             button.connect_clicked(move |_| {
                 let Some(view) = weak.upgrade() else { return };
                 let pane = &view.source_browser;
+                if pane.filter_pending() {
+                    return;
+                }
                 let Some(state) = view.current().filter(TabState::shows_source_files) else {
                     return;
                 };
@@ -881,34 +902,38 @@ impl Pane {
         }
 
         let weak = Rc::downgrade(view);
-        self.list.connect_row_selected(move |_, row| {
-            if let Some(view) = weak
-                .upgrade()
-                .filter(|view| !view.source_browser.updating.get())
-                && let Some(row) = row
-            {
-                view.source_browser.gallery.select(row.index());
-                view.remember_source_row(row.index());
-                view.preview_source_row(row.index());
+        connect_single_selection(&self.list, move |index| {
+            let Some(view) = weak.upgrade() else { return };
+            let pane = &view.source_browser;
+            if pane.updating.get() || pane.filter_pending() {
+                return;
+            }
+            if let Some(index) = index {
+                pane.gallery.select(Some(index));
+                view.remember_source_row(index);
+                view.preview_source_row(index);
+            } else if pane.showing_preview() {
+                view.dismiss_source_preview();
+            } else {
+                pane.gallery.select(None);
             }
         });
         let weak = Rc::downgrade(view);
-        self.list.connect_row_activated(move |_, row| {
-            if let Some(view) = weak.upgrade() {
-                view.remember_source_row(row.index());
-                if view
-                    .source_browser
-                    .file_at(row.index())
-                    .is_some_and(|file| {
-                        matches!(file.category, FileCategory::Audio | FileCategory::Video)
-                    })
-                {
+        self.list.connect_row_activated(move |list, row| {
+            if let Some(view) = weak.upgrade().filter(|view| {
+                !view.source_browser.updating.get() && !view.source_browser.filter_pending()
+            }) && let Some(index) = current_row_index(list, row)
+            {
+                view.remember_source_row(index);
+                if view.source_browser.file_at(index).is_some_and(|file| {
+                    matches!(file.category, FileCategory::Audio | FileCategory::Video)
+                }) {
                     if !view.source_browser.showing_preview() {
-                        view.preview_source_row(row.index());
+                        view.preview_source_row(index);
                     }
                     view.layout.show_reader(true);
                 } else {
-                    view.open_source_browser_row(row.index());
+                    view.open_source_browser_row(index);
                 }
             }
         });
@@ -955,16 +980,46 @@ impl Pane {
         }
     }
 
+    fn filter_pending(&self) -> bool {
+        self.filter_timer.borrow().is_some()
+    }
+
+    fn includes_root(&self, space: SpaceId, root: &Root) -> bool {
+        self.scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|scope| scope.space == space && scope.roots.contains(root))
+    }
+
+    // A background rescan can overlap a filter on the previous inventory.
+    // Only filtering blocks actions, but both keep the results busy.
+    fn sync_results_busy(&self) {
+        let busy = self.filter_pending() || self.scan.borrow().is_some();
+        jwm_content_ui::accessibility::set_busy(&self.presentation, busy);
+    }
+
+    // The old page is still visible during debounce and matching. Keep
+    // previously selected batch items, but refuse actions on stale results.
+    fn set_results_ready(&self, ready: bool) {
+        self.sync_results_busy();
+        self.presentation.set_sensitive(ready);
+        self.pages.set_sensitive(ready);
+        self.collect.set_sensitive(ready);
+        self.batch.set_page_ready(ready);
+        self.tools.set_results_ready(ready);
+    }
+
     fn cancel_filter(&self) {
         if let Some(timer) = self.filter_timer.take() {
             timer.remove();
-            self.pages.set_sensitive(true);
+            self.set_results_ready(true);
         }
     }
 
     fn cancel_scan(&self) {
-        if let Some(cancel) = self.cancel.take() {
-            cancel.cancel();
+        if let Some(scan) = self.scan.take() {
+            scan.cancel();
+            self.sync_results_busy();
         }
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
@@ -972,6 +1027,7 @@ impl Pane {
     fn cancel_preview(&self) {
         if let Some(cancel) = self.preview_cancel.take() {
             cancel.cancel();
+            self.preview.set_busy(false);
         }
         self.preview_epoch
             .set(self.preview_epoch.get().wrapping_add(1));
@@ -999,21 +1055,27 @@ impl Pane {
         self.preview.clear_media();
     }
 
+    pub(super) fn set_space(&self, space: Option<SpaceId>) {
+        self.batch.set_scope(space);
+        self.tools.basket_set_space(space);
+    }
+
     pub(super) fn clear(&self) {
         self.cancel_filter();
         self.cancel_scan();
         self.gallery.clear();
         self.scope.take();
         self.files.take();
+        self.order.take();
         self.visible.borrow_mut().clear();
         self.filtered.take();
         self.navigation.take();
         self.directories.take();
+        self.project_picker.set_sensitive(false);
         self.updating.set(true);
         self.folder_completion.clear();
-        self.project.remove_all();
-        self.folder.remove_all();
-        self.projects.take();
+        set_directory_choices(&self.project, "全部项目", &navigation::Choices::default());
+        set_directory_choices(&self.folder, "全部文件夹", &navigation::Choices::default());
         self.folders.take();
         self.truncated.set(false);
         self.git_partial.set(false);
@@ -1021,6 +1083,7 @@ impl Pane {
         self.offset.set(0);
         self.batch.clear_checks();
         clear_rows(&self.list);
+        self.descriptions.take();
         self.updating.set(false);
         self.pages.set_visible(false);
         self.tracked.clear();
@@ -1035,25 +1098,32 @@ impl Pane {
     }
 
     fn file_at(&self, row: i32) -> Option<SourceFile> {
+        if self.filter_pending() {
+            return None;
+        }
         let index = *self.visible.borrow().get(usize::try_from(row).ok()?)?;
         self.files.borrow().get(index).cloned()
+    }
+
+    fn suggest_folders(&self, text: &str) {
+        self.folder_completion.clear();
+        if !text.is_empty() {
+            for suggestion in self.directories.borrow().completions(text) {
+                self.folder_completion
+                    .insert_with_values(None, &[(0, &suggestion)]);
+            }
+        }
     }
 
     fn install_directories(&self, directories: navigation::Directories) {
         self.updating.set(true);
         self.navigation.take();
+        self.filtered.take();
+        self.visible.borrow_mut().clear();
         self.folder_completion.clear();
-        self.project.remove_all();
-        self.project.append_text("全部项目");
-        for (project, count) in &directories.projects {
-            let name = project
-                .file_name()
-                .map(jwm_file_core::display_native_name)
-                .unwrap_or_default();
-            self.project.append_text(&format!("{name} · {count}"));
-        }
-        self.projects
-            .replace(directories.projects.keys().cloned().collect());
+        set_directory_choices(&self.project, "全部项目", &directories.projects);
+        self.project_picker
+            .set_sensitive(directories.projects.path(1).is_some());
         self.directories.replace(directories);
         self.updating.set(false);
     }
@@ -1072,40 +1142,25 @@ impl Pane {
             .scope
             .project
             .as_ref()
-            .and_then(|path| {
-                self.projects
-                    .borrow()
-                    .iter()
-                    .position(|project| project == path)
-            })
-            .map_or(0, |index| index as u32 + 1);
-        self.project.set_active(Some(active));
+            .and_then(|path| self.directories.borrow().projects.position(path))
+            .unwrap_or(0);
+        self.project.set_selected(active);
         let folders = self.directories.borrow().children(&settings.scope);
-        self.folder.remove_all();
-        self.folder.append_text(
-            &settings
-                .scope
-                .folder
-                .as_deref()
-                .and_then(Path::file_name)
-                .map(jwm_file_core::display_native_name)
-                .unwrap_or_else(|| "全部文件夹".into()),
-        );
-        for (folder, count) in &folders {
-            let name = folder
-                .file_name()
-                .map(jwm_file_core::display_native_name)
-                .unwrap_or_default();
-            self.folder.append_text(&format!("{name} · {count}"));
-        }
-        self.folders.replace(folders.into_keys().collect());
-        self.folder.set_active(Some(0));
+        let current = settings
+            .scope
+            .folder
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(jwm_file_core::display_native_name)
+            .unwrap_or_else(|| "全部文件夹".into());
+        set_directory_choices(&self.folder, &current, &folders);
+        self.folders.replace(folders);
         self.folder_path.set_text(
             &settings
                 .scope
                 .folder
                 .as_deref()
-                .map(display_path)
+                .map(|path| crate::native_path::path_text(path).0)
                 .unwrap_or_default(),
         );
         self.up.set_sensitive(settings.scope.folder.is_some());
@@ -1126,13 +1181,12 @@ impl Pane {
         self.file_at(self.list.selected_row()?.index())
     }
 
-    fn filtered_files(&self) -> Vec<SourceFile> {
-        let files = self.files.borrow();
-        self.filtered
-            .borrow()
-            .iter()
-            .filter_map(|&index| files.get(index).cloned())
-            .collect()
+    // Exports can read a snapshot on a worker. Normal in-place updates
+    // remain exclusive unless a report is using that same inventory.
+    fn files_mut(&self) -> RefMut<'_, [SourceFile]> {
+        RefMut::map(self.files.borrow_mut(), |files| {
+            Arc::make_mut(files).as_mut_slice()
+        })
     }
 }
 
@@ -1206,12 +1260,7 @@ impl View {
             return;
         }
         pane.cancel_scan();
-        for file in pane
-            .files
-            .borrow_mut()
-            .iter_mut()
-            .filter(|file| file.full == path)
-        {
+        for file in pane.files_mut().iter_mut().filter(|file| file.full == path) {
             file.identity = identity;
         }
         pane.batch.replace_identity(path, identity);
@@ -1296,7 +1345,7 @@ impl View {
 
     pub(super) fn step_source_preview(self: &Rc<Self>, forward: bool) {
         let pane = &self.source_browser;
-        if pane.filter_timer.borrow().is_some() {
+        if pane.filter_pending() {
             return;
         }
         let Some(row) = pane.list.selected_row() else {
@@ -1318,7 +1367,7 @@ impl View {
             if let Some(item) = pane.list.row_at_index(row as i32) {
                 pane.updating.set(true);
                 pane.list.select_row(Some(&item));
-                pane.gallery.select(item.index());
+                pane.gallery.select(Some(item.index()));
                 pane.updating.set(false);
                 self.preview_source_row(item.index());
             }
@@ -1332,6 +1381,7 @@ impl View {
         self.update(|state| state.source_preferences.dismissed = true);
         pane.updating.set(true);
         pane.list.unselect_all();
+        pane.gallery.select(None);
         pane.updating.set(false);
         pane.show_reader();
         pane.reader.set_visible(false);
@@ -1346,7 +1396,7 @@ impl View {
             state.source_preferences.dismissed = false;
         });
         self.source_browser.offset.set(0);
-        self.render_source_files(false, true);
+        self.render_source_files(SourceChange::Filter);
     }
 
     pub(crate) fn preview_media_paths(&self) -> Vec<PathBuf> {
@@ -1377,7 +1427,7 @@ impl View {
             return;
         }
         if !pane.rendered.get() {
-            if pane.cancel.borrow().is_none() {
+            if pane.scan.borrow().is_none() {
                 self.refresh_source_browser();
             }
             return;
@@ -1408,67 +1458,67 @@ impl View {
             return;
         }
         pane.offset.set(0);
-        pane.cancel_filter();
         if pane.files.borrow().len() < DEFER_FILTER_AT {
-            self.render_source_files(false, true);
-            return;
+            self.render_source_files(SourceChange::Filter);
+        } else {
+            self.queue_source_filter(FILTER_DELAY, SourceChange::Filter);
         }
-        pane.pages.set_sensitive(false);
-        let weak = Rc::downgrade(self);
-        pane.filter_timer.replace(Some(glib::timeout_add_local_once(
-            FILTER_DELAY,
-            move || {
-                if let Some(view) = weak.upgrade() {
-                    let pane = &view.source_browser;
-                    pane.filter_timer.take();
-                    pane.pages.set_sensitive(true);
-                    view.render_source_files(false, true);
-                }
-            },
-        )));
     }
 
-    fn adapt_source_filters(self: &Rc<Self>, resort: bool) {
+    fn refresh_source_priority(&self) {
+        let order = &self.source_browser.order;
+        if order
+            .borrow()
+            .as_ref()
+            .is_some_and(|order| order.by == SortOrder::CollectedFirst)
+        {
+            order.take();
+        }
+    }
+
+    fn adapt_source_filters(self: &Rc<Self>, change: SourceChange) {
         let pane = &self.source_browser;
         if pane.updating.get() {
             return;
         }
-        let Some(state) = self.update(|state| {
-            state.source_preferences.kind = FileCategory::ALL
-                .into_iter()
-                .find(|kind| pane.kind.active_id().as_deref() == Some(kind.id()))
-                .unwrap_or(FileCategory::All);
-            state.source_preferences.order = SortOrder::ALL
-                .into_iter()
-                .find(|order| pane.sort.active_id().as_deref() == Some(order.id()))
-                .unwrap_or(SortOrder::RecentlyAdded);
-            state.source_preferences.filter = pane.filter.text().to_string();
-            state.source_preferences.scope.direct_only = pane.direct_only.is_active();
-            state.source_preferences.scope.age_days = pane
-                .time
-                .active_id()
-                .and_then(|id| id.parse().ok())
-                .unwrap_or_default();
-            state.source_preferences.mark_filter = pane
-                .mark_filter
-                .active_id()
-                .map(|id| id.to_string())
-                .unwrap_or_default();
-            state.source_preferences.layout = pane
-                .layout
-                .active_id()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "list".into());
-            state.source_preferences.selected = None;
-            state.source_preferences.dismissed = false;
-        }) else {
+        if self
+            .update(|state| {
+                state.source_preferences.kind = FileCategory::ALL
+                    .into_iter()
+                    .find(|kind| pane.kind.active_id().as_deref() == Some(kind.id()))
+                    .unwrap_or(FileCategory::All);
+                state.source_preferences.order = SortOrder::ALL
+                    .into_iter()
+                    .find(|order| pane.sort.active_id().as_deref() == Some(order.id()))
+                    .unwrap_or(SortOrder::RecentlyAdded);
+                state.source_preferences.filter = pane.filter.text().to_string();
+                state.source_preferences.scope.direct_only = pane.direct_only.is_active();
+                state.source_preferences.scope.age_days = pane
+                    .time
+                    .active_id()
+                    .and_then(|id| id.parse().ok())
+                    .unwrap_or_default();
+                state.source_preferences.mark_filter = pane
+                    .mark_filter
+                    .active_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                state.source_preferences.layout = pane
+                    .layout
+                    .active_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "list".into());
+                if change != SourceChange::Reorder {
+                    state.source_preferences.selected = None;
+                    state.source_preferences.dismissed = false;
+                }
+            })
+            .is_none()
+        {
             return;
-        };
-        pane.offset.set(0);
-        if resort {
-            sort_files(&mut pane.files.borrow_mut(), state.source_preferences.order);
         }
-        self.render_source_files(false, true);
+        pane.offset.set(0);
+        self.render_source_files(change);
     }
 
     pub(super) fn refresh_source_browser(self: &Rc<Self>) {
@@ -1476,14 +1526,12 @@ impl View {
         let Some(state) = self.current().filter(|state| state.shows_source_files()) else {
             return;
         };
-        pane.tools.basket_set_space(state.space);
+        pane.set_space(state.space);
         let Some(space) = state.space else {
-            pane.batch.set_scope(None);
             pane.clear();
             pane.set_summary("请先创建知识空间。");
             return;
         };
-        pane.batch.set_scope(Some(space));
         let (roots, docs) = {
             let catalog = self.catalog.borrow();
             let roots: Vec<Root> = catalog
@@ -1517,38 +1565,15 @@ impl View {
         let roots = scope.roots.clone();
         pane.scope.replace(Some(scope));
         let epoch = pane.epoch.get();
-        let cancel = Cancellation::default();
-        pane.cancel.replace(Some(cancel.clone()));
+        let scan = Rc::new(scan::Scan::default());
+        pane.scan.replace(Some(scan.clone()));
+        pane.sync_results_busy();
         if !pane.rendered.get() {
             pane.set_summary("正在读取来源文件…");
         }
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || {
-                let mut outcome = scan_roots(&roots, &docs, &cancel)?;
-                let marks = Store::from_environment()
-                    .and_then(|store| store.source_marks(space))
-                    .map_err(|_| ())?;
-                let marks = marks
-                    .into_iter()
-                    .map(|mark| (mark.path.clone(), std::sync::Arc::new(mark)))
-                    .collect::<BTreeMap<_, _>>();
-                if !marks.is_empty() {
-                    for file in &mut outcome.files {
-                        if let Some(mark) = marks.get(&file.full) {
-                            file.mark = mark.clone();
-                        }
-                        if let Some(mark) =
-                            project_path(file).and_then(|project| marks.get(project))
-                        {
-                            file.project_mark = mark.clone();
-                        }
-                    }
-                }
-                let directories = navigation::Directories::build(&outcome.files, &cancel)?;
-                Ok::<_, ()>((outcome, directories))
-            })
-            .await;
+            let result = scan.run(space, roots, docs).await;
             let Some(view) = weak
                 .upgrade()
                 .filter(|view| view.source_browser.epoch.get() == epoch)
@@ -1556,47 +1581,42 @@ impl View {
                 return;
             };
             let pane = &view.source_browser;
-            pane.cancel.take();
-            let Some(state) = view
+            pane.scan.take();
+            pane.sync_results_busy();
+            if !view
                 .current()
-                .filter(|state| state.space == Some(space) && state.shows_source_files())
-            else {
+                .is_some_and(|state| state.space == Some(space) && state.shows_source_files())
+            {
                 return;
             };
             match result {
-                Ok(Ok((mut outcome, directories))) => {
+                Ok((outcome, directories)) => {
                     pane.install_directories(directories);
-                    if state.source_preferences.order != SortOrder::RecentlyAdded {
-                        sort_files(&mut outcome.files, state.source_preferences.order);
-                    }
+                    pane.order.take();
                     let first_render = !pane.rendered.replace(true);
                     pane.batch.reconcile(&outcome.files);
-                    pane.files.replace(outcome.files);
+                    pane.files.replace(Arc::new(outcome.files));
                     pane.truncated.set(outcome.truncated);
                     pane.git_partial.set(outcome.git_partial);
-                    view.render_source_files_with(first_render, false, first_render);
+                    view.render_source_files(if first_render {
+                        SourceChange::FirstScan
+                    } else {
+                        SourceChange::Rescan
+                    });
                 }
                 _ => pane.set_summary("无法读取来源目录。"),
             }
         });
     }
 
-    fn render_source_files(self: &Rc<Self>, restore_page: bool, preview_selection: bool) {
-        self.render_source_files_with(restore_page, preview_selection, false);
-    }
-
-    fn render_source_files_with(
-        self: &Rc<Self>,
-        restore_page: bool,
-        preview_selection: bool,
-        auto_select_tracked: bool,
-    ) {
+    fn render_source_files(self: &Rc<Self>, change: SourceChange) {
         let pane = &self.source_browser;
-        pane.cancel_filter();
         if !pane.rendered.get() {
+            pane.cancel_filter();
             return;
         }
         let Some(mut state) = self.current().filter(|state| state.shows_source_files()) else {
+            pane.cancel_filter();
             return;
         };
         let settings = &mut state.source_preferences;
@@ -1615,42 +1635,39 @@ impl View {
             }
         }
         self.update(|state| state.source_preferences.scope = settings.scope.clone());
-        let auto_preview = !settings.dismissed
-            && (preview_selection || state.document.is_none() || pane.showing_preview());
-        let query = FilenameQuery::new(&settings.filter);
-        let now = SystemTime::now();
+        if pane.files.borrow().len() >= DEFER_FILTER_AT {
+            self.queue_source_filter(std::time::Duration::ZERO, change);
+            return;
+        }
+        pane.cancel_filter();
+        let matches = filter::project(&pane.files.borrow(), settings, pane.order.borrow().as_ref());
+        self.render_source_matches(state, matches, change);
+    }
+
+    fn render_source_matches(
+        self: &Rc<Self>,
+        mut state: TabState,
+        filter::Matches {
+            order,
+            counts,
+            tracked_total,
+            selected,
+            mut rows,
+        }: filter::Matches,
+        change: SourceChange,
+    ) {
+        let pane = &self.source_browser;
+        pane.order.replace(order);
+        let settings = &mut state.source_preferences;
+        // install_directories clears navigation before replacing the file
+        // snapshot. A reorder racing that refresh must verify files again.
+        let same_inventory = pane.navigation.borrow().is_some();
         pane.updating.set(true);
         let files = pane.files.borrow();
         pane.render_navigation(settings);
-        let mut counts = [[0usize; FileCategory::ALL.len()]; 2];
-        let mut tracked_total = 0;
-        let mut matches = Vec::new();
-        for (index, file) in files.iter().enumerate() {
-            tracked_total += usize::from(file.git_tracked);
-            if !settings.scope.matches(file, now) || !query.matches(file) {
-                continue;
-            }
-            let marked = match settings.mark_filter.as_str() {
-                "starred" => file.mark.starred || file.project_mark.starred,
-                "noted" => !file.mark.note.is_empty() || !file.project_mark.note.is_empty(),
-                "important" | "todo" | "done" => {
-                    file.mark.label.id() == settings.mark_filter
-                        || file.project_mark.label.id() == settings.mark_filter
-                }
-                _ => true,
-            };
-            if marked {
-                let group = &mut counts[usize::from(file.git_tracked)];
-                group[FileCategory::All as usize] += 1;
-                group[file.category as usize] += 1;
-                if settings.kind.matches(file) {
-                    matches.push(index);
-                }
-            }
-        }
         let tracked_matches = counts[1][FileCategory::All as usize];
         let untracked_matches = counts[0][FileCategory::All as usize];
-        if auto_select_tracked
+        if change == SourceChange::FirstScan
             && !settings.git_tracked
             && untracked_matches == 0
             && tracked_matches > 0
@@ -1677,28 +1694,29 @@ impl View {
             );
         }
         pane.kind.set_active_id(Some(settings.kind.id()));
-        matches.retain(|&index| files[index].git_tracked == settings.git_tracked);
-        if settings.layout == "grouped" {
-            matches.sort_by_cached_key(|&index| {
-                project_path(&files[index]).unwrap_or(&files[index].root)
-            });
-        }
-
-        let selected = settings
-            .selected
-            .as_ref()
-            .and_then(|path| matches.iter().position(|&index| &files[index].full == path));
-        let offset = if restore_page {
-            selected.map_or(0, |index| index / PAGE_SIZE * PAGE_SIZE)
-        } else {
-            pane.offset
+        let matches = std::mem::take(&mut rows[usize::from(settings.git_tracked)]);
+        let selected = selected.and_then(|file| matches.iter().position(|&index| index == file));
+        let keep_preview = matches!(change, SourceChange::Reorder | SourceChange::Marks)
+            && same_inventory
+            && selected.is_some()
+            && pane.showing_preview()
+            && pane
+                .selected_file()
+                .is_some_and(|file| settings.selected.as_ref() == Some(&file.full));
+        let auto_preview = !settings.dismissed
+            && !keep_preview
+            && (matches!(change, SourceChange::Filter | SourceChange::Reorder)
+                || state.document.is_none()
+                || pane.showing_preview());
+        let offset = match selected {
+            Some(index) => index / PAGE_SIZE * PAGE_SIZE,
+            None if change == SourceChange::Rescan => pane
+                .offset
                 .get()
-                .min(matches.len().saturating_sub(1) / PAGE_SIZE * PAGE_SIZE)
+                .min(matches.len().saturating_sub(1) / PAGE_SIZE * PAGE_SIZE),
+            None => 0,
         };
-        let row = selected
-            .and_then(|index| index.checked_sub(offset))
-            .filter(|&i| i < PAGE_SIZE)
-            .unwrap_or(0);
+        let row = selected.map_or(0, |index| index % PAGE_SIZE);
         let source = pane.scope.borrow().as_ref().and_then(|scope| {
             let [root] = scope.roots.as_slice() else {
                 return None;
@@ -1727,7 +1745,7 @@ impl View {
         };
         pane.set_summary(&summary);
         pane.sync_filter_badge(settings);
-        pane.filtered.replace(matches);
+        pane.filtered.replace(Arc::new(matches));
         drop(files);
         self.render_source_page(&state, offset, row, auto_preview);
     }
@@ -1752,21 +1770,13 @@ impl View {
         let end = (offset + PAGE_SIZE).min(matches.len());
         pane.visible.replace(matches[offset..end].to_vec());
         let mut previous_project = None;
+        let mut old = pane.descriptions.take().into_iter();
+        let mut descriptions = Vec::with_capacity(end - offset);
         for &index in &matches[offset..end] {
             let file = &files[index];
-            let row = file_row(
-                file,
-                &display_path(&file.relative),
-                settings.layout != "compact",
-            );
-            if let Some(content) = row.child() {
-                row.set_child(None::<&gtk::Widget>);
-                let body = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-                body.append(&pane.batch.check(file));
-                content.set_hexpand(true);
-                body.append(&content);
-                row.set_child(Some(&body));
-            }
+            let (row, description) =
+                row::bind(file, &pane.batch, settings.layout != "compact", old.next());
+            descriptions.push(description);
             if settings.layout == "grouped" {
                 let project = project_path(file).unwrap_or(&file.root);
                 if previous_project != Some(project) {
@@ -1788,7 +1798,14 @@ impl View {
             }
             pane.list.append(&row);
         }
-        let selected_row = pane.list.row_at_index(row as i32);
+        pane.descriptions.replace(descriptions);
+        // A dismissed preview keeps its page anchor, but selecting the row
+        // again must still emit a change, even on a one-item page.
+        let selected_row = if settings.dismissed {
+            None
+        } else {
+            pane.list.row_at_index(row as i32)
+        };
         pane.list.select_row(selected_row.as_ref());
         pane.gallery_large.set_visible(settings.layout == "gallery");
         if settings.layout == "gallery" {
@@ -1797,8 +1814,12 @@ impl View {
                 .map(|&index| files[index].clone())
                 .collect();
             if let Some(space) = state.space {
-                pane.gallery
-                    .render(space, page_files, row as i32, &pane.batch);
+                pane.gallery.render(
+                    space,
+                    page_files,
+                    selected_row.as_ref().map(|row| row.index()),
+                    &pane.batch,
+                );
             }
             pane.presentation.set_visible_child_name("gallery");
         } else {
@@ -1889,7 +1910,7 @@ impl View {
     }
 
     fn open_source_browser_row(self: &Rc<Self>, row: i32) {
-        if self.pending.borrow().is_some() {
+        if self.pending.borrow().is_some() || self.source_browser.filter_pending() {
             return;
         }
         let Some(state) = self.current() else {
@@ -1994,112 +2015,6 @@ pub(super) fn file_kind_badge(name: &OsStr) -> &'static str {
     }
 }
 
-fn file_category_icon(category: FileCategory) -> (&'static str, &'static str) {
-    match category {
-        FileCategory::Markdown => ("text-x-generic-symbolic", "jwm-knowledge-file-icon-md"),
-        FileCategory::Pdf => ("x-office-document-symbolic", "jwm-knowledge-file-icon-pdf"),
-        FileCategory::Code => (
-            "utilities-terminal-symbolic",
-            "jwm-knowledge-file-icon-code",
-        ),
-        FileCategory::Image => ("image-x-generic-symbolic", "jwm-knowledge-file-icon-image"),
-        FileCategory::Audio | FileCategory::Video => (
-            "media-playback-start-symbolic",
-            "jwm-knowledge-file-icon-media",
-        ),
-        _ => ("text-x-generic-symbolic", "jwm-knowledge-file-icon-md"),
-    }
-}
-
-fn file_row(file: &SourceFile, rel_text: &str, details: bool) -> gtk::ListBoxRow {
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    body.set_margin_top(5);
-    body.set_margin_bottom(5);
-    body.set_margin_start(8);
-    body.set_margin_end(8);
-
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let (icon_name, icon_tint) = file_category_icon(file.category);
-    let icon = gtk::Image::from_icon_name(icon_name);
-    icon.set_pixel_size(14);
-    icon.add_css_class("jwm-knowledge-file-icon");
-    icon.add_css_class(icon_tint);
-    icon.set_valign(gtk::Align::Center);
-    top.append(&icon);
-    let badge = gtk::Label::new(Some(file.category.label()));
-    badge.add_css_class("jwm-knowledge-badge");
-    top.append(&badge);
-    if file.git_tracked {
-        let label = gtk::Label::new(Some("Git 跟踪"));
-        label.add_css_class("jwm-knowledge-badge");
-        top.append(&label);
-    }
-    if file.mark.starred {
-        let star = gtk::Label::new(Some("★"));
-        star.add_css_class("jwm-knowledge-badge");
-        top.append(&star);
-    }
-    if !file.mark.label.id().is_empty() {
-        let label = gtk::Label::new(Some(file.mark.label.label()));
-        label.add_css_class("jwm-knowledge-badge");
-        top.append(&label);
-    }
-
-    let file_name = file
-        .relative
-        .file_name()
-        .map(jwm_file_core::display_native_name)
-        .unwrap_or_else(|| rel_text.to_owned());
-    let name_label = gtk::Label::builder()
-        .label(&file_name)
-        .xalign(0.0)
-        .hexpand(true)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .build();
-    name_label.add_css_class("jwm-knowledge-row-title");
-    top.append(&name_label);
-
-    if file.collected_id.is_some() {
-        let collected = gtk::Label::new(Some("已收藏"));
-        collected.add_css_class("jwm-knowledge-badge-collected");
-        top.append(&collected);
-    }
-    body.append(&top);
-
-    if let Some(parent) = file
-        .relative
-        .parent()
-        .filter(|parent| details && !parent.as_os_str().is_empty())
-    {
-        let sub = gtk::Label::builder()
-            .label(format!(
-                "{} · {}",
-                display_path(parent),
-                file_size(file.bytes)
-            ))
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .build();
-        sub.add_css_class("dim-label");
-        sub.add_css_class("jwm-knowledge-row-path");
-        body.append(&sub);
-    }
-    if details && !file.mark.note.is_empty() {
-        let note = gtk::Label::builder()
-            .label(file.mark.note.lines().next().unwrap_or_default())
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .build();
-        note.add_css_class("dim-label");
-        body.append(&note);
-    }
-
-    gtk::ListBoxRow::builder()
-        .child(&body)
-        .tooltip_text(display_path(&file.full))
-        .build()
-}
-
 fn file_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
@@ -2199,6 +2114,7 @@ mod tests {
     #[test]
     #[ignore = "requires an isolated XDG profile and native GTK display"]
     fn native_project_folder_scope_preserves_filters_and_preview() {
+        use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
         let data =
             PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
         assert!(data.starts_with(std::env::temp_dir()));
@@ -2208,11 +2124,23 @@ mod tests {
         fs::write(source.join("project-a/overview.txt"), "Overview").unwrap();
         fs::write(
             source.join("project-a/eval/metrics.csv"),
-            "step,score\n1,2\n",
+            format!("step,score{}\n1,2\n", ",extra".repeat(24)),
         )
         .unwrap();
         fs::write(source.join("project-a/eval/plots/curve.txt"), "Curve").unwrap();
         fs::write(source.join("project-b/other.txt"), "Other").unwrap();
+        let exact = [
+            (OsString::from("space "), "trailing.txt"),
+            (OsString::from("space"), "plain.txt"),
+            (OsString::from_vec(b"memo-\x80".to_vec()), "raw.txt"),
+            (OsString::from(r"memo-\x80"), "literal.txt"),
+            (OsString::from("memo-�"), "replacement.txt"),
+        ];
+        for (name, child) in &exact {
+            let path = source.join("project-b").join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(child), child).unwrap();
+        }
         gtk::init().unwrap();
         let mut store = Store::from_environment().unwrap();
         let space = store.create_space("Navigation parity").unwrap();
@@ -2234,11 +2162,11 @@ mod tests {
         );
         let window = app.active_window().unwrap();
         gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
-        let project: gtk::ComboBoxText = named(window.upcast_ref(), "jwm-knowledge-source-project")
+        let project: gtk::DropDown = named(window.upcast_ref(), "jwm-knowledge-source-project")
             .unwrap()
             .downcast()
             .unwrap();
-        let folder: gtk::ComboBoxText = named(window.upcast_ref(), "jwm-knowledge-source-folder")
+        let folder: gtk::DropDown = named(window.upcast_ref(), "jwm-knowledge-source-folder")
             .unwrap()
             .downcast()
             .unwrap();
@@ -2255,28 +2183,169 @@ mod tests {
             .unwrap()
             .downcast()
             .unwrap();
+        let results = list.ancestor(gtk::Stack::static_type()).unwrap();
+        let summary: gtk::Label = named(window.upcast_ref(), "jwm-knowledge-source-summary")
+            .unwrap()
+            .downcast()
+            .unwrap();
+        // Inspect the first read before draining its completion, even for
+        // the small fixture where it can finish in the next dispatch.
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let dispatch = || {
+            assert!(Instant::now() < deadline);
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        while !query.is_mapped() {
+            dispatch();
+        }
+        // Edit the filename filter while the initial source attachment is
+        // pending. The reply must not turn a selection into a caret at zero.
+        query.set_text("dir:project");
+        query.select_region(4, 11);
+        while summary.text() != "正在读取来源文件…" {
+            assert!(list.row_at_index(0).is_none());
+            dispatch();
+        }
+        assert_busy(&results, true);
         wait(|| list.row_at_index(3).is_some());
-        project.set_active(Some(1));
+        assert_busy(&results, false);
+        assert_eq!(query.text(), "dir:project");
+        assert_eq!(query.selection_bounds(), Some((4, 11)));
+        query.set_text("");
+        project.set_selected(1);
         wait(|| list.row_at_index(2).is_some() && list.row_at_index(3).is_none());
         direct.set_active(true);
         wait(|| list.row_at_index(0).is_some() && list.row_at_index(1).is_none());
-        folder.set_active(Some(1));
+        folder.set_selected(1);
         wait(|| {
-            folder.active_text().is_some_and(|name| name == "eval")
+            folder
+                .selected_item()
+                .and_downcast::<gtk::StringObject>()
+                .is_some_and(|item| item.string() == "eval")
                 && list.row_at_index(0).is_some()
                 && list.row_at_index(1).is_none()
         });
+        let close: gtk::Button = named(window.upcast_ref(), "jwm-knowledge-source-close-preview")
+            .unwrap()
+            .downcast()
+            .unwrap();
+        let preview = named(window.upcast_ref(), "jwm-knowledge-source-preview").unwrap();
+        let text = named(&preview, "jwm-knowledge-source-preview-text")
+            .unwrap()
+            .downcast::<gtk::TextView>()
+            .unwrap()
+            .buffer();
+        wait(|| {
+            let table = text.text(&text.start_iter(), &text.end_iter(), false);
+            table.contains("24 列") && !table.contains("查看源码")
+        });
+        assert_busy(&preview, false);
+        let row = list.selected_row().unwrap();
+        close.emit_clicked();
+        list.select_row(Some(&row));
+        assert_busy(&preview, true);
+        // Close before a worker result can reach the UI.
+        close.emit_clicked();
+        assert_busy(&preview, false);
+        list.select_row(Some(&row));
+        assert_busy(&preview, true);
         direct.set_active(false);
         query.set_text("dir:plots curve");
         wait(|| list.row_at_index(0).is_some() && list.row_at_index(1).is_none());
+        wait(|| text.text(&text.start_iter(), &text.end_iter(), false) == "Curve");
+        assert_busy(&preview, false);
+
+        // Closing a preview clears both representations, including across
+        // layout changes. A single click on the same file must reopen it.
+        let layout = named(window.upcast_ref(), "jwm-knowledge-source-layout")
+            .unwrap()
+            .downcast::<gtk::ComboBoxText>()
+            .unwrap();
+        let gallery = named(window.upcast_ref(), "jwm-knowledge-source-gallery")
+            .unwrap()
+            .downcast::<gtk::FlowBox>()
+            .unwrap();
+        assert!(layout.set_active_id(Some("gallery")));
+        wait(|| gallery.selected_children().len() == 1);
+        close.emit_clicked();
+        assert!(list.selected_row().is_none());
+        assert!(gallery.selected_children().is_empty());
+        assert!(layout.set_active_id(Some("list")));
+        assert!(list.selected_row().is_none());
+        assert!(layout.set_active_id(Some("gallery")));
+        wait(|| gallery.child_at_index(0).is_some());
+        assert!(gallery.selected_children().is_empty());
+        let child = gallery.child_at_index(0).unwrap();
+        gallery.select_child(&child);
+        assert_busy(&preview, true);
+        gallery.unselect_all();
+        assert!(list.selected_row().is_none());
+        assert_busy(&preview, false);
+        gallery.select_child(&child);
+        assert_busy(&preview, true);
+        list.unselect_all();
+        assert!(gallery.selected_children().is_empty());
+        assert_busy(&preview, false);
+        gallery.select_child(&child);
+        wait(|| text.text(&text.start_iter(), &text.end_iter(), false) == "Curve");
+        assert_busy(&preview, false);
+        text.select_range(&text.iter_at_offset(1), &text.iter_at_offset(4));
+        for (control, id) in [
+            ("jwm-knowledge-source-sort", "name"),
+            ("jwm-knowledge-source-layout", "grouped"),
+            ("jwm-knowledge-source-layout", "list"),
+        ] {
+            let control = named(window.upcast_ref(), control)
+                .unwrap()
+                .downcast::<gtk::ComboBoxText>()
+                .unwrap();
+            assert!(control.set_active_id(Some(id)));
+            assert_eq!(
+                text.selection_bounds()
+                    .map(|(a, b)| (a.offset(), b.offset())),
+                Some((1, 4)),
+                "{id} discarded the preview text selection"
+            );
+        }
         assert!(store.documents(space, None).unwrap().is_empty());
         gtk::prelude::WidgetExt::activate_action(&window, "win.files-mode", None).unwrap();
         gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
         wait(|| {
             query.text() == "dir:plots curve"
-                && folder.active_text().is_some_and(|name| name == "eval")
+                && folder
+                    .selected_item()
+                    .and_downcast::<gtk::StringObject>()
+                    .is_some_and(|item| item.string() == "eval")
                 && list.row_at_index(0).is_some()
         });
+        query.set_text("");
+        let address: gtk::Entry = named(window.upcast_ref(), "jwm-knowledge-source-folder-path")
+            .unwrap()
+            .downcast()
+            .unwrap();
+        for (name, child) in exact {
+            let path = source.join("project-b").join(&name);
+            let (text, uri) = crate::native_path::path_text(&path);
+            if uri {
+                address.set_text(&text);
+            } else {
+                address.set_text(path.strip_prefix(&source).unwrap().to_str().unwrap());
+            }
+            for _ in 0..2 {
+                address.emit_activate();
+                assert_eq!(
+                    address.text(),
+                    text,
+                    "directory address changed its spelling"
+                );
+                assert!(list.row_at_index(1).is_none());
+                let row = list.row_at_index(0).unwrap();
+                assert_eq!(row.tooltip_text().unwrap(), display_path(&path.join(child)));
+            }
+        }
         window.close();
     }
 

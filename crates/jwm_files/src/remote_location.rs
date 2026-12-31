@@ -188,7 +188,7 @@ impl RemoteLocation {
         }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         match self {
             Self::Sftp { path, .. } => path,
             Self::Docker(location) => &location.path,

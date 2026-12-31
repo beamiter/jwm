@@ -605,8 +605,7 @@ impl Scene {
     /// Union of all primitives carrying one semantic identity.
     #[must_use]
     pub fn bounds_for(&self, id: NodeId) -> Option<Rect> {
-        let nodes: Vec<_> = self.nodes_for(id).collect();
-        component_bounds(&nodes)
+        component_bounds(self.nodes_for(id))
     }
 
     /// Compute paint damage from stable semantic node identities.
@@ -622,48 +621,73 @@ impl Scene {
             return damage;
         }
 
-        let mut seen = HashSet::new();
-        let ids = previous
-            .nodes
-            .iter()
-            .chain(&self.nodes)
-            .map(SceneNode::id)
-            .filter(|id| seen.insert(*id));
-
-        for id in ids {
-            let old_nodes: Vec<_> = previous.nodes_for(id).collect();
-            let new_nodes: Vec<_> = self.nodes_for(id).collect();
-            if old_nodes == new_nodes {
-                continue;
-            }
-            if let Some(bounds) = component_bounds(&old_nodes) {
-                damage.add(bounds);
-            }
-            if let Some(bounds) = component_bounds(&new_nodes) {
-                damage.add(bounds);
+        // Corresponding primitives line up on most frames. Only changed
+        // components need their bounds gathered, often just a clock label.
+        let mut changed = HashSet::new();
+        let mut same_order = previous.nodes.len() == self.nodes.len();
+        if same_order {
+            for (old, new) in previous.nodes.iter().zip(&self.nodes) {
+                if old == new {
+                    continue;
+                }
+                if old.id() != new.id() {
+                    same_order = false;
+                    break;
+                }
+                changed.insert(old.id());
             }
         }
-
-        // Per-component equality cannot observe display-list reordering.
-        // Reordering may coincide with additions or removals, so comparing ID
-        // counts is insufficient: unchanged overlapping nodes can still
-        // produce different pixels. Conservatively repaint every old and new
-        // bound whenever semantic display-list order changes.
-        let previous_order: Vec<_> = previous.nodes.iter().map(SceneNode::id).collect();
-        let current_order: Vec<_> = self.nodes.iter().map(SceneNode::id).collect();
-        if previous_order != current_order {
-            for node in previous.nodes.iter().chain(&self.nodes) {
-                damage.add(node.bounds());
+        if same_order {
+            // A component can span non-adjacent primitives. Invalidate its
+            // entire old and new bounds in first-appearance order.
+            for id in previous.nodes.iter().map(SceneNode::id) {
+                if changed.is_empty() {
+                    break;
+                }
+                if changed.remove(&id) {
+                    for scene in [previous, self] {
+                        if let Some(bounds) = scene.bounds_for(id) {
+                            damage.add(bounds);
+                        }
+                    }
+                }
             }
+            return damage;
+        }
+
+        // A changed order needs a per-component comparison. Reuse the
+        // storage for both groups as we walk the display list.
+        let mut seen = HashSet::new();
+        let mut old_nodes = Vec::new();
+        let mut new_nodes = Vec::new();
+        for id in previous.nodes.iter().chain(&self.nodes).map(SceneNode::id) {
+            if !seen.insert(id) {
+                continue;
+            }
+            old_nodes.clear();
+            new_nodes.clear();
+            old_nodes.extend(previous.nodes_for(id));
+            new_nodes.extend(self.nodes_for(id));
+            if old_nodes != new_nodes {
+                for nodes in [&old_nodes, &new_nodes] {
+                    if let Some(bounds) = component_bounds(nodes.iter().copied()) {
+                        damage.add(bounds);
+                    }
+                }
+            }
+        }
+        // Reordering also changes pixels where unchanged primitives
+        // overlap, including when items were inserted or removed.
+        for node in previous.nodes.iter().chain(&self.nodes) {
+            damage.add(node.bounds());
         }
         damage
     }
 }
 
-fn component_bounds(nodes: &[&SceneNode]) -> Option<Rect> {
+fn component_bounds<'a>(nodes: impl Iterator<Item = &'a SceneNode>) -> Option<Rect> {
     nodes
-        .iter()
-        .map(|node| node.bounds())
+        .map(SceneNode::bounds)
         .filter(|bounds| !bounds.is_empty())
         .reduce(Rect::union)
 }
@@ -4889,6 +4913,27 @@ mod tests {
         let damage = current.damage_from(&previous);
         assert_eq!(damage.regions().len(), 1);
         assert_eq!(damage.regions()[0], Rect::new(10.0, 5.0, 100.0, 20.0));
+    }
+
+    #[test]
+    fn damage_keeps_disjoint_parts_of_a_component_in_first_appearance_order() {
+        let label = |id, x, text| damage_node(id, Rect::new(x, 5.0, 10.0, 20.0), text);
+        let previous = damage_scene(vec![
+            label(NodeId::Clock, 10.0, "hour"),
+            label(NodeId::Client, 120.0, "old title"),
+            label(NodeId::Client, 150.0, "icon"),
+            label(NodeId::Clock, 65.0, "minute"),
+        ]);
+        let mut current = previous.clone();
+        current.nodes[1] = label(NodeId::Client, 115.0, "new title");
+        current.nodes[3] = label(NodeId::Clock, 60.0, "next minute");
+        assert_eq!(
+            current.damage_from(&previous).regions(),
+            &[
+                Rect::new(10.0, 5.0, 65.0, 20.0),
+                Rect::new(115.0, 5.0, 45.0, 20.0)
+            ]
+        );
     }
 
     #[test]

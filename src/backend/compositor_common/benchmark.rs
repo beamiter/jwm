@@ -98,6 +98,16 @@ pub struct SystemInfo {
     pub resolution: String,
 }
 
+impl SystemInfo {
+    pub(crate) fn from_gl(renderer: &str, version: &str, width: u32, height: u32) -> Self {
+        Self {
+            gpu: renderer.to_owned(),
+            driver: version.to_owned(),
+            resolution: format!("{width}x{height}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchmarkConfig {
     pub blur_enabled: bool,

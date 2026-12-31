@@ -63,6 +63,10 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         return bus.call_sync(destination,path,iface,method,parameters,None,Gio.DBusCallFlags.NONE,3000,None)
     def value(name):
         return call("org.freedesktop.DBus.Properties","Get",GLib.Variant("(ss)",(interface,name))).get_child_value(0).get_variant()
+    def read_positions():
+        direct=value("Position").unpack()
+        properties=call("org.freedesktop.DBus.Properties","GetAll",GLib.Variant("(s)",(interface,)))
+        return direct,properties.unpack()[0]["Position"]
     def wait(predicate):
         deadline = time.monotonic()+12
         while time.monotonic()<deadline:
@@ -92,6 +96,18 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         return result.stdout.splitlines()[0] if result.returncode==0 and result.stdout.strip() else None
     def button(name):
         return next((node for node in nodes() if node.name==name and node.getRoleName()=="push button"),None)
+    def timeline():
+        return next((node.queryValue() for node in nodes()
+                     if node.name=="Playback position" and node.getRoleName()=="slider"
+                     and node.queryValue().maximumValue>=9),None)
+    def windows():
+        result=subprocess.run(["xdotool","search","--onlyvisible","--all","--pid",str(process.pid),
+            "--name","^JWM Video$"],capture_output=True,text=True,check=True)
+        return set(result.stdout.splitlines())
+    def focus(window):
+        subprocess.run(["xdotool","windowfocus","--sync",window],timeout=4,check=True)
+    def current_track():
+        return value("Metadata").lookup_value("mpris:trackid",None).unpack()
     try:
         wait(lambda: value("PlaybackStatus").unpack()=="Playing")
         wait(lambda: value("Position").unpack()>150_000)
@@ -102,8 +118,27 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         assert metadata.lookup_value("mpris:length",None).unpack()>=9_000_000
         pause=wait(lambda: button("Pause"));assert pause.queryAction().doAction(0)
         wait(lambda: value("PlaybackStatus").unpack()=="Paused")
+        slider=wait(timeline)
+        # The system may send a burst before even the first flush has
+        # finished. Each relative jump must continue the previous one.
+        call(interface,"SetPosition",GLib.Variant("(ox)",(track.unpack(),3_000_000)))
+        for offset in (1_000_000, 1_000_000, -1_000_000, 2_000_000):
+            call(interface,"Seek",GLib.Variant("(x)",(offset,)))
+        wait(lambda: 5.9 <= slider.currentValue <= 6.1
+             and 5_900_000 <= value("Position").unpack() <= 6_100_000)
+        assert value("PlaybackStatus").unpack()=="Paused" and current_track()==track.unpack()
+        print("PASS Video paused absolute and consecutive relative seeks reach the same slider and clock position")
+        # A stale system request cannot cancel a valid drag. A successful
+        # one must supersede even the last still-throttled slider change.
+        slider.currentValue=3.
+        slider.currentValue=7.
+        call(interface,"SetPosition",GLib.Variant("(ox)",("/org/jwm/Video/stale",1_000_000)))
+        wait(lambda:6.9<=slider.currentValue<=7.2 and 6_900_000<=value("Position").unpack()<=7_200_000)
+        slider.currentValue=3.
+        slider.currentValue=8.
         call(interface,"SetPosition",GLib.Variant("(ox)",(track.unpack(),2_000_000)))
         wait(lambda: 1_900_000<=value("Position").unpack()<=2_200_000)
+        wait(lambda:1.9<=slider.currentValue<=2.2 and 1_900_000<=value("Position").unpack()<=2_200_000)
         wait(lambda: any(name=="Seeked" and 1_900_000<=values[0]<=2_200_000 for name,values in signals))
         call(interface,"SetPosition",GLib.Variant("(ox)",("/org/jwm/Video/stale",7_000_000)))
         assert 1_900_000<=value("Position").unpack()<=2_200_000
@@ -132,7 +167,21 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         from gi.repository import GdkPixbuf
         image=GdkPixbuf.Pixbuf.new_from_file(str(screenshot_path))
         assert (image.get_width(),image.get_height())==(160,90)
-        speed=wait(lambda:next((node for node in nodes() if node.getRoleName()=="spin button"),None))
+        speed=wait(lambda:next((node for node in nodes() if node.getRoleName()=="spin button"
+            and node.queryValue().minimumValue==.25 and node.queryValue().maximumValue==4.
+            and node.getState().contains(pyatspi.STATE_SENSITIVE)),None))
+        main,=windows()
+        focus(main)
+        subprocess.run(["xdotool","key","--clearmodifiers","alt+s"],check=True,timeout=4)
+        wait(lambda:speed.getState().contains(pyatspi.STATE_FOCUSED))
+        subprocess.run(["xdotool","key","--clearmodifiers","ctrl+a","2"],check=True,timeout=4)
+        # Hold the uncommitted text across several transport refreshes.
+        time.sleep(.25)
+        assert speed.queryValue().currentValue==value("Rate").unpack()==1.
+        subprocess.run(["xdotool","key","Return"],check=True,timeout=4)
+        wait(lambda:speed.queryValue().currentValue==value("Rate").unpack()==2.)
+        assert current_track()==track.unpack() and value("PlaybackStatus").unpack()=="Paused"
+        print("PASS focused speed entry preserves keyboard input until Return")
         speed.queryValue().currentValue=3.
         wait(lambda:abs(value("Rate").unpack()-3.)<.001)
         assert value("MinimumRate").unpack()==.25 and value("MaximumRate").unpack()==4.
@@ -149,6 +198,10 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         assert wait(lambda:button("Set A")).queryAction().doAction(0)
         wait(lambda:any("A 2.000 s" in node.name for node in nodes()))
         call(interface,"SetPosition",GLib.Variant("(ox)",(track.unpack(),4_000_000)))
+        # During the flush a live read can still see the previous paused
+        # frame. Neither Get nor GetAll may briefly report a rewind to zero.
+        for observed in read_positions():
+            assert min(abs(observed-p) for p in (2_000_000,4_000_000))<=50_000,observed
         wait(lambda:3_950_000<=value("Position").unpack()<=4_050_000)
         assert wait(lambda:button("Set B")).queryAction().doAction(0)
         wait(lambda:any("B 4.000 s" in node.name for node in nodes()))
@@ -185,19 +238,109 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         restored=value("Metadata").lookup_value("mpris:trackid",None).unpack()
         assert restored!=track.unpack(),"new process owns a new track identity"
         call(interface,"Stop");wait(lambda:value("PlaybackStatus").unpack()=="Stopped")
+        assert read_positions()==(0,0)
+        for second_command in ("Pause", "PlayPause"):
+            # Keep the restored rate. Its preroll must honor the latest command.
+            call(interface, "Play")
+            call(interface, second_command)
+            wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+            held=value("Position").unpack()
+            time.sleep(.18)
+            assert value("PlaybackStatus").unpack()=="Paused", second_command
+            assert abs(value("Position").unpack()-held)<50_000
+            assert current_track()==restored
+            call(interface,"Stop");wait(lambda:value("PlaybackStatus").unpack()=="Stopped")
+            assert read_positions()==(0,0)
         call(interface,"Play");wait(lambda:value("PlaybackStatus").unpack()=="Playing")
         assert value("Position").unpack()<1_000_000
+        call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        first_slider=wait(timeline)
+        first_window,=windows()
         explicit=root/"explicit.mp4";explicit.write_bytes(video.read_bytes())
         subprocess.run([str(args.binary),"--",str(explicit)],env=environment,check=True,timeout=8,stdout=log,stderr=log)
         wait(lambda:value("Metadata").lookup_value("xesam:url",None).unpack()==explicit.as_uri())
         assert value("Metadata").lookup_value("mpris:trackid",None).unpack()!=restored
+        wait(lambda:value("PlaybackStatus").unpack()=="Playing")
+        second_window,=windows()-{first_window}
+        second_track=current_track()
+        call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        start=len(signals)
+        call(interface,"SetPosition",GLib.Variant("(ox)",(second_track,4_000_000)))
+        wait(lambda:abs(value("Position").unpack()-4_000_000)<150_000
+             and any(n=="Seeked" and abs(v[0]-4_000_000)<150_000 for n,v in signals[start:]))
+        # Seek the other window to the very same timestamp. It must move,
+        # but it cannot announce a seek for the still-active second player.
+        start=len(signals)
+        assert first_slider.currentValue<2.
+        first_slider.currentValue=4.
+        wait(lambda:abs(first_slider.currentValue-4.)<.15)
+        time.sleep(.16)
+        wait(lambda:current_track()==second_track and abs(value("Position").unpack()-4_000_000)<150_000)
+        assert not any(n=="Seeked" for n,_ in signals[start:]),signals[start:]
+        focus(first_window)
+        wait(lambda:current_track()==restored and abs(value("Position").unpack()-4_000_000)<150_000)
+        start=len(signals)
+        call(interface,"SetPosition",GLib.Variant("(ox)",(restored,0)))
+        wait(lambda:read_positions()==(0,0) and first_slider.currentValue==0
+             and any(n=="Seeked" and v[0]==0 for n,v in signals[start:]))
+        call(interface,"SetPosition",GLib.Variant("(ox)",(restored,1_500_000)))
+        wait(lambda:abs(value("Position").unpack()-1_500_000)<150_000)
+        focus(second_window)
+        wait(lambda:current_track()==second_track and abs(value("Position").unpack()-4_000_000)<150_000)
+        assert [v[0] for n,v in signals[start:] if n=="Seeked" and v[0]==0]==[0]
+        print("PASS latest system seek and per-window slider/Seeked ownership across focus changes")
+        # Return during a flush. Each property query can observe either
+        # confirmed time of the first player, never zero or the other player.
+        focus(first_window)
+        wait(lambda:current_track()==restored and abs(value("Position").unpack()-1_500_000)<150_000)
+        call(interface,"SetPosition",GLib.Variant("(ox)",(restored,7_000_000)))
+        focus(second_window)
+        wait(lambda:current_track()==second_track and abs(value("Position").unpack()-4_000_000)<150_000)
+        focus(first_window)
+        wait(lambda:current_track()==restored)
+        positions=read_positions()
+        assert all(min(abs(p-1_500_000),abs(p-7_000_000))<150_000 for p in positions),positions
+        wait(lambda:abs(value("Position").unpack()-7_000_000)<150_000)
+        call(interface,"SetPosition",GLib.Variant("(ox)",(restored,1_500_000)))
+        wait(lambda:abs(value("Position").unpack()-1_500_000)<150_000)
+        focus(second_window)
+        wait(lambda:current_track()==second_track and abs(value("Position").unpack()-4_000_000)<150_000)
+        print("PASS the selected player's last confirmed time survives a focus round trip")
+        # Exercise the GTK EOS handler, which pauses before a later Play.
+        call(interface,"SetPosition",GLib.Variant("(ox)",(second_track,9_500_000)))
+        wait(lambda:abs(value("Position").unpack()-9_500_000)<100_000)
+        call(interface,"Play")
+        wait(lambda:value("PlaybackStatus").unpack()=="Paused"
+             and any(node.name=="Playback finished" for node in nodes()))
+        call(interface,"Play")
+        wait(lambda:value("PlaybackStatus").unpack()=="Playing"
+             and 200_000<value("Position").unpack()<1_500_000)
+        assert current_track()==second_track
+        call(interface,"Pause")
+        wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        print("PASS same-track playback advances after reaching EOS")
         broken=root/"broken.mp4";broken.write_bytes(b"invalid video file")
         subprocess.run([str(args.binary),"--",str(broken)],env=environment,check=True,timeout=8,stdout=log,stderr=log)
         wait(lambda:value("Metadata").lookup_value("xesam:url",None).unpack()==broken.as_uri() and value("PlaybackStatus").unpack()=="Stopped")
+        assert read_positions()==(0,0)
+        # Quit must preserve the last focused video even when an older
+        # paused window and an unplayable window are still open.
+        focus(first_window)
+        wait(lambda:current_track()==restored and abs(value("Position").unpack()-1_500_000)<150_000)
+        focus(second_window)
+        wait(lambda:current_track()==second_track and value("PlaybackStatus").unpack()=="Paused")
+        call(interface,"SetPosition",GLib.Variant("(ox)",(second_track,4_200_000)))
+        wait(lambda:abs(value("Position").unpack()-4_200_000)<100_000)
         call("org.mpris.MediaPlayer2","Quit")
         exited=process.wait(timeout=5)
         log.flush();log.seek(0)
         assert exited==0,f"Video exit {exited}\n"+log.read()
+        with sqlite3.connect(root/"state/jwm-video/resume.sqlite3") as saved:
+            history=saved.execute("SELECT path,position,paused FROM playback ORDER BY updated DESC,path").fetchall()
+            assert [path for path,_,_ in history]==[os.fsencode(explicit),os.fsencode(video)],history
+            assert all(paused and abs(position-target)<.15
+                       for (_,position,paused),target in zip(history,(4.2,1.5))),history
+        print("PASS Quit saves the focused video last and preserves both paused positions")
         assert all("Position" not in values[1] for name,values in signals if name=="PropertiesChanged")
         print("PASS Video GTK/CLI, native frame step/Save As/cancel, speed and A/B/Clear, MPRIS rate/bounds/controls, saved speed resume, identity/seek/volume/errors")
     finally:

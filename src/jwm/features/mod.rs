@@ -223,6 +223,8 @@ pub struct FeatureStates {
     pub bluetooth_pairing: Option<pairing::PairingSession>,
     /// Colour extraction running for a wallpaper, if any.
     pub wallpaper_theme: Option<connectivity::BackgroundJob<Option<wallpaper_colors::Palette>>>,
+    /// Missing source reported by the latest colour extraction worker.
+    pub(crate) missing_wallpaper: wallpaper_colors::MissingWallpaper,
     /// The wallpaper the last extraction was started for, so a config apply
     /// that changed something else does not decode the same picture again.
     /// Explicit refresh/file reload invalidates it without touching the last palette.
@@ -250,6 +252,8 @@ pub struct FeatureStates {
     pub system_ui: SystemUiState,
     /// Left-button capture is tied to the current panel, never to a row index.
     pub(crate) system_ui_button_down: Option<crate::backend::api::SystemUiButton>,
+    /// X11 keeps the panel grab until this physical Escape key is released.
+    pub(crate) system_ui_escape: Option<(u8, &'static str)>,
     pub(crate) workscene_preview: Option<workscenes::WorkscenePlan>,
     /// Temporary Theme-page publication. Closing or replacing the page rolls
     /// it back only while it still owns the live configuration revision.
@@ -350,6 +354,7 @@ impl FeatureStates {
         self.capture = CaptureInteractionState::default();
         self.system_ui.cancel();
         self.system_ui_button_down = None;
+        self.system_ui_escape = None;
         self.system_ui_return_to_hub = false;
         self.overview.deactivate();
         self.recording_start = None;

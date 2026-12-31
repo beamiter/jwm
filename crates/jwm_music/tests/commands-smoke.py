@@ -80,6 +80,10 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-commands-") as temporary:
         raise AssertionError("Effects state not observed\n" + log.read() + "\n" + str([(node.getRoleName(), node.name, node.description) for node in nodes()]))
 
     def button(name):
+        # Without a window manager X11 can leave focus on the root window
+        # after either confirming or cancelling a palette action.
+        wait(lambda: not any(node.getRoleName() == "dialog" for node in nodes()))
+        subprocess.run(["xdotool", "windowfocus", "--sync", window], check=True, timeout=3)
         activate_button(name, nodes, wait, process.pid)
 
     def status_contains(text):

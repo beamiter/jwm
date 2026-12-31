@@ -251,6 +251,69 @@ fn until(mut ready: impl FnMut() -> bool, reason: &str) {
     }
 }
 
+/// Drive GTK's local save dialog in a private test process. Wait for the
+/// initial folder to settle before choosing the isolated destination.
+pub(super) fn save_dialog(
+    parent: &gtk::Window,
+    suggested: &str,
+    destination: &Path,
+) -> gtk::FileChooserDialog {
+    assert!(destination.starts_with(std::env::temp_dir()));
+    assert!(!destination.exists());
+    gtk::Settings::default()
+        .unwrap()
+        .set_gtk_recent_files_enabled(false);
+    let dialog = || {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::FileChooserDialog>().ok())
+            .find(|dialog| {
+                dialog.is_mapped()
+                    && dialog.transient_for().as_ref() == Some(parent)
+                    && dialog.current_folder().is_some()
+            })
+    };
+    until(|| dialog().is_some(), "mapped export dialog");
+    let dialog = dialog().unwrap();
+    assert_eq!(dialog.current_name().as_deref(), Some(suggested));
+    let folder = destination.parent().unwrap();
+    dialog
+        .set_current_folder(Some(&gio::File::for_path(folder)))
+        .unwrap();
+    dialog.set_current_name(destination.file_name().unwrap().to_str().unwrap());
+    until(
+        || {
+            dialog
+                .current_folder()
+                .and_then(|file| file.path())
+                .as_deref()
+                == Some(folder)
+                && dialog.file().and_then(|file| file.path()).as_deref() == Some(destination)
+        },
+        "exact export destination",
+    );
+    dialog
+}
+
+/// Drive the real application loop until the last window and any confirmed
+/// write both finish. A leaked hold must fail the test instead of hanging.
+pub(super) fn run_confirmed_export(app: &gtk::Application, chooser: gtk::FileChooserDialog) {
+    let timed_out = Rc::new(Cell::new(false));
+    let limit = glib::timeout_add_local_once(Duration::from_secs(15), {
+        let timed_out = timed_out.clone();
+        let app = app.clone();
+        move || {
+            timed_out.set(true);
+            app.quit();
+        }
+    });
+    app.connect_activate(|_| {});
+    glib::idle_add_local_once(move || chooser.response(gtk::ResponseType::Accept));
+    assert_eq!(app.run_with_args(&["jwm-files"]), glib::ExitCode::SUCCESS);
+    assert!(!timed_out.get(), "export did not release the application");
+    limit.remove();
+}
+
 #[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
 fn native_markdown_reader_navigates_headings_and_finds_original_text() {
@@ -2121,6 +2184,8 @@ fn native_text_knowledge_keeps_file_tab_and_reopens_a_saved_excerpt() {
 #[test]
 #[ignore = "requires an isolated native display and XDG data/state directories"]
 fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
+    use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
+
     let private_dir = |variable| {
         let path = std::env::var_os(variable).map(PathBuf::from).unwrap();
         assert!(
@@ -2256,13 +2321,23 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         results.row_at_index(1).is_none(),
         "the other space was already indexed but stays out of scope"
     );
+    let retired = results.row_at_index(0).unwrap();
     entry.set_text("superseded query");
     entry.emit_activate();
+    assert_busy(&results, true);
     entry.set_text(query);
+    assert_busy(&results, false);
     entry.emit_activate();
+    assert_busy(&results, true);
     until(
         || summary.text().starts_with("1 个命中") && results.row_at_index(0).is_some(),
         "latest query wins after a rapid edit",
+    );
+    assert_busy(&results, false);
+    results.emit_by_name::<()>("row-activated", &[&retired]);
+    assert!(
+        submit.is_sensitive(),
+        "a retired result must not start a job"
     );
     results.select_row(results.row_at_index(0).as_ref());
     assert!(collect.is_sensitive());
@@ -2455,7 +2530,11 @@ fn native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits() {
         })
         .is_some()
     );
+    entry.set_text("即将关闭");
+    entry.emit_activate();
+    assert_busy(&results, true);
     window.destroy();
+    assert_busy(&results, false);
 }
 
 #[test]
@@ -2821,7 +2900,103 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
     assert_eq!(status.text().as_str(), "已定位本页匹配文本。");
     check_tag(&original, "Café");
 
+    // Only the first page has Café. Going around the other two pages
+    // should return to this hit, including when searching backwards.
+    let find_previous: gtk::Button = named("jwm-knowledge-pdf-find-prev").downcast().unwrap();
+    let find_next: gtk::Button = named("jwm-knowledge-pdf-find-next").downcast().unwrap();
+    let check_pending = |pending: bool| {
+        assert!(find_text.is_sensitive());
+        assert!(find_next.is_sensitive());
+        assert_eq!(find_previous.is_sensitive(), !pending);
+        let label = if pending {
+            "取消查找"
+        } else {
+            "查找下一处"
+        };
+        assert_eq!(find_next.label().as_deref(), Some(label));
+        crate::find_selection_acceptance::assert_filter_busy(&pdf_text, pending);
+        if std::env::var("GTK_A11Y").as_deref() == Ok("test") {
+            crate::browser_chrome::assert_accessible_text(&find_next, label, None);
+        }
+    };
+    find_text.set_text("Rotated");
+    for use_escape in [false, true] {
+        find_text.emit_activate();
+        check_pending(true);
+        if use_escape {
+            assert!(crate::find_selection_acceptance::send_shortcut(
+                &pdf_panel,
+                "jwm-knowledge-pdf-shortcuts",
+                gtk::gdk::Key::Escape,
+                gtk::gdk::ModifierType::empty(),
+            ));
+        } else {
+            find_next.emit_clicked();
+        }
+        check_pending(false);
+        assert_eq!(status.text().as_str(), "已取消 PDF 查找。");
+    }
+    find_text.emit_activate();
+    check_pending(true);
+    find_text.set_text("Café");
+    check_pending(false);
+    find_text.emit_activate();
+    check_tag(&original, "Café");
+    find_text.emit_activate();
+    until(|| find_previous.is_sensitive(), "wrapped PDF find");
+    check_pending(false);
+    let wrapped = status.text();
+    assert_eq!(page(), "1 / 3");
+    check_tag(&original, "Café");
+
     let buffer = pdf_text.buffer();
+    let tag = buffer.tag_table().lookup(QUOTE_TAG).unwrap();
+    let evidence = original
+        .match_indices("evidence")
+        .map(|(pos, _)| original[..pos].chars().count() as i32)
+        .collect::<Vec<_>>();
+    assert_eq!(evidence.len(), 2);
+    let selected = |index: usize| {
+        buffer
+            .iter_at_offset(evidence[index])
+            .starts_tag(Some(&tag))
+    };
+    find_text.set_text("EVIDENCE");
+    find_text.emit_activate();
+    assert!(selected(0));
+    find_text.emit_activate();
+    assert!(selected(1));
+    find_previous.emit_clicked();
+    assert!(selected(0));
+    find_text.emit_activate();
+    assert!(
+        selected(1) && wrapped.as_str() == "已回到本页第 1/1 处匹配。",
+        "direction change: {}, wrapped: {wrapped}",
+        status.text()
+    );
+    find_text.emit_activate();
+    until(
+        || page() == "2 / 3" && find_previous.is_sensitive(),
+        "forward PDF find across pages",
+    );
+    check_tag(&read(&pdf_text), "evidence");
+    find_previous.emit_clicked();
+    until(
+        || page() == "1 / 3" && find_previous.is_sensitive(),
+        "backwards PDF find across pages",
+    );
+    assert!(selected(1));
+    find_previous.emit_clicked();
+    assert!(selected(0));
+    find_text.set_text("Café");
+    find_previous.emit_clicked();
+    until(
+        || find_previous.is_sensitive(),
+        "wrapped backwards PDF find",
+    );
+    assert_eq!(page(), "1 / 3");
+    check_tag(&original, "Café");
+
     let start = original[..original.find(quote).unwrap()].chars().count() as i32;
     buffer.select_range(
         &buffer.iter_at_offset(start),
@@ -2850,11 +3025,15 @@ fn native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt() {
         "rotated PDF page",
     );
     assert_eq!(read(&pdf_text), "Rotated evidence");
+    find_text.set_text("Café");
+    find_text.emit_activate();
+    check_pending(true);
     action("win.new-tab");
     until(
         || !panel.is_mapped(),
         "new file tab preserves independent mode",
     );
+    crate::find_selection_acceptance::assert_filter_busy(&pdf_text, false);
     action("win.previous-tab");
     until(
         || page() == "2 / 3" && next.is_sensitive(),
@@ -3591,6 +3770,7 @@ fn native_knowledge_media_preview_plays_without_collection_and_stops_on_selectio
 #[test]
 #[ignore = "requires an isolated native display and XDG data directory"]
 fn native_source_saved_view_restores_filter_and_opens_comparison() {
+    use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG_DATA_HOME"));
     assert!(data.starts_with(std::env::temp_dir()));
     gtk::init().unwrap();
@@ -3688,9 +3868,12 @@ fn native_source_saved_view_restores_filter_and_opens_comparison() {
         "restored saved filters",
     );
 
-    let compare: gtk::Button = named("jwm-knowledge-source-compare").downcast().unwrap();
-    until(|| compare.is_mapped(), "source preview toolbar ready");
-    compare.emit_clicked();
+    let compare_button: gtk::Button = named("jwm-knowledge-source-compare").downcast().unwrap();
+    until(
+        || compare_button.is_mapped(),
+        "source preview toolbar ready",
+    );
+    compare_button.emit_clicked();
     let comparison = || {
         gtk::Window::list_toplevels()
             .into_iter()
@@ -3720,6 +3903,19 @@ fn native_source_saved_view_restores_filter_and_opens_comparison() {
     );
     assert!(store.documents(space, None).unwrap().is_empty());
     compare.close();
+    assert!(compare.transient_for().is_none());
+    // Both loads are pending. Retaining the GTK window must not keep a
+    // closed comparison busy or allow it to publish new content.
+    compare_button.emit_clicked();
+    let pending = comparison().unwrap();
+    let page = find(pending.upcast_ref(), &|widget: &gtk::Box| {
+        widget.widget_name() == "jwm-knowledge-source-preview"
+    })
+    .unwrap();
+    assert_busy(&page, true);
+    pending.destroy();
+    assert!(pending.transient_for().is_none());
+    assert_busy(&page, false);
     window.close();
 }
 
@@ -3956,11 +4152,22 @@ fn native_compare_basket_keeps_pinned_sources_across_filters() {
 #[test]
 #[ignore = "requires an isolated native display and XDG profile"]
 fn native_project_picker_matches_notes_and_opens_builtin_view() {
+    use crate::find_selection_acceptance::assert_filter_busy;
     use jwm_knowledge::store::{AssetLabel, SourceMarkPatch};
     let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG data"));
     assert!(data.starts_with(std::env::temp_dir()));
     gtk::init().unwrap();
     let root = data.join(format!("jwm-project-picker-{}", std::process::id()));
+    let extra = std::env::var("JWM_KNOWLEDGE_PROJECT_TEST_COUNT")
+        .ok()
+        .map(|n| n.parse::<u32>().unwrap())
+        .unwrap_or(80);
+    assert!((80..=10_000).contains(&extra));
+    for index in 0..extra {
+        let folder = root.join(format!("Project-{index:05}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("report.txt"), "Project report").unwrap();
+    }
     for project in ["Alpha", "Beta", "Gamma"] {
         fs::create_dir_all(root.join(project)).unwrap();
         fs::write(
@@ -4023,7 +4230,7 @@ fn native_project_picker_matches_notes_and_opens_builtin_view() {
         button.widget_name() == "jwm-knowledge-find-project"
     })
     .unwrap();
-    let project = find(window.upcast_ref(), &|combo: &gtk::ComboBoxText| {
+    let project = find(window.upcast_ref(), &|combo: &gtk::DropDown| {
         combo.widget_name() == "jwm-knowledge-source-project"
     })
     .unwrap();
@@ -4031,9 +4238,25 @@ fn native_project_picker_matches_notes_and_opens_builtin_view() {
         || {
             project
                 .model()
-                .is_some_and(|model| model.iter_n_children(None) >= 4)
+                .is_some_and(|model| model.n_items() == extra + 4)
         },
         "projects populated from the source catalog",
+    );
+    let last = root.join(format!("Project-{:05}", extra - 1));
+    let report = display_path(&last.join("report.txt"));
+    project.set_selected(extra + 3);
+    let source_rows = find(window.upcast_ref(), &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-source-files"
+    })
+    .unwrap();
+    until(
+        || {
+            source_rows.is_sensitive()
+                && source_rows
+                    .row_at_index(0)
+                    .is_some_and(|row| row.tooltip_text().as_deref() == Some(report.as_str()))
+        },
+        "last project displayed",
     );
     let dialog = |name: &str| {
         gtk::Window::list_toplevels()
@@ -4041,7 +4264,9 @@ fn native_project_picker_matches_notes_and_opens_builtin_view() {
             .filter_map(|item| item.downcast::<gtk::Dialog>().ok())
             .find(|item| item.widget_name() == name && item.is_mapped())
     };
+    let started = Instant::now();
     picker_button.emit_clicked();
+    let open = started.elapsed();
     until(
         || dialog("jwm-knowledge-project-dialog").is_some(),
         "project finder mapped",
@@ -4051,6 +4276,40 @@ fn native_project_picker_matches_notes_and_opens_builtin_view() {
         list.widget_name() == "jwm-knowledge-project-results"
     })
     .unwrap();
+    until(
+        || rows.is_sensitive() && rows.selected_row().is_some(),
+        "active project selected",
+    );
+    let restored = rows.selected_row().unwrap().tooltip_text().unwrap();
+    let ready = started.elapsed();
+    let query = find(picker.upcast_ref(), &|entry: &gtk::SearchEntry| {
+        entry.widget_name() == "jwm-knowledge-project-search"
+    })
+    .unwrap();
+    let started = Instant::now();
+    let needle = "project-00007";
+    for end in 1..=needle.len() {
+        query.set_text(&needle[..end]);
+    }
+    let input = started.elapsed();
+    assert!(!rows.is_sensitive());
+    assert_filter_busy(&rows, true);
+    picker.response(gtk::ResponseType::Accept);
+    assert!(picker.is_mapped());
+    until(
+        || rows.is_sensitive() && rows.row_at_index(0).is_some() && rows.row_at_index(1).is_none(),
+        "project search reduced to one row",
+    );
+    assert_filter_busy(&rows, false);
+    assert_eq!(
+        rows.row_at_index(0).unwrap().tooltip_text().unwrap(),
+        display_path(&root.join("Project-00007"))
+    );
+    eprintln!(
+        "project-picker {extra} open={open:?} ready={ready:?} input={input:?} filtered={:?} restored={restored}",
+        started.elapsed()
+    );
+    query.set_text("");
     let focused = find(picker.upcast_ref(), &|button: &gtk::CheckButton| {
         button.widget_name() == "jwm-knowledge-project-focused"
     })
@@ -4060,24 +4319,57 @@ fn native_project_picker_matches_notes_and_opens_builtin_view() {
         || rows.row_at_index(1).is_some() && rows.row_at_index(2).is_none(),
         "project flag and marked child count toward focus",
     );
-    let query = find(picker.upcast_ref(), &|entry: &gtk::SearchEntry| {
-        entry.widget_name() == "jwm-knowledge-project-search"
-    })
-    .unwrap();
+    let retired = rows.row_at_index(1).unwrap();
+    query.set_text("Beta");
+    query.emit_activate();
     query.set_text("sweep torque");
     until(
         || rows.row_at_index(0).is_some() && rows.row_at_index(1).is_none(),
         "note terms narrow the project choices",
     );
-    picker.response(gtk::ResponseType::Accept);
+    rows.emit_by_name::<()>("row-activated", &[&retired]);
+    eprintln!(
+        "project-picker retired activation ignored={}",
+        picker.is_mapped()
+    );
+    assert_eq!(
+        restored,
+        display_path(&last),
+        "opening the picker changed the project"
+    );
+    assert!(picker.is_mapped(), "an old row activated a new project");
+    query.set_text("torque sweep");
+    query.emit_activate();
+    assert!(picker.is_mapped());
     until(
         || {
             project
-                .active_text()
-                .is_some_and(|name| name.starts_with("Alpha"))
+                .selected_item()
+                .and_downcast::<gtk::StringObject>()
+                .is_some_and(|item| item.string().starts_with("Alpha"))
         },
         "note match opens the exact project",
     );
+    picker_button.emit_clicked();
+    until(
+        || dialog("jwm-knowledge-project-dialog").is_some(),
+        "project picker reopens",
+    );
+    let second = dialog("jwm-knowledge-project-dialog").unwrap();
+    let results = find(second.upcast_ref(), &|list: &gtk::ListBox| {
+        list.widget_name() == "jwm-knowledge-project-results"
+    })
+    .unwrap();
+    let search = find(second.upcast_ref(), &|entry: &gtk::SearchEntry| {
+        entry.widget_name() == "jwm-knowledge-project-search"
+    })
+    .unwrap();
+    search.set_text("Beta");
+    search.emit_activate();
+    assert_filter_busy(&results, true);
+    second.response(gtk::ResponseType::Cancel);
+    assert_filter_busy(&results, false);
+    assert_eq!(project.selected(), 1);
     let views = find(window.upcast_ref(), &|button: &gtk::Button| {
         button.widget_name() == "jwm-knowledge-source-views"
     })
@@ -4109,6 +4401,145 @@ fn native_project_picker_matches_notes_and_opens_builtin_view() {
         "preset restores all projects and filters Canvas",
     );
     assert!(store.source_views(space).unwrap().is_empty());
+    window.close();
+}
+
+#[test]
+#[ignore = "requires an isolated native display and XDG data directory"]
+fn native_project_picker_disambiguates_roots_and_native_names() {
+    use std::os::unix::ffi::OsStrExt;
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()));
+    let left = data.join("Left Library");
+    let right = data.join("Right Library");
+    let raw = left.join(OsStr::from_bytes(b"memo-\x80"));
+    let literal = left.join(r"memo-\x80");
+    let quote = left.join("Ray's");
+    let replacement = left.join("memo-�");
+    let first = left.join("Review");
+    let second = right.join("Review");
+    for project in [&raw, &literal, &quote, &replacement, &first, &second] {
+        fs::create_dir_all(project).unwrap();
+        fs::write(project.join("report.txt"), "report").unwrap();
+    }
+    gtk::init().unwrap();
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Duplicate projects").unwrap();
+    for root in [&left, &right] {
+        let identity = jwm_knowledge::local_source::root_identity(root).unwrap();
+        store
+            .allow_root(space, root, &identity.key_bytes())
+            .unwrap();
+    }
+    let app = gtk::Application::builder()
+        .application_id("org.jwm.Files.ProjectNamesAcceptance")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    crate::open_window(
+        &app,
+        &left,
+        &left,
+        &[],
+        &crate::copy_ui::CopyBuffer::default(),
+    );
+    let window = app.active_window().unwrap();
+    gtk::prelude::WidgetExt::activate_action(&window, "win.knowledge", None).unwrap();
+    let roots = find(window.upcast_ref(), &|widget: &gtk::ComboBoxText| {
+        widget.widget_name() == "jwm-knowledge-roots"
+    })
+    .unwrap();
+    let projects = find(window.upcast_ref(), &|widget: &gtk::DropDown| {
+        widget.widget_name() == "jwm-knowledge-source-project"
+    })
+    .unwrap();
+    let model = projects.model().and_downcast::<gtk::StringList>().unwrap();
+    let picker = find(window.upcast_ref(), &|widget: &gtk::Button| {
+        widget.widget_name() == "jwm-knowledge-find-project"
+    })
+    .unwrap();
+    let source = find(window.upcast_ref(), &|widget: &gtk::ListBox| {
+        widget.widget_name() == "jwm-knowledge-source-files"
+    })
+    .unwrap();
+    until(|| model.n_items() == 6, "initial source directories");
+    assert!(source.row_at_index(0).is_some());
+    roots.set_active(Some(0));
+    picker.emit_clicked();
+    assert!(
+        !gtk::Window::list_toplevels()
+            .into_iter()
+            .any(|widget| widget.widget_name() == "jwm-knowledge-project-dialog"),
+        "the old root's projects were still actionable"
+    );
+    assert!(!picker.is_sensitive() && source.row_at_index(0).is_none());
+    until(
+        || roots.active() == Some(0) && model.n_items() == 7,
+        "both root inventories",
+    );
+    assert!(picker.is_sensitive());
+    picker.emit_clicked();
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .find(|widget| widget.widget_name() == "jwm-knowledge-project-dialog")
+        .unwrap();
+    let list = find(&dialog, &|widget: &gtk::ListBox| {
+        widget.widget_name() == "jwm-knowledge-project-results"
+    })
+    .unwrap();
+    let query = find(&dialog, &|widget: &gtk::SearchEntry| {
+        widget.widget_name() == "jwm-knowledge-project-search"
+    })
+    .unwrap();
+    let matches = |text: &str| {
+        query.set_text(text);
+        until(|| list.is_sensitive(), "project query complete");
+        (0..6)
+            .filter_map(|index| list.row_at_index(index))
+            .map(|row| row.tooltip_text().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        matches("review"),
+        [display_path(&first), display_path(&second)]
+    );
+    let visible_roots = [0, 1].map(|index| {
+        let root = if index == 0 {
+            "Left Library"
+        } else {
+            "Right Library"
+        };
+        find(
+            list.row_at_index(index).unwrap().upcast_ref(),
+            &|label: &gtk::Label| label.text().contains(root),
+        )
+        .is_some()
+    });
+    assert_eq!(visible_roots, [true; 2]);
+    assert_eq!(matches(r"\x80"), [display_path(&raw)]);
+    assert_eq!(matches("Ray's"), [display_path(&quote)]);
+    assert_eq!(matches(r"Ray\'s"), [display_path(&quote)]);
+    assert_eq!(matches(r"\\x80"), [display_path(&literal)]);
+    assert_eq!(matches("�"), [display_path(&replacement)]);
+    query.set_text("right review");
+    query.emit_activate();
+    until(|| !dialog.is_mapped(), "exact duplicate project opened");
+    let selected = projects
+        .selected_item()
+        .and_downcast::<gtk::StringObject>()
+        .unwrap();
+    assert!(selected.string().contains("Right Library"));
+    let report = display_path(&second.join("report.txt"));
+    until(
+        || {
+            source.is_sensitive()
+                && source
+                    .row_at_index(0)
+                    .is_some_and(|row| row.tooltip_text().as_deref() == Some(report.as_str()))
+                && source.row_at_index(1).is_none()
+        },
+        "opening the right project lists only its own report",
+    );
     window.close();
 }
 

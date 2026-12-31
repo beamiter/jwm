@@ -3073,13 +3073,15 @@ impl Jwm {
             )),
             "get_agent_summary" => {
                 let mut summary = self.agent_summary();
-                let available = backend.has_compositor();
+                // The picker is a launcher page. Nested hosts can display it
+                // even without independent desktop effects or capture.
+                let available = backend.has_system_ui_renderer();
                 summary["picker_available"] = serde_json::json!(available);
                 summary["picker_unavailable_reason"] = if available {
                     serde_json::Value::Null
                 } else {
                     serde_json::json!(
-                        "Session navigation requires an active compositor with native modal UI; this backend currently provides status only"
+                        "Session navigation requires a backend that can display the system UI"
                     )
                 };
                 IpcResponse::ok(Some(summary))
@@ -3863,7 +3865,11 @@ impl Jwm {
             }))),
             "get_metrics" | "get_perf" => {
                 if let Some(metrics) = backend.compositor_get_metrics() {
-                    IpcResponse::ok(Some(serde_json::to_value(metrics).unwrap_or_default()))
+                    let mut metrics = serde_json::to_value(metrics).unwrap_or_default();
+                    if let Some(system) = backend.compositor_benchmark_system() {
+                        metrics["system"] = serde_json::json!(system);
+                    }
+                    IpcResponse::ok(Some(metrics))
                 } else {
                     // Fallback if no compositor
                     IpcResponse::ok(Some(serde_json::json!({
@@ -9877,6 +9883,22 @@ mod tests {
     }
 
     #[test]
+    fn agent_picker_availability_follows_the_launcher_renderer() {
+        let mut backend = PairingIpcBackend::new();
+        let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
+        for available in [false, true, false] {
+            backend.system_ui_renderer = available;
+            assert!(!backend.has_compositor());
+            let reply =
+                jwm.handle_ipc_query("get_agent_summary", &serde_json::Value::Null, &mut backend);
+            assert!(reply.success);
+            let data = reply.data.unwrap();
+            assert_eq!(data["picker_available"], available);
+            assert_eq!(data["picker_unavailable_reason"].is_null(), available);
+        }
+    }
+
+    #[test]
     fn unobserved_window_state_skips_backend_queries() {
         let mut backend = PairingIpcBackend::new();
         let mut jwm = Jwm::new_with_runtime_backend(&mut backend, "test").unwrap();
@@ -9905,6 +9927,7 @@ mod tests {
     /// A backend built from the shared dummy ops, so the pairing IPC arms can
     /// be driven end to end without a display.
     struct PairingIpcBackend {
+        system_ui_renderer: bool,
         property_reads: std::cell::Cell<usize>,
         window_ops: DummyWindowOps,
         input_ops: DummyInputOps,
@@ -9931,6 +9954,7 @@ mod tests {
     impl PairingIpcBackend {
         fn new() -> Self {
             Self {
+                system_ui_renderer: false,
                 property_reads: std::cell::Cell::new(0),
                 window_ops: DummyWindowOps,
                 input_ops: DummyInputOps,
@@ -10022,7 +10046,11 @@ mod tests {
             Ok(())
         }
     }
-    impl RenderScheduler for PairingIpcBackend {}
+    impl RenderScheduler for PairingIpcBackend {
+        fn has_system_ui_renderer(&self) -> bool {
+            self.system_ui_renderer
+        }
+    }
 
     impl Backend for PairingIpcBackend {
         fn capabilities(&self) -> Capabilities {

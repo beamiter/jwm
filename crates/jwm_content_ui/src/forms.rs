@@ -1,6 +1,6 @@
 //! Shared form layout and GTK response policy. The caller owns validation
 //! and any filesystem or network work.
-use gtk::prelude::*;
+use gtk::{glib, prelude::*};
 use std::{cell::Cell, rc::Rc};
 
 /// Explicitly distinguish editing from confirmation. Return is safe when
@@ -10,6 +10,34 @@ pub enum Action {
     Submit,
     Confirm,
     Destructive,
+}
+
+/// Bind a freshly built child window to its owner before presenting it.
+/// Keep the relation across hide/show. Once the native surface is torn down,
+/// GTK 4.6 can otherwise keep a stale parent pointer on a retained child.
+pub fn bind_transient_window(child: &impl IsA<gtk::Window>, parent: &impl IsA<gtk::Window>) {
+    let child: &gtk::Window = child.as_ref();
+    child.set_transient_for(Some(parent));
+    child.set_destroy_with_parent(true);
+    // On GTK 4.6 the owner can lose its native surface long before the
+    // last Rust reference drops. Keep child cleanup tied to the surface.
+    // The watch disconnects with the child and never keeps it alive.
+    parent.connect_closure(
+        "unrealize",
+        false,
+        glib::closure_local!(
+            #[watch]
+            child,
+            move |owner: gtk::Window| {
+                if child.must_destroy_with_parent()
+                    && child.transient_for().as_ref() == Some(&owner)
+                {
+                    child.destroy();
+                }
+            }
+        ),
+    );
+    child.connect_unrealize(|window| window.set_transient_for(gtk::Window::NONE));
 }
 
 pub fn dialog(
@@ -22,11 +50,10 @@ pub fn dialog(
 ) -> gtk::Dialog {
     let dialog = gtk::Dialog::builder()
         .title(title)
-        .transient_for(parent)
-        .destroy_with_parent(true)
         .modal(true)
         .default_width(width)
         .build();
+    bind_transient_window(&dialog, parent);
     let cancel = dialog.add_button(cancel, gtk::ResponseType::Cancel);
     let primary = dialog.add_button(accept, gtk::ResponseType::Accept);
     // GTK can put responses in a header bar. Only space the bottom row.
@@ -76,6 +103,77 @@ pub fn present_editor<T: 'static>(
     finish: impl FnOnce(Option<T>) + 'static,
 ) {
     present_once(dialog, Some(field.as_ref()), read, finish);
+}
+
+/// Present a single-selection native chooser until its owner goes away or
+/// the user responds. Preserve the native GFile, including non-UTF-8 paths.
+/// The caller configures the action, filters and labels before presenting.
+pub fn present_file_chooser(
+    chooser: &gtk::FileChooserNative,
+    finish: impl FnOnce(Option<gtk::gio::File>) + 'static,
+) {
+    let Some(parent) = chooser
+        .transient_for()
+        .filter(|parent| parent.is_mapped() && !parent.in_destruction())
+    else {
+        chooser.destroy();
+        finish(None);
+        return;
+    };
+    let owner = parent.downgrade();
+    let previous = gtk::prelude::GtkWindowExt::focus(&parent).map(|w| w.downgrade());
+    let pending = Cell::new(Some(finish));
+    let unmap = Rc::new(Cell::new(None));
+    let complete = Rc::new({
+        let unmap = unmap.clone();
+        move |chooser: &gtk::FileChooserNative, accept: bool| {
+            let Some(finish) = pending.take() else { return };
+            let parent = owner.upgrade();
+            if let Some(parent) = &parent
+                && let Some(id) = unmap.take()
+            {
+                parent.disconnect(id);
+            }
+            // Native dialogs can already be hidden during a normal response.
+            let file = if accept && parent.is_some() && chooser.transient_for() == parent {
+                chooser.file()
+            } else {
+                None
+            };
+            chooser.destroy();
+            finish(file.filter(|_| {
+                parent
+                    .as_ref()
+                    .is_some_and(|p| p.is_mapped() && !p.in_destruction())
+            }));
+            restore_focus(parent, previous.as_ref());
+        }
+    });
+    // show() does not hold a GtkFileChooserNative alive. Keep the strong
+    // reference on the owner and disconnect it before invoking user code.
+    unmap.set(Some(parent.connect_unmap({
+        let complete = complete.clone();
+        let chooser = chooser.clone();
+        move |_| complete(&chooser, false)
+    })));
+    chooser.connect_response(move |chooser, response| {
+        complete(chooser, response == gtk::ResponseType::Accept);
+    });
+    chooser.show();
+}
+
+fn restore_focus(parent: Option<gtk::Window>, previous: Option<&gtk::glib::WeakRef<gtk::Widget>>) {
+    if let Some(parent) = parent
+        && parent.is_visible()
+        && !parent.in_destruction()
+        && gtk::prelude::GtkWindowExt::focus(&parent).is_none()
+        && let Some(field) = previous.and_then(|weak| weak.upgrade())
+        && field.is_ancestor(&parent)
+        && field.is_visible()
+        && field.is_sensitive()
+    {
+        field.grab_focus();
+    }
 }
 
 fn present_once<T: 'static>(
@@ -130,17 +228,7 @@ fn present_once<T: 'static>(
                     .as_ref()
                     .is_some_and(|p| p.is_visible() && !p.in_destruction())
             }));
-            if let Some(parent) = owner
-                && parent.is_visible()
-                && !parent.in_destruction()
-                && gtk::prelude::GtkWindowExt::focus(&parent).is_none()
-                && let Some(field) = previous.as_ref().and_then(|weak| weak.upgrade())
-                && field.is_ancestor(&parent)
-                && field.is_visible()
-                && field.is_sensitive()
-            {
-                field.grab_focus();
-            }
+            restore_focus(owner, previous.as_ref());
         }
     });
     // A retained GtkWindow can outlive its native surface. Release a caller's

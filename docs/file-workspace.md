@@ -1441,9 +1441,11 @@ Choose **知识库** on the toolbar or **视图 → 知识库** to open the acti
 tab's knowledge workspace. **文件** returns to the directory view and
 selection. **Alt+K** toggles between the two views.
 Opening Knowledge from a local or SFTP directory attaches the current
-location or focuses it within an existing source. If a local directory
-was recreated at the same path, opening it in Knowledge again registers
-the current directory and requests a fresh index.
+location or focuses it within an existing source. You can start typing
+a search or a filename filter while the directory opens. The text,
+selection and cursor stay in place when the source becomes available.
+If a local directory was recreated at the same path, opening it in
+Knowledge again registers the current directory and requests a fresh index.
 The **知识库** action in the desktop launcher opens the workspace directly.
 From a terminal, use `jwm-files --knowledge [directory]`. Without a directory,
 it uses your home folder as the starting location.
@@ -1453,6 +1455,8 @@ you return. Widen the window to see all three panes.
 
 With a source attached, the workspace opens on **来源文件** and previews the
 first file. Use **文件类型** to choose a category or filter by filename or path.
+Screen readers can track whether a local scan, filter or indexed search is
+still running. Closing the window or changing tabs cancels the active search.
 For large local trees, Files reads metadata breadth first, covering shallow
 project folders before deeper subtrees. It checks the file and its parent
 again before opening a preview. The inventory retains up to 120,000 files.
@@ -1460,20 +1464,42 @@ If **部分目录未列出** appears, the counts and filters cover the files fou
 so far. Use **选择本地目录…** to attach a smaller folder separately.
 Page navigation and the previous/next preview buttons reuse the current
 filtered list. Refresh with **F5** to include new files. For inventories
-of 2,000 files or more, Files waits for an 80 ms pause in filename input
-before filtering and opening a preview. Other filters apply immediately.
+of 2,000 files or more, Files waits for an 80 ms pause in filename input,
+then checks the list in small batches. While the new results are pending,
+page selection, comparison and export of the current list are unavailable.
+Typing again cancels the previous filter. Changing a sort order, layout or
+another filter starts a new pass without waiting for a typing pause. Sorting
+or regrouping keeps the selected file in view, preserves batch selections and
+leaves the current preview open at the same position.
 **最近加入** sorts by filesystem creation time, falling back to modification
-time when creation time is unavailable. You can also sort by modification time
-or filename. Select a row to preview it and choose **收藏并阅读** to add a
-supported source to the space. **已收藏** opens the collected documents.
+time when creation time is unavailable. You can also sort by modification
+time, filename, size or collection priority. Select a row to preview it and
+choose **收藏并阅读** to add a supported source to the space. **已收藏** opens
+the collected documents.
 
 The source browser groups files by project and can narrow the list to a folder.
-**仅当前目录** excludes nested folders. The filename filter also accepts
-`dir:reports`, and the time filter uses the files' modification dates. Use the
-layout control to switch between the list, compact rows, project groups, and
+**仅当前目录** excludes nested folders. The project and folder menus include
+a search field when they have more than 80 choices. If two projects share a
+name, the menu shows their parent paths. If focus starts on a menu row, use
+**Shift+Tab** to reach the search field. Type a name, press **Down** to reach
+the first match, then **Enter** to select it.
+
+Enter a local directory path in the folder field and press **Enter**. The
+field suggests up to 64 matching folders from the scan. Keep typing to narrow
+them down, or enter any complete path from the inventory. Use an absolute
+path when several sources have the same relative folder. Names with invalid
+UTF-8 or control characters appear as local file URIs that can be pasted
+back into the path field.
+
+The filename filter also accepts
+`dir:reports` and the displayed spellings of native names. For example,
+`\x80` matches a raw byte and `\\x80` matches its literal spelling.
+The time filter uses the files' modification dates. Use the layout
+control to switch between the list, compact rows, project groups, and
 the gallery. The gallery fetches thumbnails for visible cards. Pause the pointer
 over a local video to play a muted preview. Moving away stops playback. **大图**
-shows larger cards on the same page.
+shows larger cards on the same page. Closing a file preview also clears its
+highlight in both the list and gallery. Select the file again to reopen it.
 
 The local source list separates files tracked by Git from other eligible
 assets, including generated files that Git ignores. Use **查看 Git 跟踪文件** to
@@ -1484,16 +1510,30 @@ available.
 Use the star, follow-up status, and note controls on a file or project folder
 to track reviews. The source filters can show starred or marked files, and
 **资料智能视图…** saves the active source and filter settings for reuse. These
-records belong to the current Knowledge space. **查找项目** searches project
-names, notes and statuses. **仅重点项目** includes marked projects and projects
-with marked files. The smart view dialog includes presets for the last 24 hours,
-important files and Canvas/TSX.
+records belong to the current Knowledge space. **查找项目** opens on the page
+containing the current project and searches names, notes and statuses. When
+browsing multiple sources, each result also shows its source path. Include a
+source name in the query to distinguish projects with the same name. Project
+names use the same display escapes as file names. Press **Enter** in the search
+field to open the selected match. If a search is still running, Files waits
+for its results. Editing the query or leaving the field
+cancels that pending action. **仅重点项目** includes marked projects and
+projects with marked files. The smart view dialog includes presets for the
+last 24 hours, important files and Canvas/TSX.
 
 **批量管理** adds checkboxes to the active layout. You can select the current
-page and keep individual checks across pagination, layout changes and filtering.
-Apply stars or review statuses to the selection, open two selected files in
-comparison, or export just the selected review summary. Exiting batch management
-clears the checks.
+page and keep up to 2,000 individual checks across pages, layout changes and
+filters. Apply stars or review statuses to the selection, open two selected
+files in comparison, or choose **导出摘要** to include just the checked files.
+With **收藏与最新优先** selected, changing stars in a batch refreshes the order.
+If the current file still matches, its preview stays open and its marks update
+in place. Exiting batch management clears the checks.
+
+For a Markdown summary of all matching local files, open **资料操作** and
+choose **导出当前资料清单…**. This includes every page and preserves the list,
+stars and notes as they were when you opened the save dialog. Cancelling
+the dialog leaves the destination untouched. Once you confirm, Files lets
+the export finish even if you close the last window.
 
 **最近打开…** lists up to eight files explicitly opened in the current space,
 including files from saved SFTP sources. SSH entries reopen in their source
@@ -1515,14 +1555,18 @@ Each space supports up to 20 saved locations. Combined discovery covers eight
 levels of subdirectories and shares up to 20,000 results across locations.
 Use **批量添加本地目录…** to attach several local sources at once. Enter one
 absolute directory path per line, then choose **核对并全部加入**.
-**来源覆盖与状态**
-shows which locations were scanned, along with any scan limits or connection
-errors. Up to four locations load at once. Results from completed locations
-are available to open while the status still shows locations being scanned.
+**来源覆盖与状态** shows which locations were scanned, along with any scan
+limits or connection errors. On short screens, scroll the filters and batch
+controls independently of the results. The query and **停止** stay above
+these controls. Up to four locations load at once. You can open results
+from a completed location while the others are still loading.
 Refreshing the same query keeps an unchanged selection and rereads a changed
-source. If an SSH location disconnects, filename queries can use the last
+source. If Files can no longer verify the saved locations, it clears the old
+results, preview and batch selection. If an SSH location disconnects,
+filename queries can use the last
 successful inventory from this Files window, marked **离线索引**. Selecting a
-result opens its preview beside the list.
+result opens its preview beside the list. Clearing the active row or gallery
+card closes that preview and keeps the files checked for batch actions.
 **资料智能视图…** saves the combined query, filters and layout, or the active
 folder of a selected SSH location. Applying a saved view checks that its source
 is still attached.
@@ -1622,6 +1666,14 @@ The search window shows scan limits and partial results. Activate a result to
 reopen its directory and select the exact file. Connect a source successfully
 to keep it in the current space's remote locations. The connection backend
 handles credentials.
+
+Use **取消读取** next to the status message to stop reading a directory or
+document. It stays available when an embedded result hides the directory
+controls. A new selection clears the previous document. In either a remote
+folder or its search results, **Ctrl+click** the selected row to clear it,
+stop its pending preview and disable its open action. Loading notices,
+size limits and error messages cannot be copied as source text or used
+for comparisons.
 
 Choose **SSH 命令…** to add a remote directory using an OpenSSH command.
 Enter a command such as `ssh -p 2222 -i ~/.ssh/research -J gateway user@host`
@@ -2146,8 +2198,16 @@ description.
 
 Use the same **加入集合…** action to collect a local PDF in the active knowledge
 space. The reader shows the rendered page and its extractable text. Use
-**上一页** and **下一页** to navigate, or **查找本页文本** and **查找下一处**
-to locate a phrase. Select text and choose **保存选区摘录** to save a quotation
+**上一页** and **下一页** to navigate. On a page with selectable text,
+press **Ctrl+F** and enter a phrase. **Enter** or **查找下一处** advances to
+the next match. The up arrow button goes back one match. The search crosses
+page boundaries in either direction and wraps around the document. If only
+the current page has matches, the search returns to that page. While Files
+checks other pages, press **Esc**, choose **取消查找**, or edit the phrase to
+stop the search. Files checks that the PDF revision is still the one you
+opened before showing a match on another page.
+
+Select text and choose **保存选区摘录** to save a quotation
 with its physical page number, embedded page label when available, source
 revision, and page position. The label also appears in copied citations.
 Activating an excerpt opens and highlights its verified location. If there are
@@ -2411,8 +2471,18 @@ folder. Use the right pane's directory rows and Back, Forward, Up, Refresh,
 **同步主栏**, or **隐藏项** controls to compare another directory without
 changing the left pane. The right pane has its own worker, watcher, file icons,
 and independent hidden-item toggle (off by default). **F6** switches keyboard
-focus between panes. In the comparison pane, **Ctrl+F** filters filenames,
-**Enter** returns to matching rows, and **Esc** exits the filter. **Ctrl+A**,
+focus between panes.
+
+In the comparison pane, **Ctrl+L** edits that pane's address. Relative
+paths start in the right pane's current directory. **Tab** and **Shift+Tab**
+cycle through local directory completions. **Enter** visits the directory
+and **Esc** cancels the edit. The editor supports `~/` and local file URIs
+and preserves native names, including literal backslashes and trailing spaces.
+
+**Ctrl+F** filters comparison filenames by a literal substring, including
+any `all:` prefix. **Enter** waits for the current matches before moving
+focus to a matching row. Switching back to the main pane keeps focus there.
+**Esc** exits the filter. **Ctrl+A**,
 **Ctrl+I**, and **Ctrl+Shift+A** select all, invert or clear the visible
 selection. Filtering and same-folder refresh retain visible selections when
 their native names, identities, types, sizes and modification times still
@@ -2442,10 +2512,16 @@ not the in-window split-pane view.
 
 ### Live directory refresh
 
-Linux watches only the displayed local directory, non-recursively. The scan
-worker coalesces notifications and rescans after a short delay; GTK does no
-directory I/O. The main browser waits for a bounded wake from its workers
-instead of polling at 16 ms, and uses a one-shot timer to debounce refresh.
+Linux watches the displayed local directory without descending into its
+children. The scan worker checks native events about every 120 ms while idle.
+This includes modification notices for open files and timestamp changes
+made through read-only handles. For a burst of modification notices alone,
+the worker requests a refresh on its first poll after 100 ms of quiet or
+750 ms from the first notice, whichever comes first. Closing a writer,
+changing permissions or adding, moving or deleting an entry bypasses this
+extra delay. An overflow requests a full rescan. The main view combines
+refresh requests with a 150 ms timer. GTK does no directory I/O.
+
 A same-directory refresh restores the selected item when its path and identity
 still match. Background refreshes in the main view and comparison pane check
 that the displayed path still leads to the open directory. If that check fails,
@@ -2502,18 +2578,161 @@ no XWayland fall-back. It checks surface configure/buffer-attach protocol
 events, GTK mapping and a frame tick, and navigation in the same window.
 This is not a hardware performance or JWM compositor acceptance test.
 
+The [AT-SPI checks](../.github/workflows/files-atspi.yml) use a separate
+process to read focus and text on X11 and Wayland. They first check a stock
+GTK text view, then verify the selected result, an empty preview during
+loading, the exact first line after loading and focus after **Escape**.
+
+To exercise large-directory updates, filtering, address completion, Quick
+Preview, PDF search, Knowledge marks and exports from the repository root,
+run each native test in a separate process. These X11 checks need Xvfb,
+xdotool, GTK's built-in file chooser, the Poppler command-line tools and a
+private session bus. The citation checks use local text and PDF fixtures
+without a generation model. The mixed-source check maps two fixed test URIs to
+temporary files through GIO's local backend. It exercises the interface and
+offline recovery without connecting to an SSH server.
+
+```bash
+(
+  set -euo pipefail
+  unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY
+  unset GTK_IM_MODULE GTK_MODULES XMODIFIERS AT_SPI_BUS_ADDRESS GTK_USE_PORTAL
+  unset JWM_KNOWLEDGE_BENCH_ROOT JWM_FILES_PROJECT_KEYS_PRIVATE_DISPLAY
+  unset JWM_KNOWLEDGE_PROJECT_TEST_COUNT JWM_FILE_BENCH_ENTRIES
+  unset JWM_ANSWER_OLLAMA_MODEL JWM_ANSWER_OLLAMA_DIGEST JWM_ANSWER_OLLAMA_PORT JWM_ANSWER_RERANK_PORT
+  runtime=$(mktemp -d)
+  trap 'rm -rf -- "$runtime"' EXIT
+  export XDG_RUNTIME_DIR="$runtime" TMPDIR="$runtime"
+  export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$runtime/no-system-bus"
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  export GDK_BACKEND=x11 GSK_RENDERER=cairo GSETTINGS_BACKEND=memory
+  export GIO_USE_VFS=local GIO_USE_VOLUME_MONITOR=unix GTK_A11Y=test G_DEBUG=fatal-criticals
+  for test_name in \
+    bench_ui::reorder::native_large_reorder_keeps_rows_virtual_and_selection_exact \
+    row_context::tests::native_watched_splice_retires_a_retained_list_menu \
+    thumbnail_acceptance::native_watched_splice_revalidates_retained_thumbnails \
+    selection::tests::saved_selection_restores_native_witnesses_and_rejects_changes_without_truncation \
+    selection::tests::reveal_selects_all_exact_native_names_with_first_requested_anchor \
+    selection_summary_acceptance::native_primary_selection_summary_tracks_exact_observed_regular_bytes \
+    sortable_headings_acceptance::native_sort_headings_toggle_order_and_preserve_the_exact_selection \
+    find_selection_acceptance::native_live_filter_keeps_exact_selection_and_rejects_stale_results \
+    find_selection_acceptance::comparison::native_comparison_filter_defers_enter_and_rejects_stale_projections \
+    path_completion_acceptance::native_location_tab_completion_preserves_native_paths_and_rejects_stale_edits \
+    preview_ui::find_acceptance::native_preview_search_steps_the_current_input_and_preserves_manual_selection \
+    preview_ui::find_acceptance::native_preview_shortcuts_leave_input_and_button_keys_to_gtk \
+    preview_ui::find_acceptance::native_preview_line_numbers_follow_source_and_keep_find_offsets \
+    preview_ui::find_acceptance::native_preview_parent_teardown_cancels_a_retained_window \
+    preview_ui::tests::native_preview_cannot_publish_old_tab_after_switch \
+    preview_ui::tests::native_preview_held_completions_cannot_paint_after_replace_or_reopen \
+    knowledge_ui::source_browser::preview::reports::tests::native_document_preview_renders_and_finds_verified_source \
+    knowledge_ui::source_browser::preview::native_verified_reports_preserve_source_and_clear_busy \
+    knowledge_ui::remote_sources::tests::native_remote_preview_retires_stale_content_before_reading \
+    knowledge_ui::remote_sources::search::tests::native_empty_remote_search_and_oversized_preview_release_actions \
+    remote_preview_ui::tests::native_remote_generated_line_respects_manual_wrap \
+    knowledge_ui::tests::native_source_saved_view_restores_filter_and_opens_comparison \
+    knowledge_ui::tests::native_pdf_knowledge_reads_pages_and_reopens_a_saved_excerpt \
+    knowledge_ui::source_browser::performance::native_large_source_interactions \
+    knowledge_ui::source_browser::performance::native_source_export_cancellation_and_snapshot \
+    knowledge_ui::source_browser::performance::native_confirmed_export_finishes_after_last_window_closes \
+    knowledge_ui::source_browser::preview::web::export::browser_tests::native_transient_export_finishes_after_last_window_closes \
+    knowledge_ui::source_browser::tests::native_project_folder_scope_preserves_filters_and_preview \
+    knowledge_ui::unified_sources::tests::native_unified_deselection_retires_preview_across_layouts \
+    knowledge_ui::unified_sources::tests::native_failed_refresh_retires_removed_source_and_batch_actions \
+    knowledge_ui::unified_sources::tests::native_unified_locations_with_local_gio \
+    knowledge_ui::tests::native_knowledge_search_indexes_scoped_text_and_rejects_stale_hits \
+    knowledge_ui::search::answers_tests::native_answer_from_selected_source_keeps_other_matches_out \
+    knowledge_ui::search::answers_tests::native_multipart_table_extrema_reverifies_both_physical_parts \
+    knowledge_ui::tests::native_project_picker_matches_notes_and_opens_builtin_view \
+    knowledge_ui::tests::native_project_picker_disambiguates_roots_and_native_names \
+    knowledge_ui::source_browser::navigation::tests::native_folder_completion_limits_gtk_rows_for_100k_directories \
+    knowledge_ui::asset_marks::tests::native_source_marks_save_without_collection_and_survive_selection \
+    knowledge_ui::source_browser::batch::tests::native_marks_follow_writes_without_switching_the_preview \
+    knowledge_ui::source_browser::batch::tests::native_batch_selection_survives_filters_gallery_and_marks_exact_sources
+  do
+    profile=$(mktemp -d "$runtime/profile.XXXXXXXX")
+    export HOME="$profile/home"
+    export XDG_CONFIG_HOME="$profile/config" XDG_CACHE_HOME="$profile/cache"
+    export XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state"
+    mkdir "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+    dbus-run-session --config-file=crates/jwm_files/tests/fixtures/private-search-bus.conf -- \
+      xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
+      sh -c 'export JWM_FILES_ROW_MENU_PRIVATE_DISPLAY="$DISPLAY"; exec "$@"' sh \
+      scripts/test.sh --manifest-path crates/jwm_files/Cargo.toml \
+        --bin jwm-files "$test_name" -- --exact --ignored --nocapture | tee "$profile/result"
+    grep -q '^test result: ok. 1 passed;' "$profile/result"
+  done
+)
+```
+
+The 100,000-directory case prints `knowledge-100k-folders` timings. The
+`projects` and `children` samples cover the initial menu updates. The
+`descend` and `up` samples time navigation controls on the GTK thread,
+excluding the directory scan and drawing. The test selects the last project,
+returns to the source root and verifies the same path after a refresh moves
+it to the second position.
+
+To exercise real Pinyin composition in Quick Preview, use the compositor
+and Files **test executable** built by the
+[native Pinyin workflow](../.github/workflows/files-native-pinyin.yml).
+Set `JWM` and `FILES_TEST` to their absolute paths. The driver needs
+Fcitx 5 with Pinyin, Python 3.11 or Python 3.10 with `tomli`, a free
+Xvfb display `:203` and the X11 tools listed in the workflow. It starts
+its own Xvfb. The GTK client runs on native Wayland.
+
+```bash
+evidence=$(mktemp -d)
+env -i PATH=/usr/bin:/bin HOME="$evidence" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+  JWM_FCITX_ISOLATED=1 GSETTINGS_BACKEND=memory \
+  dbus-run-session --config-file=crates/jwm_files/tests/fixtures/private-search-bus.conf -- \
+  /usr/bin/python3 -I crates/jwm_files/tests/nested-pinyin.py --preview \
+    --jwm "$JWM" --files "$FILES_TEST" --out "$evidence/preview"
+```
+
+The test cancels a composition, commits **你好** once with Space,
+selects both matching passages in a long document, then checks the two
+Escape presses that close find and the preview. See `result.json` and
+the per-process logs in `$evidence/preview`.
+
 ### Large-directory row model
 
-The primary Linux browser can first display a read-only sorted prefix. The
-completed directory snapshot publishes its full row count in one GTK model
-change. Label objects are created when the view requests them, rather than
-prebuilding one object per item. The model retains only weak references to
-live row objects and does not obtain any filesystem metadata on the UI
-thread. Ordering and action paths still come from the provider snapshot.
-The [large directory design, paired provider results and regression matrix](benchmarks/files-listing-2026-11-30/README.md)
-describe generation checks and the two paint endpoints. The large-fixture model
-test covers 100,000 rows and the last item. It does not
-measure filesystem latency or the time to present a frame.
+The primary Linux browser can first display a read-only sorted prefix. When a
+large directory needs a full replacement, Files retires the old rows before
+publishing the new snapshot. This keeps GTK from looking for old row objects
+throughout the new directory. GTK can still request an object for every
+selected item during Select All. Each object defers the name label, icon
+lookup and path copy until a consumer reads the row. The model keeps weak
+references to live rows. It gets ordering, metadata and action paths from
+the provider snapshot without reading the filesystem on the UI thread.
+
+Sorting by name, size or modification time keeps selected items by their
+native names, paths and file identities. Replacing a file at the same name
+does not transfer its selection to the new file.
+
+When a large, unfiltered directory changes, Files can report one small
+changed range to GTK. This also works when changing the sort order moves
+only a few adjacent entries. Unaffected rows keep their
+objects and scroll anchors when their paths, names, file identities, kinds,
+sizes and modification times still match. GTK can move selected rows with
+their items when the result matches the verified file identities. This
+keeps new files out of an existing selection, including after Select All.
+Menus from the previous listing close and the thumbnail loader rechecks
+visible images. A larger change uses the full replacement path and restores
+the scroll offsets if the listing and selection are still current.
+
+The [large directory design and regression matrix](benchmarks/files-listing-2026-11-30/README.md)
+describe the generation checks and paint endpoints. The native reorder
+test above checks ascending and descending name and size orders, a switch
+to the icon grid and back, watched updates, same-name replacements and a
+hard link. It reports the number of new GTK objects and the longest
+main-loop dispatch while waiting for the new order. The test also selects
+all items, inverts the selection, restores it and clears it. After selecting
+everything again, it checks an insertion, a sort that moves four entries,
+a replacement, a deletion, a modification time change and a full reversal.
+For each bulk selection action,
+`rows` counts new GTK objects and `displayed` counts rows whose presentation
+was first read. To run it with 100,000 files, set
+`export JWM_FILE_BENCH_ENTRIES=100000` after the unset commands. These timings
+include the test client and are sensitive to the backend and filesystem.
 
 ### List and icon views
 
@@ -2620,15 +2839,16 @@ physical or virtual. No timings are asserted by these benchmarks.
 
 Choose **快速预览** from the operation menu, or press Space with the
 main list or icon view focused, to preview the first 128 KiB of a
-selected regular file. Escape closes the preview, and Space closes
-it when focus is not on a preview button.
+selected regular file. **Esc** closes an open find bar or clears an archive
+filter first. Press it again to close the preview. **Space** closes the
+preview when focus is outside its buttons and search fields.
 The dialog shows the full source path and compact file metadata (size and
 modification time), along with a quick **打开** button. When it is already open, another
 explicit preview request switches it to the newly selected file. An older
 read finishing later cannot overwrite the new view. With Quick Preview
 focused, **上一个文件** and **下一个文件** select and preview the previous
-or next regular file. Click the buttons, use **Left/Right** (when not zoomed at
-100% on an image), or use Tab to focus a button and
+or next regular file. Click the buttons, use **Left/Right** (outside a
+search field and when not zoomed at 100% on an image), or use Tab to focus a button and
 Space to activate it. **Ctrl+Page Up** and **Ctrl+Page Down** still work.
 All methods stay in the current directory, skip directories
 and symbolic links, stop at the ends, and scroll the active list or icon
@@ -2637,10 +2857,34 @@ Switching tabs closes the previous tab's Quick Preview, even when a read is
 still in flight. If the previewed item was replaced or the browser left its
 directory, open a new preview to start stepping again.
 
+Assistive technology can read the preview content's busy state while a
+file is loading. The controls remain available during the read.
+
 Reading happens off the UI thread through the selected directory and
 file identities, without opening links or special files. Text previews show
 line count in the header and offer one-click text copy, a **自动换行** toggle,
-and in-preview case-insensitive search (**Ctrl+F**). UTF-8 files
+and case-insensitive search. Press **Ctrl+F** and type a phrase. **Enter**
+or **Ctrl+G** moves forward, and **Shift+Enter** or **Ctrl+Shift+G** moves
+backward. If you press a key before the results appear, the search starts
+at the first or last match for what you just typed. **Esc** closes the find
+bar and returns focus to its button.
+
+Quick Preview and the Knowledge source browser format complete JSON by
+changing only whitespace outside strings. Key order, repeated keys, numeric
+precision and escapes stay intact. If normal indentation would produce
+more than 1 MiB, the preview limits indentation to six spaces per line.
+Their CSV and TSV tables show up to 200 non-empty
+rows and 24 columns, shorten cells longer than 32 characters and indicate
+omitted rows or columns. For quoted values that span multiple lines, they
+show the original text to keep each record intact. **查看源码** switches
+from a formatted table or JSON view to the source.
+
+In Quick Preview, **行号** numbers the lines of plain text, source text or
+formatted JSON. For rendered Markdown and tables, switch to **查看源码**
+to use line numbers. Quick Preview remembers the setting while switching
+views. Turning off **自动换行** keeps long lines intact in either view.
+
+UTF-8 files
 ending in `.md` or `.markdown` use the same inert Markdown formatting
 as JWM Notes, and **查看源码** switches to the exact source prefix.
 With that button focused, Space switches between source and rendering.

@@ -62,7 +62,7 @@ impl fmt::Debug for IncomingTransfer {
             .field("token", &self.token)
             .field("window", &self.window)
             .field("incr", &self.incr)
-            .field("source_data", &self.source_data)
+            .field("buffered_bytes", &self.source_data.len())
             .field("incr_done", &self.incr_done)
             .finish()
     }
@@ -86,6 +86,13 @@ impl IncomingTransfer {
 
     pub fn destroy<D>(mut self, handle: &LoopHandle<'_, D>) {
         if let Some(token) = self.token.take() {
+            // Between INCR chunks the writable source is disabled. calloop
+            // 0.14 removes it from the poller on Disable, then unconditionally
+            // unregisters it again on remove. Re-enable it for that final
+            // unregister. No dispatch can run between these synchronous calls.
+            if self.incr && self.source_data.is_empty() {
+                let _ = handle.enable(&token);
+            }
             handle.remove(token);
         }
     }
@@ -122,7 +129,7 @@ impl fmt::Debug for OutgoingTransfer {
             .field("conn", &"...")
             .field("token", &self.token)
             .field("incr", &self.incr)
-            .field("source_data", &self.source_data)
+            .field("buffered_bytes", &self.source_data.len())
             .field("request", &self.request)
             .field("property_set", &self.property_set)
             .field("flush_property_on_delete", &self.flush_property_on_delete)
@@ -352,26 +359,31 @@ pub fn write_selection_callback(
     transfer: &mut IncomingTransfer,
 ) -> Result<IncomingAction, ReplyOrIdError> {
     match transfer.write_selection(fd) {
-        Ok(true) => {
-            if transfer.incr {
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                debug!(?transfer, "Non-Incr Transfer complete!");
-                Ok(IncomingAction::Done)
-            }
+        Ok(false) => return Ok(IncomingAction::WaitForWritable),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            return Ok(IncomingAction::WaitForWritable);
         }
-        Ok(false) => Ok(IncomingAction::WaitForWritable),
         Err(err) => {
             warn!(?err, "Transfer errored");
-            if transfer.incr {
-                // even if it failed, we still need to drain the incr transfer
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                Ok(IncomingAction::Done)
-            }
+            // Drain INCR even after the recipient has closed its pipe, but
+            // do not retain undeliverable chunks for the rest of the transfer.
+            transfer.source_data.clear();
         }
+        Ok(true) => {}
+    }
+    if transfer.incr && !transfer.incr_done {
+        conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+        // This callback runs on pipe readiness, outside X11 event dispatch.
+        // The owner cannot send the next chunk until it sees our deletion.
+        conn.flush()?;
+        Ok(IncomingAction::WaitForProperty)
+    } else {
+        Ok(IncomingAction::Done)
     }
 }
 

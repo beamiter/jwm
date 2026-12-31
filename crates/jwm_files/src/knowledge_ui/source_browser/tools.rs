@@ -65,6 +65,7 @@ impl Pane {
         let new_preview = gtk::Button::with_label("在新窗口预览");
         new_preview.set_widget_name("jwm-knowledge-source-new-preview");
         let export = gtk::Button::with_label("导出当前资料清单…");
+        export.set_widget_name("jwm-knowledge-source-export");
         for button in [
             &copy_path,
             &copy_link,
@@ -131,6 +132,12 @@ impl Pane {
 
     pub(super) fn set_active(&self, active: bool) {
         self.toolbar.set_visible(active);
+    }
+
+    pub(super) fn set_results_ready(&self, ready: bool) {
+        for button in [&self.previous, &self.next, &self.compare, &self.export] {
+            button.set_sensitive(ready);
+        }
     }
 
     pub(super) fn connect(&self, view: &Rc<View>) {
@@ -328,11 +335,29 @@ pub(in crate::knowledge_ui) fn system_open_file(view: &Rc<View>, space: SpaceId,
 }
 
 fn export(view: &Rc<View>) {
-    export_files(view, view.source_browser.filtered_files());
+    let pane = &view.source_browser;
+    if pane.filter_pending() {
+        return;
+    }
+    // The inventory and the projection belong together. Keep both until
+    // cancellation or report generation, without cloning every path on GTK.
+    let files = pane.files.borrow().clone();
+    let rows = pane.filtered.borrow().clone();
+    export_summary(view, rows.len(), move || {
+        review_summary(rows.iter().map(|&index| &files[index]))
+    });
 }
 
 pub(super) fn export_files(view: &Rc<View>, files: Vec<SourceFile>) {
-    if files.is_empty() {
+    export_summary(view, files.len(), move || review_summary(&files));
+}
+
+fn export_summary(
+    view: &Rc<View>,
+    count: usize,
+    summary: impl FnOnce() -> String + Send + 'static,
+) {
+    if count == 0 {
         view.status.set_text("当前视图没有可导出的资料。");
         return;
     }
@@ -349,67 +374,56 @@ pub(super) fn export_files(view: &Rc<View>, files: Vec<SourceFile>) {
         .build();
     dialog.set_current_name("knowledge-assets.md");
     let weak = Rc::downgrade(view);
-    let files = RefCell::new(Some(files));
-    dialog.connect_response(move |dialog, response| {
-        let destination = dialog.file();
-        dialog.destroy();
-        let (Some(destination), Some(files)) = (destination, files.take()) else {
-            return;
-        };
-        if response != gtk::ResponseType::Accept {
-            return;
+    let tab = view.displayed.get();
+    let space = view.current().and_then(|state| state.space);
+    let current = move || {
+        weak.upgrade().filter(|view| {
+            view.displayed.get() == tab
+                && view
+                    .current()
+                    .is_some_and(|state| state.shows_source_files() && state.space == space)
+        })
+    };
+    crate::knowledge_ui::present_export(&dialog, move |destination| async move {
+        if let Some(view) = current() {
+            view.status.set_text("正在导出 Markdown 资料清单…");
         }
-        let weak = weak.clone();
-        glib::spawn_future_local(async move {
-            let report = gio::spawn_blocking(move || review_summary(&files).into_bytes()).await;
-            let result = match report {
-                Ok(report) => destination
-                    .replace_contents_future(
-                        report,
-                        None,
-                        false,
-                        gio::FileCreateFlags::REPLACE_DESTINATION,
-                    )
-                    .await
-                    .map(|_| ()),
-                Err(_) => {
-                    if let Some(view) = weak.upgrade() {
-                        view.status.set_text("无法生成资料清单。");
-                    }
-                    return;
-                }
-            };
-            if let Some(view) = weak.upgrade() {
-                match result {
-                    Ok(()) => view.status.set_text("已导出 Markdown 资料清单。"),
-                    Err((_, error)) => view.status.set_text(&format!("导出失败：{error}")),
-                }
+        let report = gio::spawn_blocking(move || summary().into_bytes()).await;
+        let result = match report {
+            Ok(report) => destination
+                .replace_contents_future(
+                    report,
+                    None,
+                    false,
+                    gio::FileCreateFlags::REPLACE_DESTINATION,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|(_, error)| format!("导出失败：{error}")),
+            Err(_) => Err("无法生成资料清单。".to_owned()),
+        };
+        if let Some(view) = current() {
+            match result {
+                Ok(()) => view.status.set_text("已导出 Markdown 资料清单。"),
+                Err(error) => view.status.set_text(&error),
             }
-        });
+        }
     });
-    dialog.show();
 }
 
-fn review_summary(files: &[SourceFile]) -> String {
-    let mut groups = BTreeMap::<PathBuf, Vec<&SourceFile>>::new();
+fn review_summary<'a>(files: impl IntoIterator<Item = &'a SourceFile>) -> String {
+    let mut groups = BTreeMap::<&Path, Vec<&SourceFile>>::new();
+    let mut count = 0;
+    let mut starred = 0;
     for file in files {
-        let project = if file.relative.components().count() > 1 {
-            file.root.join(
-                file.relative
-                    .components()
-                    .next()
-                    .expect("nested relative path"),
-            )
-        } else {
-            file.root.clone()
-        };
+        let project = super::project_path(file).unwrap_or(&file.root);
         groups.entry(project).or_default().push(file);
+        count += 1;
+        starred += usize::from(file.mark.starred);
     }
-    let starred = files.iter().filter(|file| file.mark.starred).count();
     let mut report = format!(
-        "# 知识库复盘摘要\n\n{} 个项目 · {} 个文件 · {starred} 个星标文件\n\n",
-        groups.len(),
-        files.len()
+        "# 知识库复盘摘要\n\n{} 个项目 · {count} 个文件 · {starred} 个星标文件\n\n",
+        groups.len()
     );
     for (project, files) in groups {
         let name = display_path(Path::new(
@@ -561,12 +575,11 @@ fn window(view: &Rc<View>, title: &str, slots: Vec<Rc<Slot>>) -> Option<gtk::Win
     let parent = view.reader.root().and_downcast::<gtk::Window>()?;
     let window = gtk::Window::builder()
         .title(title)
-        .transient_for(&parent)
-        .destroy_with_parent(true)
         .modal(true)
         .default_width(1100)
         .default_height(720)
         .build();
+    jwm_content_ui::forms::bind_transient_window(&window, &parent);
     crate::browser_chrome::style(&window);
     let keys = gtk::EventControllerKey::new();
     let weak = window.downgrade();
@@ -593,7 +606,8 @@ fn window(view: &Rc<View>, title: &str, slots: Vec<Rc<Slot>>) -> Option<gtk::Win
     let mut windows = view.source_browser.tools.windows.borrow_mut();
     windows.retain(|window| window.strong_count() > 0);
     windows.push(Rc::downgrade(&session));
-    window.connect_destroy(move |_| {
+    // Retaining a closed GtkWindow must not keep work or media alive.
+    window.connect_unrealize(move |_| {
         for slot in &session.slots {
             slot.cancel();
             slot.preview.clear();
@@ -662,6 +676,9 @@ fn show_single(view: &Rc<View>, space: SpaceId, file: SourceFile, fullscreen: bo
 }
 
 fn compare(view: &Rc<View>) {
+    if view.source_browser.filter_pending() {
+        return;
+    }
     let Some(first) = view.source_browser.selected_file() else {
         return;
     };
@@ -745,7 +762,7 @@ fn open_comparison(view: &Rc<View>, mut files: Vec<SourceFile>) {
     let media = media_compare::Controls::new(&left, &right);
     body.append(media.widget());
     let closing_media = media.clone();
-    window.connect_destroy(move |_| closing_media.close());
+    window.connect_unrealize(move |_| closing_media.close());
     let panes = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(left.preview.widget())
@@ -799,7 +816,7 @@ fn open_comparison(view: &Rc<View>, mut files: Vec<SourceFile>) {
         let render = render.clone();
         chooser.connect_selected_notify(move |_| render());
     }
-    window.connect_destroy(move |_| diff.cancel());
+    window.connect_unrealize(move |_| diff.cancel());
     body.append(&stack);
     window.set_child(Some(&body));
     window.present();

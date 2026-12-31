@@ -46,7 +46,7 @@ pub(in crate::knowledge_ui) struct Loaded {
 impl Loaded {
     pub(super) fn comparison_text(&self) -> Option<&str> {
         match &self.body {
-            Body::Text { original, .. } => Some(original),
+            Body::Text { document, .. } => Some(&document.source),
             _ => None,
         }
     }
@@ -61,9 +61,7 @@ impl Loaded {
 
 enum Body {
     Text {
-        text: String,
-        original: String,
-        format: reports::Format,
+        document: reports::Document,
         passage: Option<content_passage::Preview>,
     },
     Image(ImagePreview),
@@ -149,6 +147,10 @@ impl Pane {
         &self.page
     }
 
+    pub(super) fn set_busy(&self, busy: bool) {
+        jwm_content_ui::accessibility::set_busy(&self.page, busy);
+    }
+
     pub(super) fn begin_live_edit(&self) {
         self.web.begin_live_edit();
     }
@@ -165,17 +167,19 @@ impl Pane {
         self.clear_media();
         self.title.set_text("来源预览");
         self.detail.set_text("");
-        self.show_text("选择一个文件以预览内容。", false);
+        self.show_message("选择一个文件以预览内容。");
         self.image.clear();
+        self.set_busy(false);
     }
 
     pub(in crate::knowledge_ui) fn show_loading(&self, path: &Path) {
+        self.set_busy(true);
         self.web.set_source(None);
         self.clear_media();
         self.title
             .set_text(&jwm_file_core::display_native_name(path.as_os_str()));
         self.detail.set_text("正在读取预览…");
-        self.show_text("", false);
+        self.show_message("");
         self.image.clear();
     }
 
@@ -184,7 +188,8 @@ impl Pane {
         self.web.set_source(None);
         self.clear_media();
         self.detail.set_text("暂时无法预览此文件");
-        self.show_text(error, false);
+        self.show_message(error);
+        self.set_busy(false);
     }
 
     pub(in crate::knowledge_ui) fn show(&self, loaded: Loaded) {
@@ -193,13 +198,8 @@ impl Pane {
         self.title.set_text(&loaded.title);
         self.detail.set_text(&loaded.detail);
         match loaded.body {
-            Body::Text {
-                text,
-                original,
-                format,
-                passage,
-            } => {
-                self.document.show(&text, &original, format);
+            Body::Text { document, passage } => {
+                self.document.show_document(document);
                 self.stack.set_visible_child_name("text");
                 if let Some(passage) = passage {
                     self.document.reveal_passage(passage);
@@ -222,6 +222,7 @@ impl Pane {
                 self.media.show(input, video, space, *file, version);
             }
         }
+        self.set_busy(false);
     }
 
     pub(super) fn media_path(&self) -> Option<PathBuf> {
@@ -252,18 +253,9 @@ impl Pane {
         }
     }
 
-    fn show_text(&self, content: &str, monospace: bool) {
-        self.document.clear();
-        self.text.set_monospace(monospace);
-        self.text.set_wrap_mode(if monospace {
-            gtk::WrapMode::None
-        } else {
-            gtk::WrapMode::WordChar
-        });
-        self.text.buffer().set_text(content);
+    fn show_message(&self, message: &str) {
+        self.document.show_message(message);
         self.stack.set_visible_child_name("text");
-        let mut start = self.text.buffer().start_iter();
-        self.text.scroll_to_iter(&mut start, 0.0, false, 0.0, 0.0);
     }
 }
 
@@ -282,6 +274,28 @@ pub(in crate::knowledge_ui) fn load_with_passage(
     passage: Option<&content_passage::Match>,
     cancel: &Cancellation,
 ) -> Result<Loaded, String> {
+    read_verified(space, file, Request::Preview(passage), cancel)
+}
+
+pub(super) fn load_for_comparison(
+    space: SpaceId,
+    file: &SourceFile,
+    cancel: &Cancellation,
+) -> Result<Loaded, String> {
+    read_verified(space, file, Request::Comparison, cancel)
+}
+
+enum Request<'a> {
+    Preview(Option<&'a content_passage::Match>),
+    Comparison,
+}
+
+fn read_verified(
+    space: SpaceId,
+    file: &SourceFile,
+    request: Request<'_>,
+    cancel: &Cancellation,
+) -> Result<Loaded, String> {
     let store = Store::from_environment().map_err(message)?;
     let root = authorized_root(&store, space, file, cancel)?;
     let source = open_indexed_preview(
@@ -294,7 +308,7 @@ pub(in crate::knowledge_ui) fn load_with_passage(
     )
     .map_err(message)?;
     let bytes = source.version().byte_len();
-    let (body, coverage) = load_body(space, &source, file, passage, cancel)?;
+    let (body, coverage) = load_body(space, &source, file, request, cancel)?;
     source.verify(cancel).map_err(message)?;
     validate_indexed_regular(
         &file.root,
@@ -366,7 +380,7 @@ fn load_body(
     space: SpaceId,
     source: &PreviewSource,
     file: &SourceFile,
-    passage: Option<&content_passage::Match>,
+    request: Request<'_>,
     cancel: &Cancellation,
 ) -> Result<(Body, String), String> {
     let coverage = match file.category {
@@ -431,12 +445,17 @@ fn load_body(
     }
     let mut input = source.clone_input().map_err(message)?;
     use std::io::Read;
+    let passage = match request {
+        Request::Preview(passage) => passage,
+        Request::Comparison => None,
+    };
     let limit = if passage.is_some() {
         content_passage::MAX_BYTES
     } else {
         jwm_file_core::TEXT_PREVIEW_LIMIT
     };
-    let mut bytes = Vec::with_capacity(jwm_file_core::TEXT_PREVIEW_LIMIT + 1);
+    let size = source.version().byte_len().min((limit + 1) as u64);
+    let mut bytes = Vec::with_capacity(size as usize);
     let mut chunk = [0; 8192];
     while bytes.len() <= limit {
         cancel.check().map_err(message)?;
@@ -455,48 +474,32 @@ fn load_body(
         "全文预览"
     }
     .to_owned();
-    let original = preview.text.clone();
-    let text = match extension.as_str() {
-        "csv" => crate::preview_ui::format_delimited_table(&preview.text, ',')
-            .map(table_without_source_hint)
-            .unwrap_or(preview.text),
-        "tsv" => crate::preview_ui::format_delimited_table(&preview.text, '\t')
-            .map(table_without_source_hint)
-            .unwrap_or(preview.text),
-        "json" if !preview.truncated => serde_json::from_str::<serde_json::Value>(&preview.text)
-            .ok()
-            .and_then(|value| serde_json::to_string_pretty(&value).ok())
-            .unwrap_or(preview.text),
-        _ => preview.text,
+    cancel.check().map_err(message)?;
+    // The difference view compares the exact sources. It does not need a
+    // second formatted copy or any of the display-only Markdown processing.
+    let extension = match request {
+        Request::Preview(_) => extension.as_str(),
+        Request::Comparison => "",
     };
-    let format = match extension.as_str() {
-        "md" | "markdown" => reports::Format::Markdown,
-        "html" | "htm" => reports::Format::Html,
-        "txt" => reports::Format::Plain,
-        _ => reports::Format::Code,
+    let formatted = match extension {
+        "csv" => crate::preview_ui::format_delimited_table(&preview.text, ',', None),
+        "tsv" => crate::preview_ui::format_delimited_table(&preview.text, '\t', None),
+        "json" if !preview.truncated => crate::preview_ui::format_json(&preview.text),
+        _ => None,
     };
-    let coverage = match extension.as_str() {
+    let format = reports::Format::for_extension(extension);
+    let coverage = match extension {
         "html" | "htm" => format!("HTML 正文预览 · {coverage}"),
         "tsx" | "jsx" => format!("组件源码预览 · {coverage}"),
         _ => coverage,
     };
     Ok((
         Body::Text {
-            text,
-            original,
-            format,
+            document: reports::Document::prepare(preview.text, formatted, format),
             passage,
         },
         coverage,
     ))
-}
-
-fn table_without_source_hint(table: String) -> String {
-    const HINT: &str = "，点击「查看源码」查看完整文本）\n";
-    match table.strip_suffix(HINT) {
-        Some(prefix) => format!("{prefix}）\n"),
-        None => table,
-    }
 }
 
 fn read_image(mut input: std::fs::File, cancel: &Cancellation) -> Result<Vec<u8>, String> {
@@ -564,5 +567,90 @@ impl Pane {
 impl Pane {
     pub(in crate::knowledge_ui) fn connect_media_replaced(&self, changed: impl Fn() + 'static) {
         self.media.connect_replaced(changed);
+    }
+}
+
+#[test]
+#[ignore = "isolated XDG and GTK display"]
+fn native_verified_reports_preserve_source_and_clear_busy() {
+    use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
+    use std::fs;
+    gtk::init().unwrap();
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("isolated XDG data"));
+    assert!(data.starts_with(std::env::temp_dir()));
+    let root = data.join("prepared-report-fixture");
+    fs::create_dir_all(&root).unwrap();
+    let html = format!(
+        "<h1>报告</h1>{}<script>alert(0)</script>",
+        "<p>原文 &amp; 数值 12345</p>".repeat(4000)
+    );
+    let md = format!(
+        "# 说明\n\n{}",
+        "指标 01234567890123456789012345678901234567890123456789\n\n".repeat(2000)
+    );
+    for (filename, source) in [("daily.html", &html), ("notes.md", &md)] {
+        assert!(source.len() < jwm_file_core::TEXT_PREVIEW_LIMIT);
+        fs::write(root.join(filename), source).unwrap();
+    }
+    let mut store = Store::from_environment().unwrap();
+    let space = store.create_space("Prepared preview").unwrap();
+    let identity = jwm_knowledge::local_source::root_identity(&root).unwrap();
+    store
+        .allow_root(space, &root, &identity.key_bytes())
+        .unwrap();
+    let files =
+        super::catalog::scan_roots(&store.roots(space).unwrap(), &[], &Cancellation::default())
+            .unwrap()
+            .files;
+    assert_eq!(files.len(), 2);
+    let pane = Pane::new();
+    for file in files {
+        let (source, expected) = if file.relative.ends_with("daily.html") {
+            (&html, "原文 & 数值")
+        } else {
+            (&md, "指标 012345")
+        };
+        pane.show_loading(&file.full);
+        assert_busy(&pane.page, true);
+        assert!(pane.comparison_text().is_none());
+        let (loaded, original) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let cancel = Cancellation::default();
+                    let loaded = load(space, &file, &cancel).unwrap();
+                    let comparison = load_for_comparison(space, &file, &cancel).unwrap();
+                    (loaded, comparison)
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(loaded.comparison_text(), Some(source.as_str()));
+        assert_eq!(original.comparison_text(), Some(source.as_str()));
+        pane.show(loaded);
+        assert_busy(&pane.page, false);
+        let buffer = pane.text.buffer();
+        let contents = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert!(contents.contains(expected));
+        assert!(!contents.contains("alert("));
+        assert_eq!(pane.comparison_text().as_deref(), Some(source.as_str()));
+
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert!(load(space, &file, &cancelled).is_err());
+        pane.show_loading(&file.full);
+        assert!(pane.comparison_text().is_none());
+        fs::rename(&file.full, file.full.with_extension("retired")).unwrap();
+        fs::write(&file.full, "replacement").unwrap();
+        let Err(error) = load(space, &file, &Cancellation::default()) else {
+            panic!("replaced source must be rejected");
+        };
+        pane.show_error(&error);
+        assert_busy(&pane.page, false);
+        assert!(pane.comparison_text().is_none());
+        assert!(
+            !buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .contains(expected)
+        );
     }
 }

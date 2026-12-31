@@ -137,6 +137,21 @@ impl Thumbnails {
             wake,
         });
         CONTROLLERS.with_borrow_mut(|controllers| controllers.push(Rc::downgrade(&controller)));
+        // A splice retains unaffected bindings. Even if inode, size and
+        // mtime agree, an in-place write can have changed the image bytes.
+        // Retire old requests and revalidate through the visible-only loader.
+        model.connect_items_changed({
+            let controller = Rc::downgrade(&controller);
+            move |model, _, _, added| {
+                if added < model.n_items()
+                    && let Some(controller) = controller.upgrade()
+                    && controller.enabled.get()
+                {
+                    controller.reset();
+                    controller.schedule();
+                }
+            }
+        });
         (controller, receive)
     }
 
@@ -295,6 +310,7 @@ impl Thumbnails {
             })
             .collect();
         for (image, icon) in images {
+            image.remove_css_class("jwm-has-thumbnail");
             image.set_icon_name(Some(icon));
         }
     }

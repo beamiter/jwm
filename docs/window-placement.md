@@ -754,6 +754,25 @@ in, so it comes back like a visible one.
 
 `jwm-tool health` prints compact `closed_placement` for window placement operators.
 
+## Temporary changes in a scrolling workspace
+
+Minimizing a tile, maximizing it, entering fullscreen or switching to
+picture-in-picture leaves a temporary place for it in its column. This
+also applies to terminals hidden while a child application runs. Focus
+and the overview skip that row. A column with no visible rows takes up no
+space. On return the tile keeps its row order and the column's current
+width, even if you resized the column while it was away. Changing the
+width rules only affects newly admitted windows.
+
+Moving the whole column also moves its saved rows. Swapping two visible
+tiles, dragging one out or moving one to another column leaves the saved
+rows in their original columns. For example, minimize the top tile of a
+two-row column and send the bottom tile to the left. Restoring the top
+tile brings back its column at the width you last used.
+
+These places belong to the live workspace. Closing a window releases its
+place. Restart and session files continue to store the visible strip.
+
 ## Layout drag previews and reserved edges
 
 Tiled drag previews use each client's decoration policy: a client with its

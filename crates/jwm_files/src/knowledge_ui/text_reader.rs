@@ -4,6 +4,7 @@
 
 use super::scroll;
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use jwm_content_ui::results::current_row_index;
 use jwm_file_core::Cancellation;
 use jwm_knowledge::{
     code_workspace, local_source,
@@ -443,13 +444,10 @@ impl Pane {
             });
         }
         let weak = Rc::downgrade(self);
-        self.headings.connect_row_activated(move |_, row| {
+        self.headings.connect_row_activated(move |list, row| {
             if let Some(pane) = weak.upgrade()
-                && let Some(offset) = pane
-                    .heading_offsets
-                    .borrow()
-                    .get(row.index() as usize)
-                    .copied()
+                && let Some(index) = current_row_index(list, row)
+                && let Some(offset) = pane.heading_offsets.borrow().get(index as usize).copied()
             {
                 popup.popdown();
                 let mode = pane.content_stack.visible_child_name();
@@ -539,11 +537,14 @@ impl Pane {
         }
         {
             let weak = Rc::downgrade(self);
-            self.autocomplete_list.connect_row_activated(move |_, row| {
-                if let Some(pane) = weak.upgrade() {
-                    pane.insert_autocomplete_index(row.index() as usize);
-                }
-            });
+            self.autocomplete_list
+                .connect_row_activated(move |list, row| {
+                    if let Some(pane) = weak.upgrade()
+                        && let Some(index) = current_row_index(list, row)
+                    {
+                        pane.insert_autocomplete_index(index as usize);
+                    }
+                });
         }
 
         {

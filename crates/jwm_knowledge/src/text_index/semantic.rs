@@ -791,9 +791,7 @@ impl<'a> SemanticIndex<'a> {
                 usize::from(!embedded && !passages.is_empty());
             queue(ordinal, &hit, passages)?;
         }
-        drop(queue);
         flush(&mut pending)?;
-        drop(flush);
         drop(copy_passage);
         drop(copy_pdf_witness);
         drop(insert_chunk);

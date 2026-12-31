@@ -468,13 +468,10 @@ impl Controls {
             seconds(right.timestamp())
         ));
         let status = self.status.downgrade();
-        dialog.connect_response(move |dialog, response| {
-            let path = dialog.file().and_then(|file| file.path());
-            dialog.destroy();
-            if response != gtk::ResponseType::Accept {
-                return;
-            }
-            let result = path
+        jwm_content_ui::forms::present_file_chooser(&dialog, move |file| {
+            let Some(file) = file else { return };
+            let result = file
+                .path()
                 .ok_or("请选择本地 PNG 路径。".to_owned())
                 .and_then(|path| texture.save_to_png(path).map_err(|error| error.to_string()));
             if let Some(status) = status.upgrade() {
@@ -484,7 +481,6 @@ impl Controls {
                 }
             }
         });
-        dialog.show();
     }
 }
 

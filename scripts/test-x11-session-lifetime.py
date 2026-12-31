@@ -50,6 +50,7 @@ def run_case(args, backend):
         installed.symlink_to(args.jwm)
         (work / "bin/jwm-tool").symlink_to(args.tool)
         env.update(JWM_BINARY=str(installed), JWM_BACKEND=backend,
+                   JWM_X11_GESTURE_FALLBACK="0", JWM_LOG_DIR="",
                    JWM_SOCKET=str(work / "runtime/jwm-ipc.sock"), LIBGL_ALWAYS_SOFTWARE="1",
                    DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(work / "no-system-bus"),
                    PATH=str(work / "bin") + os.pathsep + env.get("PATH", ""))

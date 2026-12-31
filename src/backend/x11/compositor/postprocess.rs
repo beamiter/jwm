@@ -369,14 +369,15 @@ impl<C: CompositorConnection> Compositor<C> {
         }
     }
 
-    /// Fullscreen brightness multiply after toast/OSD/system UI.
+    /// Brightness multiply on freshly rendered pixels after toast/OSD/system UI.
     ///
     /// Reuses the postprocess program with identity filters. Mid-frame Pass 4
     /// keeps `u_brightness = 1.0` so glass backdrops are not double-dimmed.
-    pub(super) fn apply_final_brightness(&mut self, proj: &[f32; 16]) {
-        if !self.needs_final_brightness() {
-            return;
-        }
+    pub(super) fn apply_final_brightness(
+        &mut self,
+        proj: &[f32; 16],
+        region: super::render::GlScissor,
+    ) {
         self.ensure_postprocess_fbo();
         let Some((pp_fbo, pp_tex)) = self.postprocess_fbo else {
             return;
@@ -384,20 +385,29 @@ impl<C: CompositorConnection> Compositor<C> {
         let w = self.screen_w as i32;
         let h = self.screen_h as i32;
         unsafe {
-            self.gl.disable(glow::SCISSOR_TEST);
+            // Late overlays can change clipping. Restore the exact repaired box
+            // for both the staging copy and the fullscreen shader. The caller
+            // clears the repair scissor before capture, including on early exits.
+            let (x, y, width, height) = region;
+            if region == (0, 0, w, h) {
+                self.gl.disable(glow::SCISSOR_TEST);
+            } else {
+                self.gl.enable(glow::SCISSOR_TEST);
+                self.gl.scissor(x, y, width, height);
+            }
             // Blit the present (default) framebuffer into the staging FBO.
             self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
             self.gl
                 .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(pp_fbo));
             self.gl.blit_framebuffer(
-                0,
-                0,
-                w,
-                h,
-                0,
-                0,
-                w,
-                h,
+                x,
+                y,
+                x + width,
+                y + height,
+                x,
+                y,
+                x + width,
+                y + height,
                 glow::COLOR_BUFFER_BIT,
                 glow::NEAREST,
             );

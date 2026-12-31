@@ -1,11 +1,13 @@
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, prelude::*};
 use jwm_file_core::{
-    COPY_BATCH_LIMIT, DirectoryHandle, DirectoryOrder, FileEntry, FileIdentity, FileKind, Location,
+    COPY_BATCH_LIMIT, DirectoryHandle, DirectoryOrder, DirectorySortKey, FileEntry, FileIdentity,
+    FileKind, Location,
 };
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
+    path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::SystemTime,
 };
@@ -31,28 +33,6 @@ impl SavedRow {
             && entry.identity == Some(self.identity)
             && entry.bytes == self.bytes
             && entry.modified == self.modified
-    }
-
-    fn name_order_position(&self, entries: &[FileEntry]) -> Option<u32> {
-        let non_directory = self.kind != FileKind::Directory;
-        let start = entries.partition_point(|entry| {
-            (
-                entry.kind != FileKind::Directory,
-                entry.name.as_encoded_bytes(),
-            ) < (non_directory, self.name.as_encoded_bytes())
-        });
-        let mut matches = entries[start..]
-            .iter()
-            .enumerate()
-            .take_while(|(_, entry)| {
-                (entry.kind != FileKind::Directory) == non_directory && entry.name == self.name
-            })
-            .filter(|(_, entry)| self.matches(entry));
-        let (offset, _) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        u32::try_from(start + offset).ok()
     }
 }
 
@@ -85,43 +65,21 @@ impl SavedSelection {
     }
 
     pub(crate) fn rows_for(&self, entries: &[FileEntry], order: DirectoryOrder) -> gtk::Bitset {
-        let selected = gtk::Bitset::new_empty();
-        if self.rows.is_empty() {
-            return selected;
+        if !direct_lookup(order, self.rows.len()) {
+            return restore_by_name(
+                entries,
+                self.rows.len(),
+                self.rows.iter().map(|row| (row.name.as_os_str(), row)),
+                SavedRow::matches,
+            );
         }
-        if order == DirectoryOrder::NameAscending {
-            for row in &self.rows {
-                if let Some(position) = row.name_order_position(entries) {
-                    selected.add(position);
-                }
-            }
-        } else {
-            let expected: HashMap<_, _> = self
-                .rows
-                .iter()
-                .map(|row| (row.name.as_os_str(), row))
-                .collect();
-            let mut found = HashMap::with_capacity(expected.len());
-            for (position, entry) in entries.iter().enumerate() {
-                if expected
-                    .get(entry.name.as_os_str())
-                    .is_some_and(|saved| saved.matches(entry))
-                {
-                    let Ok(position) = u32::try_from(position) else {
-                        continue;
-                    };
-                    match found.entry(entry.name.as_os_str()) {
-                        std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert(Some(position));
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut slot) => {
-                            slot.insert(None);
-                        }
-                    }
-                }
-            }
-            for position in found.values().flatten() {
-                selected.add(*position);
+        let selected = gtk::Bitset::new_empty();
+        for row in &self.rows {
+            if let Some(position) =
+                find_presented_row(entries, order, &row.name, |entry| row.matches(entry))
+                && let Ok(position) = u32::try_from(position)
+            {
+                selected.add(position);
             }
         }
         selected
@@ -138,14 +96,31 @@ pub(super) fn remap_sorted(
     if selected.size() <= COPY_BATCH_LIMIT as u64 {
         return SavedSelection::capture(old, selected).rows_for(new, DirectoryOrder::NameAscending);
     }
+    merge_name_selection(
+        old,
+        positions(selected),
+        new,
+        DirectoryOrder::NameAscending,
+        FileEntry::eq,
+    )
+}
+
+fn merge_name_selection(
+    old: &[FileEntry],
+    selected: impl Iterator<Item = u32>,
+    new: &[FileEntry],
+    order: DirectoryOrder,
+    matches: impl Fn(&FileEntry, &FileEntry) -> bool,
+) -> gtk::Bitset {
+    debug_assert!(name_ordered(order));
     let restored = gtk::Bitset::new_empty();
     let mut next = 0;
-    for position in positions(selected) {
+    for position in selected {
         let Some(entry) = old.get(position as usize) else {
             break;
         };
         while next < new.len()
-            && DirectoryOrder::NameAscending
+            && order
                 .compare_keys((&new[next]).into(), entry.into())
                 .is_lt()
         {
@@ -162,7 +137,7 @@ pub(super) fn remap_sorted(
                     .is_none_or(|after| after.name != entry.name)
         };
         if entry.identity.is_some()
-            && entry == &new[next]
+            && matches(entry, &new[next])
             && unique(old, position as usize)
             && unique(new, next)
         {
@@ -229,12 +204,9 @@ pub(crate) fn positions(selected: &gtk::Bitset) -> impl Iterator<Item = u32> + '
 pub(crate) trait PrimarySelectionExt {
     fn selected(&self) -> u32;
     #[cfg(test)]
-    fn selected_item(&self) -> Option<glib::Object>;
+    fn selected_item(&self) -> Option<gtk::glib::Object>;
     fn set_selected(&self, position: u32);
-    fn connect_selected_notify(
-        &self,
-        callback: impl Fn(&gtk::MultiSelection) + 'static,
-    ) -> glib::SignalHandlerId;
+    fn connect_selected_notify(&self, callback: impl Fn(&gtk::MultiSelection) + 'static);
 }
 
 impl PrimarySelectionExt for gtk::MultiSelection {
@@ -249,7 +221,7 @@ impl PrimarySelectionExt for gtk::MultiSelection {
     }
 
     #[cfg(test)]
-    fn selected_item(&self) -> Option<glib::Object> {
+    fn selected_item(&self) -> Option<gtk::glib::Object> {
         let position = self.selected();
         (position != gtk::INVALID_LIST_POSITION)
             .then(|| self.item(position))
@@ -264,64 +236,159 @@ impl PrimarySelectionExt for gtk::MultiSelection {
         }
     }
 
-    fn connect_selected_notify(
-        &self,
-        callback: impl Fn(&gtk::MultiSelection) + 'static,
-    ) -> glib::SignalHandlerId {
-        self.connect_selection_changed(move |selection, _, _| callback(selection))
-    }
-}
-
-/// Local snapshots sort directories first, then native name bytes within each
-/// group. Keep identity checks on the matching rows without scanning the GTK
-/// thread's entire snapshot. A changing directory can yield repeated names.
-fn find_named_row(
-    entries: &[FileEntry],
-    name: &OsStr,
-    accept: impl Fn(&FileEntry) -> bool,
-) -> Option<usize> {
-    let bytes = name.as_encoded_bytes();
-    for non_directory in [false, true] {
-        let first = entries.partition_point(|entry| {
-            (
-                entry.kind != FileKind::Directory,
-                entry.name.as_encoded_bytes(),
-            ) < (non_directory, bytes)
+    fn connect_selected_notify(&self, callback: impl Fn(&gtk::MultiSelection) + 'static) {
+        // A splice can move or remove selected items. MultiSelection
+        // reports this through items-changed alone.
+        let callback = Rc::new(callback);
+        self.connect_items_changed({
+            let callback = callback.clone();
+            move |selection, _, _, _| callback(selection)
         });
-        let matches = entries[first..]
-            .iter()
-            .take_while(|e| (e.kind != FileKind::Directory) == non_directory && e.name == name);
-        if let Some(offset) = matches.into_iter().position(&accept) {
-            return Some(first + offset);
-        }
+        self.connect_selection_changed(move |selection, _, _| callback(selection));
     }
-    None
 }
 
-/// Find the same observed row, never a row that inherited its old position
-/// or a different pathname that happens to be a hard link.
-fn find_restorable_row(before: &FileEntry, after: &[FileEntry]) -> Option<usize> {
-    find_named_row(after, &before.name, |entry| {
-        entry.location == before.location
-            && entry.kind == before.kind
-            && entry.identity == before.identity
+fn name_ordered(order: DirectoryOrder) -> bool {
+    matches!(
+        order,
+        DirectoryOrder::NameAscending | DirectoryOrder::NameDescending
+    )
+}
+
+// Name order has a binary lookup. On size or modification order a few
+// direct name comparisons are cheaper than hashing every row of a large
+// listing. Keep larger requests linear with one index of selected names.
+fn direct_lookup(order: DirectoryOrder, requested: usize) -> bool {
+    name_ordered(order) || requested <= 4
+}
+
+/// Directory-first grouping is common to both directions. Search the two
+/// equal ranges with the provider's exact comparison, including raw bytes.
+/// A changing directory can yield repeated names, so inspect every witness.
+fn named_rows<'a>(
+    entries: &'a [FileEntry],
+    name: &'a OsStr,
+    order: DirectoryOrder,
+) -> impl Iterator<Item = (usize, &'a FileEntry)> + 'a {
+    debug_assert!(name_ordered(order));
+    [true, false].into_iter().flat_map(move |is_directory| {
+        let start = entries.partition_point(|entry| {
+            order
+                .compare_keys(
+                    entry.into(),
+                    DirectorySortKey {
+                        is_directory,
+                        name,
+                        bytes: None,
+                        modified: None,
+                    },
+                )
+                .is_lt()
+        });
+        entries[start..]
+            .iter()
+            .take_while(move |entry| {
+                (entry.kind == FileKind::Directory) == is_directory && entry.name == name
+            })
+            .enumerate()
+            .map(move |(offset, entry)| (start + offset, entry))
     })
 }
 
-#[cfg(test)]
-pub(crate) fn find_presented_row(
+fn find_presented_row(
     entries: &[FileEntry],
     order: DirectoryOrder,
     name: &OsStr,
     accept: impl Fn(&FileEntry) -> bool,
 ) -> Option<usize> {
-    if order == DirectoryOrder::NameAscending {
-        find_named_row(entries, name, accept)
-    } else {
-        entries
-            .iter()
-            .position(|entry| entry.name == name && accept(entry))
+    fn unique<'a>(
+        rows: impl Iterator<Item = (usize, &'a FileEntry)>,
+        accept: impl Fn(&FileEntry) -> bool,
+    ) -> Option<usize> {
+        let mut matches = rows.filter(|(_, entry)| accept(entry));
+        let (position, _) = matches.next()?;
+        matches.next().is_none().then_some(position)
     }
+    if name_ordered(order) {
+        unique(named_rows(entries, name, order), accept)
+    } else {
+        unique(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.name == name),
+            accept,
+        )
+    }
+}
+
+/// Restore only a unique witness for each requested native name. Keep
+/// pointers to the observed rows, never copies of their names or paths.
+fn restore_by_name<'a, T: 'a>(
+    entries: &[FileEntry],
+    count: usize,
+    previous: impl Iterator<Item = (&'a OsStr, &'a T)>,
+    accept: impl Fn(&T, &FileEntry) -> bool,
+) -> gtk::Bitset {
+    struct Candidate<'a, T> {
+        // None means the request or a matching observation was ambiguous.
+        row: Option<&'a T>,
+        position: Option<u32>,
+    }
+    let selected = gtk::Bitset::new_empty();
+    if entries.is_empty() || count == 0 {
+        return selected;
+    }
+    // GTK selection iterators have no lower size hint. Reserve the actual
+    // selection size so a large metadata-ordered refresh only indexes once.
+    let mut requested = HashMap::with_capacity(count);
+    for (name, row) in previous {
+        requested
+            .entry(name)
+            .and_modify(|candidate: &mut Candidate<'_, T>| candidate.row = None)
+            .or_insert(Candidate {
+                row: Some(row),
+                position: None,
+            });
+    }
+    // Set bits in listing order and withdraw the first if a second witness
+    // matches. No arbitrary-order traversal of the whole map is needed.
+    for (position, entry) in entries.iter().enumerate() {
+        if let Some(candidate) = requested.get_mut(entry.name.as_os_str())
+            && let Some(row) = candidate.row
+            && accept(row, entry)
+            && let Ok(position) = u32::try_from(position)
+        {
+            if let Some(first) = candidate.position.replace(position) {
+                selected.remove(first);
+                candidate.row = None;
+            } else {
+                selected.add(position);
+            }
+        }
+    }
+    selected
+}
+
+/// A refresh can change size or mtime. It must never transfer selection
+/// to a replacement, an unverified row or a different hard-link alias.
+fn same_observation(before: &FileEntry, after: &FileEntry) -> bool {
+    let (Location::Local(a), Location::Local(b)) = (&before.location, &after.location);
+    before.identity.is_some()
+        && before.identity == after.identity
+        && before.name == after.name
+        && before.kind == after.kind
+        && a.as_os_str() == b.as_os_str()
+}
+
+fn find_restorable_row(
+    before: &FileEntry,
+    after: &[FileEntry],
+    order: DirectoryOrder,
+) -> Option<usize> {
+    find_presented_row(after, order, &before.name, |entry| {
+        same_observation(before, entry)
+    })
 }
 
 /// Resolve a complete native-name selection and keep the first request as its
@@ -339,32 +406,10 @@ pub(crate) fn reveal_rows(
             return None;
         }
     }
-    if order == DirectoryOrder::NameAscending {
+    if direct_lookup(order, names.len()) {
         for name in names {
-            let mut found = None;
-            for non_directory in [false, true] {
-                let start = entries.partition_point(|entry| {
-                    (
-                        entry.kind != FileKind::Directory,
-                        entry.name.as_encoded_bytes(),
-                    ) < (non_directory, name.as_encoded_bytes())
-                });
-                for (offset, entry) in
-                    entries[start..]
-                        .iter()
-                        .enumerate()
-                        .take_while(|(_, entry)| {
-                            (entry.kind != FileKind::Directory) == non_directory
-                                && entry.name == *name
-                        })
-                {
-                    if accept(entry) && found.replace(u32::try_from(start + offset).ok()?).is_some()
-                    {
-                        return None;
-                    }
-                }
-            }
-            *requested.get_mut(name.as_os_str())? = Some(found?);
+            let position = find_presented_row(entries, order, name, &accept)?;
+            *requested.get_mut(name.as_os_str())? = Some(u32::try_from(position).ok()?);
         }
     } else {
         for (position, entry) in entries.iter().enumerate() {
@@ -388,31 +433,50 @@ pub(crate) fn restore_rows(
     before: &[FileEntry],
     after: &[FileEntry],
     selected: &gtk::Bitset,
+    before_order: DirectoryOrder,
     order: DirectoryOrder,
 ) -> gtk::Bitset {
+    // Merge dense name-ordered listings in one pass. Sparse selections
+    // can skip almost all of the listing.
+    let count = selected.size() as usize;
+    let dense = count > (before.len().max(after.len()) / 16).max(COPY_BATCH_LIMIT);
+    if dense && name_ordered(before_order) && name_ordered(order) {
+        if before_order == order {
+            return merge_name_selection(
+                before,
+                positions(selected),
+                after,
+                order,
+                same_observation,
+            );
+        }
+        // Both directions list directories first. Reverse each group
+        // independently so the merge follows the incoming name order.
+        let split = before.partition_point(|entry| entry.kind == FileKind::Directory);
+        let reversed = (0..split)
+            .rev()
+            .chain((split..before.len()).rev())
+            .filter_map(|index| u32::try_from(index).ok())
+            .filter(|index| selected.contains(*index));
+        return merge_name_selection(before, reversed, after, order, same_observation);
+    }
+    let previous = positions(selected).map_while(|position| before.get(position as usize));
+    // Metadata order has no common sequence to merge. Index a dense
+    // selection once instead of searching both kind groups per row.
+    if dense || !direct_lookup(order, count) {
+        return restore_by_name(
+            after,
+            before.len().min(count),
+            previous.map(|entry| (entry.name.as_os_str(), entry)),
+            same_observation,
+        );
+    }
     let restored = gtk::Bitset::new_empty();
-    let previous = positions(selected).filter_map(|position| before.get(position as usize));
-    if order == DirectoryOrder::NameAscending {
-        for entry in previous {
-            if let Some(position) = find_restorable_row(entry, after) {
-                restored.add(position as u32);
-            }
-        }
-    } else if !selected.is_empty() {
-        fn key(entry: &FileEntry) -> (&Path, &OsStr, u8, Option<FileIdentity>) {
-            let Location::Local(path) = &entry.location;
-            (
-                path.as_path(),
-                entry.name.as_os_str(),
-                entry.kind as u8,
-                entry.identity,
-            )
-        }
-        let chosen: HashSet<_> = previous.map(key).collect();
-        for (position, entry) in after.iter().enumerate() {
-            if chosen.contains(&key(entry)) {
-                restored.add(position as u32);
-            }
+    for entry in previous {
+        if let Some(position) = find_restorable_row(entry, after, order)
+            && let Ok(position) = u32::try_from(position)
+        {
+            restored.add(position);
         }
     }
     restored
@@ -460,6 +524,13 @@ mod tests {
         let mut alias = raw.clone();
         alias.name = "raw-alias".into();
         alias.location = Location::Local(PathBuf::from(&alias.name));
+        let descending = [file("z", 42), raw.clone(), alias.clone(), source[0].clone()];
+        assert_eq!(
+            positions(&saved.rows_for(&descending, DirectoryOrder::NameDescending))
+                .collect::<Vec<_>>(),
+            [1, 3],
+            "descending lookup must reject both a replaced path and a hard link"
+        );
         let metadata_order = [raw.clone(), source[0].clone(), alias, file("z", 42)];
         assert_eq!(
             positions(&saved.rows_for(&metadata_order, DirectoryOrder::SizeDescending))
@@ -492,6 +563,12 @@ mod tests {
             [0],
             "an ambiguous observed basename must not restore two rows"
         );
+        assert!(
+            saved
+                .rows_for(&[raw.clone(), raw], DirectoryOrder::NameDescending)
+                .is_empty(),
+            "the same ambiguity rules apply to descending name order"
+        );
         let many = (0..=COPY_BATCH_LIMIT)
             .map(|index| file(&format!("item-{index:03}"), index as u64))
             .collect::<Vec<_>>();
@@ -506,10 +583,126 @@ mod tests {
                 .rows_for(&many, DirectoryOrder::SizeDescending)
                 .is_empty()
         );
+
+        // Both directory-first name orders must agree with an individual
+        // lookup for each selected file after a watched rescan.
+        for order in [
+            DirectoryOrder::NameAscending,
+            DirectoryOrder::NameDescending,
+        ] {
+            let mut before = many.clone();
+            before[1].kind = FileKind::Directory;
+            before[7].kind = FileKind::Directory;
+            let mut after = before.clone();
+            after[2].bytes = Some(1024);
+            after[3].identity = None;
+            after[5] = file("item-005", 5000);
+            after.push(before[8].clone());
+            after.push(file("item-005-alias", 5));
+            after.remove(10);
+            let compare = |a: &FileEntry, b: &FileEntry| order.compare_keys(a.into(), b.into());
+            before.sort_by(compare);
+            after.sort_by(compare);
+            let all = gtk::Bitset::new_range(0, before.len() as u32);
+            let merged = restore_rows(&before, &after, &all, order, order);
+            let expected = gtk::Bitset::new_empty();
+            for row in &before {
+                if let Some(position) = find_restorable_row(row, &after, order) {
+                    expected.add(position as u32);
+                }
+            }
+            assert!(merged.equals(&expected));
+            assert_eq!(merged.size(), all.size() - 4);
+
+            let opposite = if order == DirectoryOrder::NameAscending {
+                DirectoryOrder::NameDescending
+            } else {
+                DirectoryOrder::NameAscending
+            };
+            before.sort_by(|a, b| opposite.compare_keys(a.into(), b.into()));
+            let reversed = restore_rows(&before, &after, &all, opposite, order);
+            assert!(reversed.equals(&expected));
+
+            let changed = DirectoryOrder::SizeDescending;
+            before.sort_by(|a, b| changed.compare_keys(a.into(), b.into()));
+            let reordered = restore_rows(&before, &after, &all, changed, order);
+            assert!(reordered.equals(&expected));
+        }
         assert!(
             SavedSelection::capture(&source, &gtk::Bitset::new_empty())
                 .rows
                 .is_empty()
+        );
+
+        // Exercise both the sparse and indexed lookup in metadata order.
+        // Live selection follows size changes. A saved view needs the
+        // original metadata as well. Neither accepts an ambiguous witness.
+        let original = [
+            file("a", 1),
+            file("b", 2),
+            file("c", 3),
+            file("d", 4),
+            file("e", 5),
+            file("f", 6),
+        ];
+        let all = gtk::Bitset::new_range(0, original.len() as u32);
+        let saved = SavedSelection::capture(&original, &all);
+        let mut resized = original[2].clone();
+        resized.bytes = Some(100);
+        let current = [
+            resized,
+            original[0].clone(),
+            original[0].clone(),
+            file("b", 99),
+            file("d-alias", 4),
+            original[4].clone(),
+            original[5].clone(),
+        ];
+        let order = DirectoryOrder::SizeDescending;
+        let restore = |wanted: &gtk::Bitset| {
+            positions(&restore_rows(&original, &current, wanted, order, order)).collect::<Vec<_>>()
+        };
+        assert_eq!(restore(&gtk::Bitset::new_range(0, 3)), [0]);
+        assert_eq!(restore(&all), [0, 5, 6]);
+        assert_eq!(
+            positions(&saved.rows_for(&current, order)).collect::<Vec<_>>(),
+            [5, 6]
+        );
+        let mut repeated = original.to_vec();
+        repeated.extend([original[2].clone(), original[2].clone()]);
+        let oversized = gtk::Bitset::new_range(0, 100_000);
+        let wanted = [0, 1, 3, 4, 5];
+        assert_eq!(
+            positions(&restore_rows(
+                &original, &repeated, &oversized, order, order
+            ))
+            .collect::<Vec<_>>(),
+            wanted,
+            "a third observation must not restore an ambiguous name"
+        );
+        assert_eq!(
+            positions(&restore_rows(
+                &repeated, &original, &oversized, order, order
+            ))
+            .collect::<Vec<_>>(),
+            wanted,
+            "repeated requests must not select a single remaining alias"
+        );
+        assert_eq!(
+            positions(&saved.rows_for(&repeated, order)).collect::<Vec<_>>(),
+            wanted
+        );
+        let names = original
+            .iter()
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>();
+        assert!(reveal_rows(&current, order, &names, |_| true).is_none());
+        assert_eq!(
+            reveal_rows(&original, order, &names, |_| true)
+                .unwrap()
+                .1
+                .size(),
+            all.size()
         );
     }
 
@@ -517,21 +710,59 @@ mod tests {
     fn restores_raw_path_and_identity_at_the_new_position() {
         let selected = file("middle", 2);
         let changed = [file("first", 1), selected.clone(), file("tail", 3)];
-        assert_eq!(find_restorable_row(&selected, &changed), Some(1));
+        assert_eq!(
+            find_restorable_row(&selected, &changed, DirectoryOrder::NameAscending),
+            Some(1)
+        );
         let changed = [
             file("ahead", 4),
             file("first", 1),
             selected.clone(),
             file("tail", 3),
         ];
-        assert_eq!(find_restorable_row(&selected, &changed), Some(2));
+        assert_eq!(
+            find_restorable_row(&selected, &changed, DirectoryOrder::NameAscending),
+            Some(2)
+        );
     }
 
     #[test]
     fn does_not_select_a_replacement_or_hard_link_alias() {
         let selected = file("middle", 2);
         let changed = [file("linked", 2), file("middle", 42), file("tail", 3)];
-        assert_eq!(find_restorable_row(&selected, &changed), None);
+        assert_eq!(
+            find_restorable_row(&selected, &changed, DirectoryOrder::NameAscending),
+            None
+        );
+    }
+
+    #[test]
+    fn refresh_requires_one_exact_native_observation() {
+        let mut observed = file("same", 7);
+        observed.location = Location::Local("folder/same".into());
+        let mut changed_path = observed.clone();
+        changed_path.location = Location::Local("folder//same".into());
+        let mut unknown = observed.clone();
+        unknown.identity = None;
+        for order in [
+            DirectoryOrder::NameAscending,
+            DirectoryOrder::NameDescending,
+            DirectoryOrder::SizeDescending,
+            DirectoryOrder::ModifiedAscending,
+        ] {
+            assert_eq!(
+                find_restorable_row(&observed, std::slice::from_ref(&changed_path), order),
+                None
+            );
+            assert_eq!(
+                find_restorable_row(&unknown, std::slice::from_ref(&unknown), order),
+                None
+            );
+            assert_eq!(
+                find_restorable_row(&observed, &[observed.clone(), observed.clone()], order),
+                None
+            );
+        }
     }
 
     #[test]
@@ -543,20 +774,39 @@ mod tests {
         raw.name = std::ffi::OsString::from_vec(vec![0xff]);
         let entries = [directory, file("a", 2), file("a", 3), raw];
         assert_eq!(
-            find_named_row(&entries, OsStr::new("z-dir"), |_| true),
+            find_presented_row(
+                &entries,
+                DirectoryOrder::NameAscending,
+                OsStr::new("z-dir"),
+                |_| true
+            ),
             Some(0)
         );
         assert_eq!(
-            find_named_row(&entries, OsStr::new("a"), |e| e.identity.unwrap().inode
-                == 3),
+            find_presented_row(
+                &entries,
+                DirectoryOrder::NameAscending,
+                OsStr::new("a"),
+                |e| e.identity.unwrap().inode == 3
+            ),
             Some(2)
         );
         assert_eq!(
-            find_named_row(&entries, &entries[3].name, |_| true),
+            find_presented_row(
+                &entries,
+                DirectoryOrder::NameAscending,
+                &entries[3].name,
+                |_| true
+            ),
             Some(3)
         );
         assert_eq!(
-            find_named_row(&entries, OsStr::new("missing"), |_| true),
+            find_presented_row(
+                &entries,
+                DirectoryOrder::NameAscending,
+                OsStr::new("missing"),
+                |_| true
+            ),
             None
         );
     }
@@ -608,6 +858,17 @@ mod tests {
                 vec![1, 3],
             ),
             (
+                DirectoryOrder::NameDescending,
+                vec![
+                    ascending[0].clone(),
+                    raw.clone(),
+                    ascending[2].clone(),
+                    ascending[1].clone(),
+                ],
+                1,
+                vec![1, 3],
+            ),
+            (
                 DirectoryOrder::ModifiedDescending,
                 vec![
                     raw.clone(),
@@ -643,18 +904,16 @@ mod tests {
             );
             let mut ambiguous = entries;
             ambiguous.push(raw.clone());
-            if order == DirectoryOrder::NameAscending {
+            if name_ordered(order) {
                 // Equal native names remain adjacent in the non-directory group.
-                ambiguous.sort_by(|left, right| {
-                    (left.kind != FileKind::Directory, &left.name)
-                        .cmp(&(right.kind != FileKind::Directory, &right.name))
-                });
+                ambiguous.sort_by(|left, right| order.compare_keys(left.into(), right.into()));
             }
             assert!(reveal_rows(&ambiguous, order, &names, |_| true).is_none());
         }
         let witnessed = [file("same", 2), file("same", 3)];
         for order in [
             DirectoryOrder::NameAscending,
+            DirectoryOrder::NameDescending,
             DirectoryOrder::SizeDescending,
         ] {
             let (anchor, selected) = reveal_rows(&witnessed, order, &["same".into()], |entry| {

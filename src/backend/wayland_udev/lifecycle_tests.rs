@@ -3156,29 +3156,55 @@ fn per_axis_net_state_writes_merge_through_the_maximize_cache() {
     );
 }
 
-#[test]
-fn every_wayland_run_loop_flushes_owed_xdg_state_replies() {
-    let flush_call = format!("{}(", "flush_owed_xdg_state_replies");
-    let drain_call = format!("{}(self, ev)?", "handler.handle_event");
-    let configure_send = format!("{}(", "send_toplevel_configure");
-    for (name, source) in [
+// Udev completes protocol bookkeeping inline. Both nested hosts do it in
+// finish_dispatch, even on frames that skip the optional policy update.
+fn after_wayland_event_drain() -> [(&'static str, &'static str); 3] {
+    let nested = production(include_str!("../wayland_nested/updates.rs"))
+        .split_once("fn finish_dispatch(")
+        .expect("shared nested dispatch")
+        .1
+        .split_once("\n}")
+        .expect("end of shared nested dispatch")
+        .0;
+    [
         ("wayland_udev", include_str!("backend.rs")),
         ("wayland_x11", include_str!("../wayland_x11/backend.rs")),
         ("wayland_winit", include_str!("../wayland_winit/backend.rs")),
-    ] {
-        let run = source
+    ]
+    .map(|(name, source)| {
+        let run = production(source)
             .split_once("fn run(&mut self, handler: &mut dyn EventHandler)")
             .unwrap_or_else(|| panic!("{name}: Backend::run"))
+            .1
+            .split_once("\n    }")
+            .expect("end of Backend::run")
+            .0;
+        let after = run
+            .rsplit_once("handler.handle_event(self, ev)?")
+            .unwrap_or_else(|| panic!("{name}: the run loop drains pending events"))
             .1;
-        let flush_at = run
-            .find(&flush_call)
-            .unwrap_or_else(|| panic!("{name}: the run loop must pay owed xdg replies"));
-        let drain_at = run
-            .find(&drain_call)
-            .unwrap_or_else(|| panic!("{name}: the run loop drains pending events"));
+        if name == "wayland_udev" {
+            return (name, after);
+        }
+        let before_update = after
+            .split_once("updates.run_if_due(")
+            .unwrap_or_else(|| panic!("{name}: nested policy update"))
+            .0;
         assert!(
-            drain_at < flush_at,
-            "{name}: owed replies are paid only after policy saw the queued requests"
+            before_update.contains("nested::finish_dispatch(self.state.get_mut(), &self.scene)"),
+            "{name}: complete every dispatch after draining events and before policy maintenance"
+        );
+        (name, nested)
+    })
+}
+
+#[test]
+fn every_wayland_run_loop_flushes_owed_xdg_state_replies() {
+    let configure_send = format!("{}(", "send_toplevel_configure");
+    for (name, after) in after_wayland_event_drain() {
+        assert!(
+            after.contains("flush_owed_xdg_state_replies()"),
+            "{name}: pay owed xdg replies after policy saw the queued requests"
         );
     }
 
@@ -3292,18 +3318,9 @@ fn production(source: &str) -> &str {
 
 #[test]
 fn every_wayland_run_loop_syncs_foreign_toplevel_outputs() {
-    let sync_call = format!("{}()", "sync_foreign_toplevel_outputs");
-    for (name, source) in [
-        ("wayland_udev", include_str!("backend.rs")),
-        ("wayland_x11", include_str!("../wayland_x11/backend.rs")),
-        ("wayland_winit", include_str!("../wayland_winit/backend.rs")),
-    ] {
-        let run = production(source)
-            .split_once("fn run(&mut self, handler: &mut dyn EventHandler)")
-            .unwrap_or_else(|| panic!("{name}: Backend::run"))
-            .1;
+    for (name, after) in after_wayland_event_drain() {
         assert!(
-            run.contains(&sync_call),
+            after.contains("sync_foreign_toplevel_outputs()"),
             "{name}: taskbar handles must follow windows to their outputs"
         );
     }

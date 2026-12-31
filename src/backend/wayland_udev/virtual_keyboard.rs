@@ -4,13 +4,17 @@
 //! not re-enter IME grabs, trigger WM shortcuts, authorize popups, or modify the
 //! physical keyboard's XKB state. All Wayland backends share this policy.
 use super::JwmWaylandState;
-use smithay::backend::input::{Event, InputEvent, KeyState, KeyboardKeyEvent};
+use smithay::backend::input::{Event, InputEvent, InputTime, KeyState, KeyboardKeyEvent};
 use smithay::input::Seat;
-use smithay::input::keyboard::{KeymapFile, ModifiersState};
-use smithay::reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface};
+use smithay::input::keyboard::{KeyboardHandle, KeymapFile, ModifiersState};
+use smithay::reexports::wayland_server::{
+    Resource, backend::ClientId, protocol::wl_surface::WlSurface,
+};
 use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::virtual_keyboard::{
-    VirtualKeyboardBackend, VirtualKeyboardHandler, VirtualKeyboardSpecialEvent,
+    VirtualKeyboardBackend, VirtualKeyboardDevice, VirtualKeyboardHandler,
+    VirtualKeyboardSpecialEvent,
 };
 use std::collections::HashMap;
 use xkbcommon::xkb;
@@ -43,6 +47,23 @@ impl VirtualKeyboardDelivery {
             .collect()
     }
 
+    fn retire_modifiers(&mut self, released: u32) -> bool {
+        let mods = self.modifiers.serialized;
+        if mods.depressed & released != 0 {
+            self.xkb.update_mask(
+                mods.depressed & !released,
+                mods.latched,
+                mods.locked,
+                0,
+                0,
+                mods.layout_effective,
+            );
+            self.modifiers.update_with(&self.xkb);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn reset_for_epoch(&mut self, epoch: u64) {
         self.lock_epoch = epoch;
         self.held.clear();
@@ -69,6 +90,147 @@ impl VirtualKeyboardDelivery {
     }
 }
 
+/// Only the grab owner's exact echo can straddle an input method handoff.
+/// A separate virtual keyboard (even one holding the same key) has its own
+/// press/release lifecycle. The time is the protocol's wrapping millisecond
+/// value, compared for equality only.
+pub(super) struct ImeKey {
+    client: ClientId,
+    focus: WlSurface,
+    epoch: u64,
+    press_ms: u32,
+    added_modifiers: u32,
+    echo: Option<VirtualKeyboardDevice>,
+    released: Option<InputTime>,
+}
+
+impl JwmWaylandState {
+    fn ime_handoff_focus(&self, keyboard: &KeyboardHandle<Self>) -> Option<WlSurface> {
+        if keyboard.is_grabbed()
+            || self.virtual_input_blocked
+            || self.session_locked
+            || keyboard.with_current_keymap(|_, _| ()).is_none()
+        {
+            return None;
+        }
+        keyboard
+            .current_focus()
+            .filter(|s| s.is_alive() && !self.surface_is_behind_monitor_shade(s))
+    }
+
+    /// Called after desktop policy accepts a physical edge, before Smithay
+    /// delivers it. Return true only if a matching virtual release has
+    /// already reached the same focus and the grab has ended.
+    pub(super) fn track_ime_key(
+        &mut self,
+        keyboard: &KeyboardHandle<Self>,
+        code: u32,
+        edge: KeyState,
+        time: InputTime,
+        modifiers: (u32, u32),
+    ) -> bool {
+        let owner = self.seat.input_method().keyboard_grab_client();
+        if edge == KeyState::Pressed {
+            self.ime_keys.remove(&code);
+            if let (Some(client), Some(focus)) = (owner, keyboard.current_focus()) {
+                self.ime_keys.insert(
+                    code,
+                    ImeKey {
+                        client: client.id(),
+                        focus,
+                        epoch: self.session_lock_epoch,
+                        press_ms: time.millis(),
+                        added_modifiers: modifiers.1 & !modifiers.0,
+                        echo: None,
+                        released: None,
+                    },
+                );
+            }
+            return false;
+        }
+
+        let std::collections::hash_map::Entry::Occupied(mut entry) = self.ime_keys.entry(code)
+        else {
+            return false;
+        };
+        if owner.is_some_and(|client| client.id() == entry.get().client) {
+            entry.get_mut().released = Some(time);
+            return false;
+        }
+        let key = entry.remove();
+        if key.epoch != self.session_lock_epoch
+            || self.ime_handoff_focus(keyboard).as_ref() != Some(&key.focus)
+        {
+            return false;
+        }
+        let Some(delivery) = key
+            .echo
+            .and_then(|device| self.virtual_keyboards.get_mut(&device))
+        else {
+            return false;
+        };
+        delivery.retire_modifiers(key.added_modifiers & !modifiers.1);
+        // The physical release is sufficient if the client is still holding
+        // the echo. Otherwise the virtual device has already sent a release.
+        delivery.held.remove(&code).is_none()
+    }
+
+    /// An IME can deactivate and discard a release already in flight to its
+    /// old grab. Balance only echoed keys that went up during that grab, on
+    /// the same surface and seat map, after processing the peer's own releases.
+    pub(crate) fn finish_ime_key_releases(&mut self) {
+        if self.ime_keys.is_empty() || self.seat.input_method().keyboard_grabbed() {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            self.ime_keys.clear();
+            return;
+        };
+        let Some(focus) = self.ime_handoff_focus(&keyboard) else {
+            self.ime_keys.clear();
+            return;
+        };
+        let mut releases = Vec::new();
+        let mut modifiers_changed = false;
+        let depressed = keyboard.modifier_state().serialized.depressed;
+        self.ime_keys.retain(|&code, key| {
+            let Some(delivery) = key
+                .echo
+                .as_ref()
+                .and_then(|device| self.virtual_keyboards.get_mut(device))
+            else {
+                return false;
+            };
+            if key.epoch != self.session_lock_epoch || focus != key.focus {
+                return false;
+            }
+            let Some(time) = key.released else {
+                return true;
+            };
+            modifiers_changed |= delivery.retire_modifiers(key.added_modifiers & !depressed);
+            if delivery.held.remove(&code).is_some() {
+                releases.push((code, time));
+            }
+            false
+        });
+        if releases.is_empty() && modifiers_changed {
+            keyboard.advertise_modifier_state(self);
+            self.request_client_flush();
+        }
+        for (code, time) in releases {
+            keyboard.input_forward(
+                self,
+                code.into(),
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                time,
+                true,
+            );
+            self.request_client_flush();
+        }
+    }
+}
+
 impl VirtualKeyboardHandler for JwmWaylandState {
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
         crate::backend::wayland_udev::remote_keyboard::revoke(
@@ -90,6 +252,8 @@ impl VirtualKeyboardHandler for JwmWaylandState {
             return;
         }
         if matches!(&event, InputEvent::DeviceRemoved { .. }) {
+            self.ime_keys
+                .retain(|_, key| key.echo.as_ref() != Some(&device));
             self.virtual_keyboards.remove(&device);
             return;
         }
@@ -108,6 +272,8 @@ impl VirtualKeyboardHandler for JwmWaylandState {
                         context.xkb().lock().unwrap().keymap_as_string()
                     })
                 });
+            self.ime_keys
+                .retain(|_, key| key.echo.as_ref() != Some(&device));
             if let Some(mut delivery) = VirtualKeyboardDelivery::new(map, self.session_lock_epoch) {
                 if let Some(old) = self.virtual_keyboards.remove(&device) {
                     // Preserve balanced key releases across a keymap update.
@@ -150,6 +316,7 @@ impl VirtualKeyboardHandler for JwmWaylandState {
                 .as_ref()
                 .is_some_and(|surface| self.surface_is_behind_monitor_shade(surface))
         {
+            self.ime_keys.clear();
             let time = match &event {
                 InputEvent::Keyboard { event } => event.time(),
                 _ => smithay::backend::input::InputTime::from_millis(0),
@@ -240,6 +407,26 @@ impl VirtualKeyboardHandler for JwmWaylandState {
                         )),
                     );
                     self.request_client_flush();
+                    if let Some(key) = self.ime_keys.get_mut(&raw) {
+                        if event.state() == KeyState::Pressed {
+                            if key.press_ms == event.time().millis()
+                                && key.echo.as_ref().is_none_or(|source| source == &device)
+                                && device
+                                    .client()
+                                    .is_some_and(|client| client.id() == key.client)
+                                && keyboard.with_current_keymap(|_, _| ()).is_some()
+                            {
+                                key.echo = Some(device.clone());
+                            } else if key.echo.as_ref() == Some(&device) {
+                                self.ime_keys.remove(&raw);
+                            }
+                        } else if key.echo.as_ref() == Some(&device)
+                            && key.released.is_some()
+                            && key.added_modifiers == 0
+                        {
+                            self.ime_keys.remove(&raw);
+                        }
+                    }
                 }
             }
             InputEvent::Special(Modifiers {

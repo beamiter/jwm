@@ -33,54 +33,9 @@ pub(super) fn query(input: &str, base: &Path, home: &Path) -> Result<Option<Quer
     if input.is_empty() {
         return Ok(None);
     }
-    if input.len() > crate::native_path::ADDRESS_URI_LIMIT || input.chars().any(char::is_control) {
-        return Err("路径过长或包含控制字符。");
-    }
+    let input = if input == "~" { "~/" } else { input };
     let uri = input.starts_with("file://");
-    if !uri
-        && input.split_once("://").is_some_and(|(scheme, _)| {
-            scheme
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic)
-                && scheme
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-        })
-    {
-        return Err("仅支持本地目录路径。");
-    }
-    if uri {
-        // GLib accepts malformed percent text on some versions. Require every
-        // escape to be complete before asking its native URI decoder.
-        let bytes = input.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                if i + 2 >= bytes.len()
-                    || !bytes[i + 1].is_ascii_hexdigit()
-                    || !bytes[i + 2].is_ascii_hexdigit()
-                {
-                    return Err("本地文件 URI 的百分号转义不完整。");
-                }
-                i += 3;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    let expanded;
-    let input = if input == "~" {
-        expanded = "~/".to_owned();
-        expanded.as_str()
-    } else {
-        input
-    };
-    let path = crate::native_path::resolve_location(input, base, home)
-        .map_err(|_| "仅支持有效的本地文件 URI。")?;
-    if !path.is_absolute() {
-        return Err("需要绝对的当前目录。");
-    }
+    let path = crate::native_path::resolve_local_address(input, base, home)?;
     let trailing = path.as_os_str().as_bytes().ends_with(b"/");
     let (parent, prefix) = if trailing {
         (path, OsString::new())

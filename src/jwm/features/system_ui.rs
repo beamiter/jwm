@@ -852,13 +852,14 @@ pub struct ListRow {
 
 /// Rebuild from an immutable catalog after a wider query or a scan. When
 /// typing only narrows the view, keep the matching rows and their strings.
-fn filter_library_rows(
+fn filter_library_rows<'a>(
     rows: &mut Vec<ListRow>,
     selected: &mut usize,
     catalog: Option<&[ListRow]>,
-    words: &[&str],
+    words: impl IntoIterator<Item = &'a str>,
     kind: ListKind,
 ) {
+    let query = super::wallpaper::LibraryQuery::new(words);
     let previous = rows.get(*selected).map(|row| row.key.clone());
     let matches = |row: &ListRow| {
         if let ListKind::Wallpaper { scope, .. } = kind
@@ -866,7 +867,7 @@ fn filter_library_rows(
         {
             return false;
         }
-        crate::jwm::features::wallpaper::matches_query(&row.key, &row.text, words)
+        query.matches(&row.key, &row.text)
     };
     if let Some(source) = catalog {
         rows.clear();
@@ -1835,6 +1836,20 @@ impl SystemUiState {
             Self::Calendar { .. } => "calendar",
             Self::SessionMenu { .. } => "session_menu",
         })
+    }
+
+    /// Only panels that close on this Escape can own its release. A lock or
+    /// a different panel must never inherit a pending dismissal.
+    pub(crate) fn escape_release_owner(&self) -> Option<&'static str> {
+        if self.search_query().is_some()
+            || self.is_calendar()
+            || self.is_notification_center()
+            || self.shell_hub_uses_output_scale()
+        {
+            self.panel_kind()
+        } else {
+            None
+        }
     }
 
     pub fn is_locked(&self) -> bool {
@@ -3836,7 +3851,7 @@ impl SystemUiState {
             self.resume_keyboard_viewport();
             self.rebuild_clipboard_rows(history, ClipboardRefresh::Edit);
         } else {
-            self.refresh_matches();
+            self.refresh_search_after_edit();
         }
     }
 
@@ -3848,7 +3863,7 @@ impl SystemUiState {
         if let Some((query, edits)) = self.query_editor()
             && edits.clear(query)
         {
-            self.refresh_matches();
+            self.refresh_search_after_edit();
         }
     }
 
@@ -5823,7 +5838,10 @@ impl SystemUiState {
                 source_rows,
                 ..
             } => {
-                let end = query.len();
+                // The caret may be in the middle, or typing may replace a
+                // selection. The old byte length need not be a boundary in
+                // the edited string. Compare the actual normalized queries.
+                let previous = lowercase_key(query);
                 if !query_history.push(query, ch) {
                     return;
                 }
@@ -5832,7 +5850,7 @@ impl SystemUiState {
                 // full catalog if the normalized prefix changed.
                 let normalized = lowercase_key(query);
                 if let Some(source) = source_rows.as_deref()
-                    && normalized.starts_with(&lowercase_key(&query[..end]))
+                    && normalized.starts_with(&previous)
                 {
                     *list_scroll = None;
                     if !ch.is_whitespace()
@@ -5848,7 +5866,7 @@ impl SystemUiState {
                                 scope: WallpaperScope::All | WallpaperScope::Scenes,
                                 ..
                             }
-                        ) && query[..end].trim().is_empty()
+                        ) && previous.trim().is_empty()
                         {
                             use crate::backend::compositor_common::sky_catalog;
                             rows.extend(
@@ -5858,7 +5876,7 @@ impl SystemUiState {
                                     .cloned(),
                             );
                         }
-                        filter_library_rows(rows, selected, None, &[word], *kind);
+                        filter_library_rows(rows, selected, None, [word], *kind);
                         self.select_exact_sky_destination();
                     }
                     return;
@@ -5890,8 +5908,7 @@ impl SystemUiState {
             | Self::Calendar { .. }
             | Self::SessionMenu { .. } => return,
         }
-        self.refresh_matches();
-        self.select_exact_sky_destination();
+        self.refresh_search_after_edit();
     }
 
     pub fn backspace(&mut self) {
@@ -5950,6 +5967,12 @@ impl SystemUiState {
             | Self::Calendar { .. }
             | Self::SessionMenu { .. } => return,
         }
+        self.refresh_search_after_edit();
+    }
+
+    // User edits prioritize an exact sky ID. Background catalog refreshes
+    // call refresh_matches directly to preserve the user's manual choice.
+    fn refresh_search_after_edit(&mut self) {
         self.refresh_matches();
         self.select_exact_sky_destination();
     }
@@ -6793,6 +6816,11 @@ impl SystemUiState {
     }
 
     pub fn set_agent_sessions(&mut self, snapshot: &serde_json::Value) {
+        // Snapshot rows can move or be replaced in place. Only a selected
+        // session needs an identity from the old provider.
+        let previous = self
+            .selected_agent_session()
+            .map(|row| row.session_id.clone());
         let Self::Launcher {
             sessions,
             query,
@@ -6803,13 +6831,11 @@ impl SystemUiState {
         else {
             return;
         };
-        let replacement = super::launcher::AgentEntry::from_snapshot(snapshot);
-        if *sessions == replacement {
+        if !super::launcher::AgentEntry::update_snapshot(sessions, snapshot) {
             return;
         }
         // A session update must not reset an unrelated pointer viewport,
         // recheck a command path, or rerank an empty query's catalog.
-        let previous = std::mem::replace(sessions, replacement);
         if inline.is_none()
             && !query.trim().is_empty()
             && matches!(
@@ -6817,7 +6843,7 @@ impl SystemUiState {
                 QueryMode::Search(_) | QueryMode::Sessions(_)
             )
         {
-            self.refresh_launcher_matches(RefreshSource::Sessions(&previous));
+            self.refresh_launcher_matches(RefreshSource::Sessions(previous.as_deref()));
         }
     }
 
@@ -7949,12 +7975,7 @@ impl SystemUiState {
                 ..
             } => {
                 *offset = 0;
-                *matches = shortcuts::search(lines, query);
-                if let Some(group) = *scope
-                    && group != crate::backend::api::ShortcutScope::All
-                {
-                    matches.retain(|&i| lines[i].scope == group);
-                }
+                *matches = shortcuts::search_scoped(lines, query, *scope);
             }
             Self::ListPanel {
                 kind: kind @ (ListKind::Wallpaper { .. } | ListKind::Music | ListKind::Video),
@@ -7965,8 +7986,13 @@ impl SystemUiState {
                 ..
             } => {
                 let normalized = lowercase_key(query);
-                let words: Vec<_> = normalized.split_whitespace().collect();
-                filter_library_rows(rows, selected, Some(source), &words, *kind);
+                filter_library_rows(
+                    rows,
+                    selected,
+                    Some(source),
+                    normalized.split_whitespace(),
+                    *kind,
+                );
             }
             Self::Inactive
             | Self::Locked { .. }
@@ -9610,6 +9636,54 @@ mod tests {
                     panel.backspace();
                 }
                 assert_eq!(panel.media_library_paths(true).len(), catalog.entries.len());
+            }
+        }
+    }
+
+    #[test]
+    fn library_edits_inside_a_query_recover_matches_outside_the_filtered_rows() {
+        use crate::jwm::features::media_library::MediaKind;
+
+        let names = ["Cat", "Cast", "A曲", "Pilots", "River Fox"];
+        let catalog = media_catalog(&names);
+        let paths = names.map(|name| PathBuf::from(format!("/walls/{name}.jpg")));
+        let mut wallpapers = SystemUiState::wallpaper_picker(&paths, "", "/walls");
+        wallpapers.set_wallpaper_scope(crate::backend::api::WallpaperScope::Images);
+        let clips = clipboard_history(&[]);
+        let notices = crate::jwm::features::NotificationCenter::new();
+        for mut panel in [
+            wallpapers,
+            SystemUiState::media_library(MediaKind::Music, Some(&catalog), false),
+            SystemUiState::media_library(MediaKind::Video, Some(&catalog), false),
+        ] {
+            for (initial, left, select, ch, edited, name) in [
+                ("cat", 1, false, 's', "cast", "Cast"),
+                ("曲", 1, false, 'a', "a曲", "A曲"),
+                ("pilot👩🏽‍💻", 0, true, 's', "pilots", "Pilots"),
+                ("foxriver", 5, false, '　', "fox　river", "River Fox"),
+            ] {
+                panel.clear_search_query();
+                for ch in initial.chars() {
+                    panel.push_char(ch);
+                }
+                for _ in 0..left {
+                    assert!(panel.move_search_cursor(QueryMove::Character, false, false, false));
+                }
+                if select {
+                    assert!(panel.move_search_cursor(QueryMove::Character, false, true, false));
+                }
+                let cursor = panel.search_cursor();
+                panel.push_char(ch);
+                assert_eq!(panel.search_query(), Some(edited));
+                let (_, rows, selected) = panel.list_panel().unwrap();
+                assert_eq!(rows.len(), 1, "{edited}");
+                assert!(rows[selected].key.contains(name));
+                assert!(panel.revise_search_query(QueryRevision::Undo, &clips, &notices));
+                assert_eq!(panel.search_query(), Some(initial));
+                assert_eq!(panel.search_cursor(), cursor);
+                assert!(panel.revise_search_query(QueryRevision::Redo, &clips, &notices));
+                assert_eq!(panel.search_query(), Some(edited));
+                assert!(panel.list_panel().unwrap().1[0].key.contains(name));
             }
         }
     }
@@ -14287,6 +14361,26 @@ Keywords=action-only;
         assert!(state.selected_agent_session().is_none());
         state.move_selection(1);
         assert_eq!(state.selected_agent_session().unwrap().session_id, "agent");
+    }
+
+    #[test]
+    fn session_refresh_follows_the_selected_id_across_in_place_updates() {
+        let mut state = launcher_with(&[], "");
+        let mut data = serde_json::json!({"sessions":[
+            {"session_id":"one", "revision":1}, {"session_id":"two", "revision":2}
+        ]});
+        state.set_agent_sessions(&data);
+        state.show_agent_sessions();
+        state.move_selection(1);
+        assert_eq!(state.selected_agent_session().unwrap().session_id, "two");
+        data["sessions"].as_array_mut().unwrap().swap(0, 1);
+        data["sessions"][0]["revision"] = 3.into();
+        data["sessions"][0]["pane_id"] = "moved".into();
+        state.set_agent_sessions(&data);
+        let selected = state.selected_agent_session().unwrap();
+        assert_eq!(selected.session_id, "two");
+        assert_eq!(selected.pane_id, "moved");
+        assert_eq!(selected.revision, 3);
     }
 
     #[test]

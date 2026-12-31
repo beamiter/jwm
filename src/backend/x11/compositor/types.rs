@@ -690,6 +690,7 @@ pub(super) struct HudUniforms {
 /// Uniforms of the frosted-glass surface program used by every self-drawn
 /// panel when `appearance.ui_theme = "glass"`.
 pub(super) struct GlassUniforms {
+    pub(super) panel_filters: Option<glow::UniformLocation>,
     pub(super) projection: Option<glow::UniformLocation>,
     pub(super) rect: Option<glow::UniformLocation>,
     pub(super) backdrop: Option<glow::UniformLocation>,
@@ -714,6 +715,7 @@ pub(super) struct GlassUniforms {
 }
 
 pub(super) struct HudTextUniforms {
+    pub(super) panel_filters: Option<glow::UniformLocation>,
     pub(super) projection: Option<glow::UniformLocation>,
     pub(super) rect: Option<glow::UniformLocation>,
     pub(super) texture: Option<glow::UniformLocation>,

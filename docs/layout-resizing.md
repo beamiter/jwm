@@ -61,10 +61,15 @@ Changing a layout factor or master count clears the physical resize override.
 In scrolling, **Alt+Left/Right** continues from the centered column when
 a floating dialog has focus. **Alt+J/K** stays within the selected tile's
 column. Neither action wraps or moves to another monitor. The shortcuts
-skip hidden and departed targets and respect `lock_fullscreen`. When the
-last tile leaves the workspace, its column disappears from `get_scroll`.
-Making the last tile fullscreen or minimizing it preserves its column
-width for when it returns.
+skip hidden and departed targets and respect `lock_fullscreen`. Minimizing
+a tile or making it fullscreen temporarily removes its row from the strip.
+Empty columns disappear from `get_scroll`. When the tile returns, it takes
+its old row in the surviving column, including any width changes you made
+while it was away. A column that disappeared returns at its previous
+position and width. Closing the window or moving it to a different workspace
+releases its place. These temporary positions last for the current session.
+[Restart handoff](restart-state.md#committed-layout-shapes) keeps visible
+groups only.
 
 Alt+Enter (`zoom`) also clears the current layout's resize override when it
 promotes another tiled client to master. Master and stack windows then take

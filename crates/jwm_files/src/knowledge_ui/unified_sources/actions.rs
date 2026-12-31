@@ -125,11 +125,10 @@ impl Actions {
                     };
                     let window = gtk::Window::builder()
                         .title("SSH 资料预览")
-                        .transient_for(&parent)
-                        .destroy_with_parent(true)
                         .default_width(960)
                         .default_height(680)
                         .build();
+                    jwm_content_ui::forms::bind_transient_window(&window, &parent);
                     window.set_widget_name("jwm-knowledge-unified-separate-preview");
                     crate::browser_chrome::style(&window);
                     window.set_application(parent.application().as_ref());
@@ -137,7 +136,7 @@ impl Actions {
                     window.set_child(Some(preview.widget()));
                     preview.set_space(Some(space));
                     preview.preview_result(root, target, true, None);
-                    window.connect_destroy(move |_| preview.stop());
+                    window.connect_unrealize(move |_| preview.stop());
                     let keys = gtk::EventControllerKey::new();
                     let weak = window.downgrade();
                     keys.connect_key_pressed(move |_, key, _, _| {

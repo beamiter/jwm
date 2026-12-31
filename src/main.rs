@@ -10,7 +10,7 @@ use log::{error, info, warn};
 use std::env;
 use std::fmt;
 use std::os::unix::fs::FileTypeExt;
-use xbar_core::logging::init as initialize_logging;
+use xbar_core::logging::init_queued as initialize_logging;
 
 use jwm::doctor::{DoctorReport, DoctorStatus, diagnose};
 
@@ -244,10 +244,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // they must not be able to take SIGCHLD. See `SigchldBlockedForEarlyThreads`.
     let sigchld_blocked = SigchldBlockedForEarlyThreads::new();
     // Locale and session-bus discovery may change the process environment.
-    // Complete those mutations before the logger starts its cleanup thread.
+    // Complete those mutations before the logger starts its file writer.
     setup_locale();
     ensure_dbus_session();
-    initialize_logging("jwm", "/dev/shm/jwm_bar_global")?;
+    let _log_handle = initialize_logging("jwm", "/dev/shm/jwm_bar_global")?;
     install_panic_hook();
     info!("[main] begin");
     if let Err(error) = &sigchld_blocked {
@@ -501,7 +501,7 @@ mod tests {
         let main = main.split("/// Keeps `SIGCHLD`").next().unwrap();
         let locale = main.find("    setup_locale();").unwrap();
         let dbus = main.find("    ensure_dbus_session();").unwrap();
-        let logger = main.find("    initialize_logging(").unwrap();
+        let logger = main.find("let _log_handle = initialize_logging(").unwrap();
         let restart = main
             .find("StartupContext::take_environment_before_threads()")
             .unwrap();

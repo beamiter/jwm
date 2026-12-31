@@ -1,4 +1,8 @@
-use crate::{neighbors_until_cancelled, ui::Rect};
+use crate::{
+    neighbors_until_cancelled,
+    ui::Rect,
+    worker_wake::{Notifier as ImageNotifier, Registration, Wake as ImageWake},
+};
 use cairo::{Format, ImageSurface, Matrix};
 use jwm_content_core::{ByteCache, FileVersion};
 use jwm_content_image::region_credit::ByteLease;
@@ -350,8 +354,6 @@ struct DeferredNavigation {
     steps: isize,
 }
 
-pub(crate) type RegionWake = Arc<dyn Fn() + Send + Sync>;
-
 struct TiffOverview {
     image: ImageSurface,
     step: u32,
@@ -375,7 +377,7 @@ pub(crate) struct Viewer {
     overview_requested: Option<Instant>,
     overview_job: Option<OverviewJob>,
     overview_notice: Option<String>,
-    region_wake: Option<RegionWake>,
+    image_wake: Registration,
     pub fit: bool,
     /// Manual zoom in backing pixels per source pixel.
     pub zoom: f64,
@@ -418,7 +420,7 @@ impl Viewer {
             overview_requested: None,
             overview_job: None,
             overview_notice: None,
-            region_wake: None,
+            image_wake: Registration::default(),
             fit: true,
             zoom: 1.,
             device_scale: 1.,
@@ -490,11 +492,15 @@ impl Viewer {
         }
         reply.send(frame, ImageSelection::Region(region))
     }
-    pub(crate) fn set_region_wake(&mut self, wake: RegionWake) {
-        self.region_wake = Some(wake.clone());
+    pub(crate) fn install_image_wake(&mut self, wake: ImageWake) {
+        let wake = self.image_wake.install(&wake);
         if let Some(regions) = &mut self.regions {
-            regions.set_wake(Some(wake));
+            regions.set_wake(Some(wake.clone()));
         }
+    }
+
+    fn notifier(&self) -> ImageNotifier {
+        self.image_wake.notifier()
     }
     pub fn open(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.picture_capture() {
@@ -533,6 +539,7 @@ impl Viewer {
                     let (w, h) = regions.extent();
                     (w as i32, h as i32)
                 }),
+            self.notifier(),
         )
     }
 
@@ -545,7 +552,12 @@ impl Viewer {
     }
 
     pub(crate) fn photo_search(&self, session: u64) -> Result<PhotoSearch, String> {
-        PhotoSearch::new(self.paths.clone(), self.photo_search_cache.clone(), session)
+        PhotoSearch::new(
+            self.paths.clone(),
+            self.photo_search_cache.clone(),
+            session,
+            self.notifier(),
+        )
     }
 
     pub(crate) fn owns_photo_search(&self, view: &PhotoSearch) -> bool {
@@ -674,6 +686,7 @@ impl Viewer {
         self.decode_cancelled = Some(Arc::clone(&cancelled));
         let cache_index = self.cache.iter().position(|entry| entry.path == path);
         let cached = cache_index.and_then(|index| self.cache.remove(index));
+        let ready = self.notifier();
         std::thread::spawn(move || {
             let image = match cached {
                 Some(cached)
@@ -685,7 +698,9 @@ impl Viewer {
                 _ => worker::load_for_view(&path, expected, &cancelled),
             };
             let image = image.map(|(image, version)| (image, Some(version)));
-            let _ = tx.send((image, scan.then_some(path), generation));
+            // A superseded completion still releases this worker slot.
+            // poll_decode checks the generation before admitting pixels.
+            ready.publish(tx, (image, scan.then_some(path), generation));
         });
     }
     fn start_scan(&mut self) {
@@ -702,11 +717,16 @@ impl Viewer {
             receiver: rx,
             cancelled: Arc::clone(&cancelled),
         });
+        let ready = self.notifier();
         std::thread::spawn(move || {
             if let Some(entries) =
                 neighbors_until_cancelled(&path, || cancelled.load(Ordering::Relaxed))
             {
-                let _ = tx.send((entries, path));
+                ready.publish(tx, (entries, path));
+            } else {
+                // A replacement scan may be waiting for disconnection.
+                drop(tx);
+                ready.notify();
             }
         });
     }
@@ -882,7 +902,7 @@ impl Viewer {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
-        let wake = self.region_wake.clone();
+        let wake = self.image_wake.callback();
         match std::thread::Builder::new()
             .name("viewer-tiff-overview".into())
             .spawn(move || {
@@ -1015,7 +1035,7 @@ impl Viewer {
                 self.image = image;
                 self.regions = region.map(|source| {
                     let mut tiles = tiles::Tiles::new(*source);
-                    tiles.set_wake(self.region_wake.clone());
+                    tiles.set_wake(self.image_wake.callback());
                     tiles
                 });
                 self.shown_version = version;
@@ -1531,6 +1551,109 @@ impl Drop for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_completion_resolves_the_live_owner_after_publication() {
+        let mut owner = Viewer::new(Vec::new());
+        let early = owner.notifier();
+        let (publish, receive) = mpsc::channel();
+        let receive = std::sync::Mutex::new(receive);
+        let (send, wakes) = mpsc::channel();
+        owner.install_image_wake(Arc::new(move || {
+            send.send(receive.lock().unwrap().try_recv().unwrap())
+                .unwrap();
+        }));
+        early.publish(publish, 42);
+        assert_eq!(wakes.try_recv().unwrap(), 42);
+
+        let (publish, gone) = mpsc::channel();
+        drop(gone);
+        early.publish(publish, 43);
+        assert!(wakes.try_recv().is_err());
+        drop(owner);
+        let (publish, receive) = mpsc::channel();
+        early.publish(publish, 44);
+        assert_eq!(receive.try_recv().unwrap(), 44);
+        assert!(matches!(
+            wakes.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn undelivered_image_wake_leaves_the_completion_for_regular_polling() {
+        let mut viewer = Viewer::new(Vec::new());
+        let (event, gone) = mpsc::channel();
+        drop(gone);
+        viewer.install_image_wake(Arc::new(move || {
+            assert!(event.send(()).is_err());
+        }));
+        let (send, receive) = mpsc::channel();
+        viewer.worker = Some(receive);
+        viewer
+            .notifier()
+            .publish(send, (Err("test error".into()), None, viewer.generation));
+        assert!(viewer.poll());
+        assert!(viewer.message.contains("test error"));
+        assert!(!viewer.loading());
+    }
+
+    #[test]
+    fn image_navigation_scan_metadata_and_search_complete_without_timer_ticks() {
+        let dir = std::env::temp_dir().join(format!("jwm-image-wake-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let one = dir.join("one.png");
+        let two = dir.join("two.png");
+        image::RgbaImage::new(3, 2).save(&one).unwrap();
+        image::RgbaImage::new(7, 4).save(&two).unwrap();
+        let mut viewer = Viewer::new(Vec::new());
+        let (send, wakes) = mpsc::channel();
+        viewer.install_image_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        let wait = || {
+            wakes
+                .recv_timeout(Duration::from_secs(4))
+                .expect("Image wake")
+        };
+
+        viewer.open(vec![one]);
+        viewer.open(vec![two.clone()]);
+        wait();
+        assert!(viewer.poll_decode());
+        assert!(viewer.image.is_none(), "stale image was admitted");
+        wait();
+        assert!(viewer.poll_decode());
+        assert_eq!(viewer.dimensions(), (7., 4.));
+        wait();
+        assert!(viewer.poll_scan());
+        assert_eq!(viewer.paths.len(), 2);
+        assert_eq!(viewer.paths[viewer.index], two);
+
+        let mut info = viewer.image_metadata().unwrap();
+        wait();
+        assert!(info.poll() && !info.loading());
+        let mut search = viewer.photo_search(1).unwrap();
+        let finish = |view: &mut PhotoSearch| {
+            while view.loading() {
+                wait();
+                view.poll();
+            }
+        };
+        finish(&mut search);
+        assert_eq!(search.rows.len(), 2);
+        for query in ["name:one", "name:two"] {
+            search.query.text = query.into();
+            search.query.revision += 1;
+            search.refresh();
+        }
+        finish(&mut search);
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(search.rows[0].index, viewer.index);
+        drop(search);
+        drop(viewer);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn cached_image(path: &Path) -> CachedImage {
         let (image, version) = decode_versioned_image(path, None).unwrap();

@@ -158,52 +158,103 @@ impl Jwm {
         self.apply_layout_results(backend, mon_key, params.screen_area, params.gap, results);
     }
 
-    pub(crate) fn scrolling(&mut self, backend: &mut dyn Backend, mon_key: MonitorKey) {
-        debug!("[scrolling] via pure layout engine");
+    /// Entering fullscreen bypasses the arrange pass. Update membership
+    /// without reconfiguring all of the windows behind the fullscreen one.
+    pub(in crate::jwm) fn suspend_scrolling_tile(&mut self, mon_key: MonitorKey, key: ClientKey) {
+        if self.restart_adoption_in_progress()
+            || !self
+                .state
+                .monitors
+                .get(mon_key)
+                .is_some_and(|m| *m.lt == core_layout::LayoutEnum::SCROLLING)
+            || !self
+                .scrolling_state_for_monitor(mon_key)
+                .is_some_and(|s| s.columns.iter().any(|column| column.contains(&key)))
+        {
+            return;
+        }
+        let tiles = self.collect_tileable_clients(mon_key);
+        self.sync_scrolling_columns(mon_key, &tiles);
+    }
+
+    fn sync_scrolling_columns(&mut self, mon_key: MonitorKey, tiles: &[LayoutClient<ClientKey>]) {
         let Some(state_key) = self.scrolling_state_key(mon_key) else {
             return;
         };
-        let Some((params, tiles)) = self.layout_inputs(mon_key) else {
-            // A fullscreen window is temporarily floating. Retain the width
-            // of a suspended tile across e.g. a work-area change during F11,
-            // but retire departed clients, even when no new tile replaces
-            // them. Do not create an empty state or reset the attach mode.
+        let clients = &self.state.clients;
+        let suspended = |key| {
+            clients.get(key).is_some_and(|client| {
+                let c = &client.state;
+                // PiP temporarily sets sticky and both PiP and fullscreen
+                // borrow old_state. Maximize can sit underneath either one:
+                // only windows promoted out of the strip should rejoin it.
+                let sticky = if c.is_pip {
+                    c.pip_restore_sticky
+                } else {
+                    c.is_sticky
+                };
+                client.mon == Some(mon_key)
+                    && (sticky || c.tags & state_key.1 != 0)
+                    && (c.maximize_restore_tiled
+                        || ((c.is_fullscreen || c.is_pip) && !c.old_state)
+                        || ((c.is_hidden || c.is_swallowed) && !c.is_floating))
+            })
+        };
+        if tiles.is_empty() {
+            // Keep temporary slots and attach mode even when the last tile
+            // disappears, but expose no stale columns in the live view.
             if let Some(state) = self.scrolling_states.get_mut(&state_key) {
-                for column in &mut state.columns {
-                    column.retain(|&key| {
-                        self.state.clients.get(key).is_some_and(|client| {
-                            let c = &client.state;
-                            client.mon == Some(mon_key)
-                                && (c.is_sticky || c.tags & state_key.1 != 0)
-                                && ((c.is_fullscreen && !c.old_state)
-                                    || (c.is_hidden && !c.is_floating))
-                        })
-                    });
-                }
-                state.retain_non_empty_columns();
-                if state.columns.is_empty() {
-                    state.viewport_x = 0.0;
-                }
+                state.sync_layout_clients(std::iter::empty(), |_| None, suspended);
+                state.viewport_x = 0.0;
             }
             return;
         };
         let config = CONFIG.load();
         let rules = &config.behavior().scrolling_column_width_rules;
-        let clients = &self.state.clients;
         let state = self
             .scrolling_states
             .entry(state_key)
             .or_insert_with(ScrollingState::new);
-        state.sync_visible_clients(tiles.iter().map(|c| c.key), |key| {
-            let client = clients.get(key)?;
-            super::scrolling::scrolling_column_width_rule_for_window(
-                &client.name,
-                &client.class,
-                &client.instance,
-                rules,
-            )
-        });
+        state.sync_layout_clients(
+            tiles.iter().map(|c| c.key),
+            |key| {
+                let client = clients.get(key)?;
+                super::scrolling::scrolling_column_width_rule_for_window(
+                    &client.name,
+                    &client.class,
+                    &client.instance,
+                    rules,
+                )
+            },
+            suspended,
+        );
+    }
+
+    pub(super) fn scrolling(
+        &mut self,
+        backend: &mut dyn Backend,
+        mon_key: MonitorKey,
+        reveal: Option<ClientKey>,
+    ) {
+        debug!("[scrolling] via pure layout engine");
+        let Some((params, tiles)) = self.layout_inputs(mon_key) else {
+            self.sync_scrolling_columns(mon_key, &[]);
+            return;
+        };
+        self.sync_scrolling_columns(mon_key, &tiles);
+        let Some(state_key) = self.scrolling_state_key(mon_key) else {
+            return;
+        };
+        let clients = &self.state.clients;
+        let Some(state) = self.scrolling_states.get_mut(&state_key) else {
+            return;
+        };
         if let Some(key) = self.state.monitors.get(mon_key).and_then(|m| m.sel) {
+            state.remember_focus(key);
+        }
+        if let Some(key) = reveal {
+            // A floating dialog has no column. Keep the current viewport in
+            // that case and move it only for a tile in the active strip.
             state.remember_focus(key);
         }
         let focus_col = state.focused_column_index().unwrap_or(0);

@@ -432,11 +432,11 @@ impl DockTaskLayout {
         // Prefer a full 42px task button, a normal gap, and the launcher.
         let cramped = available < 42. + 12. + Self::MORE_WIDTH;
         let gap = if cramped { 4. } else { 12. };
-        // On the smallest panels fit two 24px controls before spending
-        // any additional space on the overflow count or the application menu.
+        // Keep the same 24px minimum for both targets when the overflow
+        // button turns into the application launcher on the last task.
         let more_width = if count == 0 {
             available.min(Self::MORE_WIDTH)
-        } else if !cramped || (count > 1 && available >= 2. * MIN_TARGET + gap) {
+        } else if available >= 2. * MIN_TARGET + gap {
             (available - gap - MIN_TARGET).min(Self::MORE_WIDTH)
         } else {
             0.
@@ -791,11 +791,34 @@ mod tests {
                 if count > 0 && width >= 24. {
                     assert!(layout.visible > 0 && layout.task_width >= 24.);
                 }
-                if count > layout.visible && width >= 52. {
+                if count > 0 && width >= 52. {
                     assert!(layout.more_width >= 24.);
                 }
             }
         }
+    }
+
+    #[test]
+    fn compact_dock_keeps_the_launcher_slot_when_the_last_background_task_closes() {
+        for width in [52., 64.5, 86., 93.75, 94.] {
+            let one = DockTaskLayout::fit(width, 1);
+            let two = DockTaskLayout::fit(width, 2);
+            assert_eq!(one, two, "task and launcher targets moved at {width}px");
+            assert_eq!(one.visible, 1);
+            assert!(one.task_width >= 24. && one.more_width >= 24.);
+            assert!(one.span() <= width);
+
+            let mut page = DockTaskPage::default();
+            let mut draw = |start, tasks: &[u64], focus| {
+                page.reconcile(start, one.visible, tasks, focus, |id| *id)
+            };
+            assert_eq!(draw(0, &[1, 2], Some(1)), (1, None));
+            assert_eq!(draw(1, &[2], Some(0)), (0, None));
+            assert_eq!(draw(0, &[2, 3], Some(0)), (0, None));
+            assert_eq!(draw(0, &[2, 3], Some(1)), (1, None));
+        }
+        assert_eq!(DockTaskLayout::fit(51.75, 1).more_width, 0.);
+        assert_eq!(DockTaskLayout::fit(540., 1).task_width, 142.);
     }
 
     #[test]

@@ -13,8 +13,12 @@ import struct
 import subprocess
 import tempfile
 import time
-import tomllib
 import traceback
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 EXPECTED = "你好"
 KEYS = [49, 23, 35, 30, 24]  # Linux evdev n i h a o, US layout.
@@ -78,16 +82,35 @@ def config_flags(path):
 
 def grabbed_presses(text):
     return [int(k) for k in re.findall(
-        r"zwp_input_method_keyboard_grab_v2@\d+\.key\(\s*\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*1\s*\)",
+        r"zwp_input_method_keyboard_grab_v2[@#]\d+\.key\(\s*\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*1\s*\)",
         text)]
 
 
+def check_result_shortcut(text):
+    # Focusing the result ends Fcitx's keyboard grab during Alt+Down. The
+    # releases can arrive in either order, but each must reach GTK once.
+    keys = []
+    depressed = None
+    for event, args in re.findall(r"wl_keyboard[@#]\d+\.(key|modifiers)\(([^)]*)\)", text):
+        fields = [int(value) for value in args.split(",")]
+        if event == "modifiers":
+            depressed = fields[1]
+        elif fields[2:4] == [57, 1]:  # Space on the focused result
+            require(keys[:2] == [(56, 1), (108, 1)] and sorted(keys[2:]) == [(56, 0), (108, 0)],
+                    f"unbalanced Alt+Down at IME deactivation: {keys}")
+            require(depressed == 0, f"modifiers still depressed before Space: {depressed}")
+            return True
+        elif fields[2] in (56, 108):
+            keys.append((fields[2], fields[3]))
+    return False
+
+
 def events(text, object_name, event):
-    return re.findall(rf'{object_name}@\d+\.{event}\("([^"]*)"', text)
+    return re.findall(rf'{object_name}[@#]\d+\.{event}\("([^"]*)"', text)
 
 
 def after_done(text, event):
-    markers = re.findall(r"zwp_text_input_v3@\d+\.(preedit_string|commit_string|done)\(", text)
+    markers = re.findall(r"zwp_text_input_v3[@#]\d+\.(preedit_string|commit_string|done)\(", text)
     return event in markers and "done" in markers[markers.index(event) + 1:]
 
 
@@ -126,7 +149,8 @@ def run(args, out, report):
                "DBUS_SESSION_BUS_ADDRESS": os.environ["DBUS_SESSION_BUS_ADDRESS"],
                "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={work}/no-system-bus",
                "LIBGL_ALWAYS_SOFTWARE": "1", "WINIT_X11_SCALE_FACTOR": "1",
-               "GSETTINGS_BACKEND": "memory", "RUST_LOG": "info"}
+               "GSETTINGS_BACKEND": "memory", "RUST_LOG": "info", "TMPDIR": str(work),
+               "JWM_NESTED_XWAYLAND": "0", "JWM_X11_GESTURE_FALLBACK": "0", "JWM_LOG_DIR": ""}
         for key, leaf in (("HOME", "home"), ("XDG_RUNTIME_DIR", "run"),
                           ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
                           ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state")):
@@ -239,6 +263,8 @@ def run(args, out, report):
             cmd(args.jwm, "--backend", "wayland-winit", "--check-config")
             jwm = launch("jwm", args.jwm, "--backend", "wayland-winit")
             display = wait(inner_ready, "nested IPC/Wayland did not start", 20)
+            require("nested XWayland disabled by JWM_NESTED_XWAYLAND=0" in read(out / "jwm.log"),
+                    "native-only session did not disable nested XWayland")
             ids = cmd("xdotool", "search", "--sync", "--all", "--onlyvisible", "--pid",
                       jwm.pid, "--name", r"^JWM \(wayland-winit\)$").splitlines()
             require(len(ids) == 1 and ids[0].isdigit(), "no unique owned JWM outer XID")
@@ -259,44 +285,56 @@ def run(args, out, report):
             receipt = work / "run/files-pinyin-acceptance"
             receipt.mkdir(mode=0o700)
             fcitx = launch("fcitx", "fcitx5", "--disable=cloudpinyin", e=native)
-            app_env = {**native, "GDK_BACKEND": "wayland"}
+            app_env = {**native, "GDK_BACKEND": "wayland", "GIO_USE_VFS": "local",
+                       "GIO_USE_VOLUME_MONITOR": "unix", "GTK_A11Y": "test"}
             if args.shortcuts:
                 app_env["JWM_FILES_PINYIN_SHORTCUTS"] = "1"
-            files = launch("files", args.files, "--exact",
-                           "index_native_name_acceptance::native_fcitx_pinyin_commit_does_not_submit_filename_search",
-                           "--ignored", "--nocapture", "--test-threads=1",
-                           e=app_env)
+            if args.preview:
+                case = "preview_ui::find_acceptance::native_preview_find_accepts_real_pinyin_and_restores_focus"
+                title = "JWM Files · Preview"
+            else:
+                case = "index_native_name_acceptance::native_fcitx_pinyin_commit_does_not_submit_filename_search"
+                title = "JWM Files · 查找子目录文件名"
+            files = launch("files", args.files, "--exact", case, "--ignored",
+                           "--nocapture", "--test-threads=1", e=app_env)
             fcitx_log, files_log = out / "fcitx.log", out / "files.log"
 
             def tracked_panel():
                 require(files.poll() is None and fcitx.poll() is None, "Files or Fcitx exited")
                 rows = [r for r in ipc("query", "get_windows")
-                        if r.get("pid") == files.pid and r.get("name") ==
-                        "JWM Files · 查找子目录文件名"]
-                require(len(rows) <= 1, "ambiguous Files filename-search panel")
+                        if r.get("pid") == files.pid and r.get("name") == title]
+                require(len(rows) <= 1, f"ambiguous Files panel: {title}")
                 return rows[0] if rows else None
 
             wait(lambda: (receipt / "ready").is_file() and files.poll() is None,
-                 "Files index did not become ready", 20)
-            app_id = wait(tracked_panel, "no owned Files filename-search panel")["id"]
+                 f"Files panel did not become ready: {title}", 20)
+            app_id = wait(tracked_panel, f"no owned Files panel: {title}")["id"]
             ipc("command", "focus_window", {"id": app_id})
 
             def inner_focused():
                 target = tracked_panel()
                 return target and target["id"] == app_id and target["is_focused"]
 
-            wait(inner_focused, "filename-search panel not focused natively")
+            wait(inner_focused, f"Files panel not focused natively: {title}")
 
             def frontend():
                 ln, lf = read(files_log), read(fcitx_log)
-                return (re.search(r"zwp_text_input_v3@\d+\.enable\(", ln)
-                        and re.search(r"zwp_input_method_v2@\d+\.activate\(", lf)
-                        and re.search(r"zwp_input_method_v2@\d+\.grab_keyboard\(", lf))
+                return (re.search(r"zwp_text_input_v3[@#]\d+\.enable\(", ln)
+                        and re.search(r"zwp_input_method_v2[@#]\d+\.activate\(", lf)
+                        and re.search(r"zwp_input_method_v2[@#]\d+\.grab_keyboard\(", lf))
 
             wait(frontend, "GTK text-input activation or Fcitx keyboard grab missing")
             cmd("fcitx5-remote", "-s", "pinyin", e=native)
             cmd("fcitx5-remote", "-o", e=native)
-            require(cmd("fcitx5-remote", "-n", e=native) == "pinyin", "Pinyin not active")
+            # Fcitx 5.0 lacks fcitx5-remote -n, but exposes the same method
+            # on our private session bus.
+            if Path("/usr/bin/gdbus").is_file():
+                current = cmd("gdbus", "call", "--session", "--dest", "org.fcitx.Fcitx5",
+                              "--object-path", "/controller",
+                              "--method", "org.fcitx.Fcitx.Controller1.CurrentInputMethod", e=native)
+                require(current == "('pinyin',)", "Pinyin not active")
+            else:
+                require(cmd("fcitx5-remote", "-n", e=native) == "pinyin", "Pinyin not active")
             require(cmd("fcitx5-remote", e=native) == "2", "Fcitx engine not active")
             report["frontend"] = {"files_pid": files.pid, "inner_window": app_id,
                                   "ime_pid": fcitx.pid, "pinyin_active": True}
@@ -311,7 +349,7 @@ def run(args, out, report):
             def preedit_done(trace, predicate, *, exact_object=None, allow_initial_empty=False):
                 pending = {}
                 for oid, name, params in re.findall(
-                        r"zwp_text_input_v3@(\d+)\.(preedit_string|done)\(([^\n]*)\)", trace):
+                        r"zwp_text_input_v3[@#](\d+)\.(preedit_string|done)\(([^\n]*)\)", trace):
                     if exact_object is not None and oid != exact_object:
                         continue
                     if name == "preedit_string":
@@ -336,7 +374,7 @@ def run(args, out, report):
                 return fl, nl, active
 
             fl, nl, active = compose_pinyin()
-            if args.shortcuts:
+            if args.shortcuts or args.preview:
                 report["phase"] = "escape-cancels-preedit"
                 save()
                 preedit_end = len(read(files_log))
@@ -356,13 +394,13 @@ def run(args, out, report):
                      "Files did not retain entry focus and remain query-free after Escape")
                 fl, nl, _ = compose_pinyin()
 
-            report["phase"] = "candidate-commit-no-query"
+            report["phase"] = "candidate-commit-find" if args.preview else "candidate-commit-no-query"
             save()
             # Fcitx's default Return may commit raw Pinyin, not the candidate.
-            selection_key, selection_code = ("space", 57) if args.shortcuts else ("1", 2)
+            selection_key, selection_code = ("space", 57) if args.shortcuts or args.preview else ("1", 2)
             key(selection_key)
             wait(lambda: (receipt / "committed").is_file() and files.poll() is None,
-                 "candidate did not settle in Files without a query")
+                 "candidate did not settle in the Files entry")
             app_trace, ime_trace = read(files_log)[nl:], read(fcitx_log)[fl:]
             require(events(app_trace, "zwp_text_input_v3", "commit_string") == [EXPECTED]
                     and events(ime_trace, "zwp_input_method_v2", "commit_string") == [EXPECTED]
@@ -370,11 +408,18 @@ def run(args, out, report):
                     "exact Unicode commit was not passed once from Fcitx to GTK")
             require(grabbed_presses(ime_trace) == KEYS + [selection_code],
                     f"candidate was not selected by one real {selection_key} press")
-            report["phase"] = "one-explicit-search"
+            report["phase"] = "preview-find-navigation" if args.preview else "one-explicit-search"
             save()
 
             key("Return")
-            if args.shortcuts:
+            if args.preview:
+                for receipt_name, next_key in (("second-match", "shift+Return"),
+                                               ("first-match", "Escape"),
+                                               ("find-closed", "Escape")):
+                    wait(lambda: (receipt / receipt_name).is_file() and files.poll() is None,
+                         f"missing preview find receipt: {receipt_name}")
+                    key(next_key)
+            elif args.shortcuts:
                 report["phase"] = "native-result-preview"
                 save()
                 wait(lambda: (receipt / "result-ready").is_file() and files.poll() is None,
@@ -391,19 +436,27 @@ def run(args, out, report):
                      "Escape did not cancel the second composition")
                 require(not events(read(files_log)[previous:], "zwp_text_input_v3", "commit_string"),
                         "the results shortcut or Escape unexpectedly committed second preedit")
+                focus_start = len(read(files_log))
                 key("alt+Down")
                 wait(lambda: (receipt / "result-focused").is_file() and files.poll() is None,
                      "native Alt+Down did not select and focus the exact Unicode result", seconds=2)
                 key("space")
+                wait(lambda: check_result_shortcut(read(files_log)[focus_start:]),
+                     "native Space did not reach Files after Alt+Down")
                 wait(lambda: (receipt / "preview-ready").is_file() and files.poll() is None,
                      "Space on the result did not open the exact read-only preview")
                 key("Escape")
             require(files.wait(timeout=15) == 0, "Files search assertion failed")
             require(events(read(files_log)[nl:], "zwp_text_input_v3", "commit_string") == [EXPECTED],
                     "an extra IME commit occurred during explicit search")
-            marker = ("files-pinyin-shortcuts-v1 escape_cancel=true space_commit_queries=0 "
-                      "submit_queries=1 preview_exact=true escape_focus=true" if args.shortcuts else
-                      "files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true")
+            if args.preview:
+                marker = ("files-pinyin-preview-v1 escape_cancel=true space_commit=true "
+                          "next=true previous=true escape_focus=true")
+            elif args.shortcuts:
+                marker = ("files-pinyin-shortcuts-v1 escape_cancel=true space_commit_queries=0 "
+                          "submit_queries=1 preview_exact=true escape_focus=true")
+            else:
+                marker = "files-pinyin-search-v1 commit_queries=0 submit_queries=1 unicode_exact=true"
             require(read(files_log).splitlines().count(marker) == 1, "exact Files receipt missing")
             report.update(phase="complete", receipt=marker)
             save()
@@ -446,7 +499,9 @@ def main():
     p.add_argument("--jwm", type=Path, required=True)
     p.add_argument("--files", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--shortcuts", action="store_true")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--shortcuts", action="store_true")
+    modes.add_argument("--preview", action="store_true", help="exercise Quick Preview find")
     a = p.parse_args()
     a.jwm, a.files, a.out = (path.resolve() for path in (a.jwm, a.files, a.out))
     if (os.geteuid() == 0 or os.getenv("JWM_FCITX_ISOLATED") != "1"
@@ -457,11 +512,14 @@ def main():
     a.out.mkdir(parents=True, exist_ok=False)
 
     def digest(path):
+        fingerprint = hashlib.sha256()
         with path.open("rb") as f:
-            return hashlib.file_digest(f, "sha256").hexdigest()
+            while chunk := f.read(1024 * 1024):
+                fingerprint.update(chunk)
+        return fingerprint.hexdigest()
 
     report = {"binary_sha256": {"jwm": digest(a.jwm), "files": digest(a.files)},
-              "mode": "shortcuts" if a.shortcuts else "digit-1",
+              "mode": "preview" if a.preview else "shortcuts" if a.shortcuts else "digit-1",
               "status": "failed", "phase": "startup",
               "scope": "nested JWM wayland-winit, not physical hardware or installed desktop"}
     signal.signal(signal.SIGTERM, timeout_signal)

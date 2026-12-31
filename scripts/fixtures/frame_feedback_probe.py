@@ -28,11 +28,12 @@ def identity(pid):
         return None
 
 
-def pin_logs(pid, executable, started):
+def pin_logs(pid, executable, started, *, directory):
     expected = identity(pid)
     if expected is None or Path(f'/proc/{pid}/exe').resolve() != executable.resolve():
         raise ValueError('fixture JWM executable/identity mismatch')
-    logs = NativeLogEvidence(pid, expected, executable.resolve(), identity, started)
+    logs = NativeLogEvidence(pid, expected, executable.resolve(), identity, started,
+                             directories={Path(directory)})
     logs.discover()
     return logs
 

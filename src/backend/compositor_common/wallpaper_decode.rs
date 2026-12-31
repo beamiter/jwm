@@ -74,7 +74,7 @@ enum WallpaperLoadState {
     Queued(WallpaperDecode),
     Running(mpsc::Receiver<WallpaperDecodeOutcome>),
     Waiting(Arc<WallpaperDecodeFlight>, WallpaperDecode),
-    Failed,
+    Closed,
 }
 
 /// A per-request CPU decode queue slot. Polling starts a worker only after a
@@ -98,6 +98,8 @@ impl DeferredWallpaperLoad {
         }
     }
 
+    /// A request delivers at most one image. Disconnected means the request
+    /// is finished, including a normal decode failure already logged here.
     pub(crate) fn try_recv(&self) -> Result<WallpaperImageData, mpsc::TryRecvError> {
         self.try_recv_from_pool(worker_pool::get_or_start())
     }
@@ -130,7 +132,7 @@ impl DeferredWallpaperLoad {
                 return Err(mpsc::TryRecvError::Empty);
             }
             let WallpaperLoadState::Waiting(flight, decode) =
-                std::mem::replace(&mut *state, WallpaperLoadState::Failed)
+                std::mem::replace(&mut *state, WallpaperLoadState::Closed)
             else {
                 unreachable!();
             };
@@ -146,7 +148,7 @@ impl DeferredWallpaperLoad {
                 return Err(mpsc::TryRecvError::Empty);
             };
             let WallpaperLoadState::Queued(decode) =
-                std::mem::replace(&mut *state, WallpaperLoadState::Failed)
+                std::mem::replace(&mut *state, WallpaperLoadState::Closed)
             else {
                 unreachable!();
             };
@@ -168,19 +170,25 @@ impl DeferredWallpaperLoad {
         }
         match &*state {
             WallpaperLoadState::Running(rx) => match rx.try_recv() {
-                Ok(WallpaperDecodeOutcome::Complete(Some(image))) => Ok(image),
-                Ok(WallpaperDecodeOutcome::Complete(None)) => {
-                    *state = WallpaperLoadState::Failed;
-                    Err(mpsc::TryRecvError::Disconnected)
+                Ok(WallpaperDecodeOutcome::Complete(image)) => {
+                    *state = WallpaperLoadState::Closed;
+                    image.ok_or(mpsc::TryRecvError::Disconnected)
                 }
                 Ok(WallpaperDecodeOutcome::Waiting(flight, decode)) => {
                     *state = WallpaperLoadState::Waiting(flight, decode);
                     Err(mpsc::TryRecvError::Empty)
                 }
-                Err(error) => Err(error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *state = WallpaperLoadState::Closed;
+                    if !self.cancelled.load(Ordering::Acquire) {
+                        log::warn!("wallpaper: decoder stopped without returning a result");
+                    }
+                    Err(mpsc::TryRecvError::Disconnected)
+                }
+                Err(mpsc::TryRecvError::Empty) => Err(mpsc::TryRecvError::Empty),
             },
             WallpaperLoadState::Waiting(_, _) => Err(mpsc::TryRecvError::Empty),
-            WallpaperLoadState::Failed => Err(mpsc::TryRecvError::Disconnected),
+            WallpaperLoadState::Closed => Err(mpsc::TryRecvError::Disconnected),
             WallpaperLoadState::Queued(_) => unreachable!(),
         }
     }
@@ -1385,6 +1393,16 @@ mod deferred_load_tests {
         flush();
         let result = first.or_else(|_| live.try_recv_with(gate, |_| panic!("already submitted")));
         assert_eq!(result.unwrap().width, 7);
+        for request in [&panicking, &live] {
+            assert!(matches!(
+                *request.state.lock().unwrap(),
+                WallpaperLoadState::Closed
+            ));
+            assert!(matches!(
+                request.try_recv_with(gate, |_| panic!("closed request cannot restart")),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        }
     }
 
     #[test]

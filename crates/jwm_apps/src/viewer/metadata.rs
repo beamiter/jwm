@@ -1,4 +1,4 @@
-use super::worker;
+use super::{ImageNotifier, worker};
 use jwm_content_core::FileVersion;
 use jwm_content_metadata::{ColorProfile, PhotoMetadata};
 use std::{
@@ -52,6 +52,7 @@ impl ImageMetadataView {
         version: FileVersion,
         generation: u64,
         display_size: (i32, i32),
+        ready: ImageNotifier,
     ) -> Result<Self, String> {
         let slot = ReadSlot::acquire()?;
         let title = path
@@ -69,7 +70,7 @@ impl ImageMetadataView {
             .name("jwm-image-metadata".into())
             .spawn(move || {
                 let _slot = slot;
-                let _ = send.send(worker::metadata(&path, version, &worker_cancelled));
+                ready.publish(send, worker::metadata(&path, version, &worker_cancelled));
             })
             .map_err(|error| error.to_string())?;
         Ok(Self {

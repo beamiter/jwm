@@ -101,6 +101,8 @@ struct Log {
     selection: Option<Cursor>,
     group: Option<(Group, Instant)>,
     drag_anchor: Option<usize>,
+    /// One nested search can borrow history space from its caller.
+    outer: Option<Arc<Log>>,
 }
 
 impl Log {
@@ -110,6 +112,18 @@ impl Log {
         self.entries.truncate(self.cursor);
         if self.entries.len() == LIMIT {
             self.entries.pop_front();
+        } else if let Some(outer) = &mut self.outer
+            && self.entries.len() + outer.entries.len() == LIMIT
+        {
+            // Keep a single panel-wide budget. Evict the oldest outer
+            // undo, or its most distant redo once none remain.
+            let outer = Arc::make_mut(outer);
+            if outer.cursor == 0 {
+                outer.entries.pop_back();
+            } else {
+                outer.entries.pop_front();
+                outer.cursor -= 1;
+            }
         }
         self.entries.push_back(Saved {
             text: before.to_owned(),
@@ -139,6 +153,24 @@ impl std::fmt::Debug for QueryHistory {
 impl QueryHistory {
     fn log(&mut self) -> &mut Log {
         Arc::make_mut(self.0.get_or_insert_with(Default::default))
+    }
+
+    pub(super) fn begin_nested_search(&mut self) -> Self {
+        let Some(mut outer) = self.0.take() else {
+            return Self::default();
+        };
+        let log = Arc::make_mut(&mut outer);
+        debug_assert!(log.outer.is_none());
+        log.group = None;
+        log.drag_anchor = None;
+        Self(Some(Arc::new(Log {
+            outer: Some(outer),
+            ..Default::default()
+        })))
+    }
+
+    pub(super) fn resume_outer_search(&self) -> Self {
+        Self(self.0.as_ref().and_then(|log| log.outer.clone()))
     }
 
     pub(in crate::jwm::features) fn push(&mut self, query: &mut String, ch: char) -> bool {
@@ -171,6 +203,18 @@ impl QueryHistory {
         log.selection = selection;
         log.group = None;
         true
+    }
+
+    // The shell tracks whole-field selection separately. Record it just
+    // before an edit so Undo restores the range just like a drag.
+    fn select_all(&mut self, query: &str) {
+        self.set_cursor(
+            query,
+            Cursor {
+                anchor: 0,
+                caret: query.len(),
+            },
+        );
     }
 
     fn navigate(
@@ -310,14 +354,8 @@ impl QueryHistory {
             if ch.is_control() {
                 return false;
             }
-            // Replacement and the word typed after it form a single edit.
-            if query.is_empty() {
-                return self.push(query, ch);
-            }
-            self.clear(query);
-            query.push(ch);
-            self.log().group = Some((Group::Typing, Instant::now()));
-            return true;
+            self.select_all(query);
+            return self.push(query, ch);
         }
         let Some(log) = self.0.as_mut() else {
             return false;
@@ -410,6 +448,15 @@ impl SystemUiState {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Clipboard review has its own marked rows. A preview footer can
+    /// retain a query selection while its action button has focus.
+    pub(crate) fn copyable_search_text(&self, all: bool) -> Option<&str> {
+        if self.is_clipboard_picker() || self.preview_focus().is_some() {
+            return None;
+        }
+        self.selected_search_text(all)
+    }
+
     // Only the query owns a drag. A fresh panel, prompt, catalog snapshot
     // or history revision must never inherit the held pointer.
     pub(crate) fn query_drag_anchor(&self) -> Option<usize> {
@@ -482,6 +529,12 @@ impl SystemUiState {
         }
     }
 
+    pub(crate) fn select_search_query(&mut self) {
+        if let Some((query, history)) = self.query_editor() {
+            history.select_all(query);
+        }
+    }
+
     pub(crate) fn move_search_cursor(
         &mut self,
         movement: QueryMove,
@@ -515,8 +568,7 @@ impl SystemUiState {
                 false,
             );
         } else {
-            self.refresh_matches();
-            self.select_exact_sky_destination();
+            self.refresh_search_after_edit();
         }
         true
     }
@@ -562,8 +614,10 @@ mod tests {
         assert!(history.push(&mut query, '字'));
         assert!(history.revise(&mut query, Undo));
         assert_eq!(query, "before");
+        assert_eq!(selected(history.cursor(&query)), 0..query.len());
         assert!(history.revise(&mut query, Redo));
         assert_eq!(query, "新字");
+        assert_eq!(history.cursor(&query), collapsed(query.len()));
         assert!(history.backspace(&mut query));
         assert!(history.backspace(&mut query));
         assert!(history.revise(&mut query, Undo));
@@ -572,6 +626,22 @@ mod tests {
         assert!(!history.revise(&mut query, Redo));
         assert!(history.revise(&mut query, Undo));
         assert_eq!(query, "新字");
+    }
+
+    #[test]
+    fn editing_again_after_undo_replaces_the_whole_original_selection() {
+        let mut history = QueryHistory::default();
+        let mut query = "曲👩🏽‍💻".to_owned();
+        assert!(history.revise(&mut query, Replace('x')));
+        assert!(history.revise(&mut query, Undo));
+        assert!(!history.revise(&mut query, Replace('\n')));
+        assert!(history.can_redo());
+        assert!(history.push(&mut query, '新'));
+        assert_eq!(query, "新");
+        assert!(!history.can_redo());
+        assert!(history.revise(&mut query, Undo));
+        assert_eq!(query, "曲👩🏽‍💻");
+        assert_eq!(selected(history.cursor(&query)), 0..query.len());
     }
 
     #[test]
@@ -680,6 +750,85 @@ mod tests {
         }
         assert!(!history.revise(&mut query, Redo));
         assert_eq!(query, format!("apps:{}", LIMIT * 2));
+    }
+
+    #[test]
+    fn sender_search_borrows_space_without_replaying_the_outer_history() {
+        let mut history = QueryHistory::default();
+        let mut query = String::new();
+        for i in 1..=LIMIT {
+            history.replace(&mut query, i.to_string());
+        }
+        for _ in 2..LIMIT {
+            assert!(history.revise(&mut query, Undo));
+        }
+        assert_eq!(query, "2");
+        let mut inner = history.begin_nested_search();
+        let mut filter = String::new();
+        assert!(!inner.revise(&mut filter, Undo));
+        assert!(!inner.revise(&mut filter, Redo));
+        for i in 1..=3 {
+            inner.replace(&mut filter, format!("inner {i}"));
+        }
+        assert!(inner.revise(&mut filter, Undo));
+        inner.replace(&mut filter, "changed".into());
+        let log = inner.0.as_ref().unwrap();
+        assert_eq!(
+            log.entries.len() + log.outer.as_ref().unwrap().entries.len(),
+            LIMIT
+        );
+        let mut restored = inner.resume_outer_search();
+        assert!(!restored.revise(&mut query, Undo));
+        for i in 3..LIMIT {
+            assert!(restored.revise(&mut query, Redo));
+            assert_eq!(query, i.to_string());
+        }
+        assert!(!restored.revise(&mut query, Redo));
+        for i in 0..=LIMIT {
+            inner.replace(&mut filter, format!("later {i}"));
+        }
+        assert_eq!(inner.0.as_ref().unwrap().entries.len(), LIMIT);
+        let outer = inner.resume_outer_search();
+        assert!(!outer.can_undo() && !outer.can_redo());
+    }
+
+    #[test]
+    fn sender_snapshots_drop_both_edit_logs_and_pending_input() {
+        use crate::jwm::features::{
+            notifications::NotificationRequest, system_ui::NotificationEdit,
+        };
+
+        let mut center = NotificationCenter::new();
+        let id = center.push(
+            &NotificationRequest {
+                app: "Files".into(),
+                summary: "Ready".into(),
+                ..Default::default()
+            },
+            1_000,
+            false,
+        );
+        let mut panel = SystemUiState::notification_center(&center, 1_000);
+        panel.edit_notification_query(&center, NotificationEdit::Search(""));
+        panel.edit_notification_query(&center, NotificationEdit::Type('r'));
+        assert_eq!(
+            panel.press_search_cursor(0, Mods::CONTROL, false),
+            Some(false)
+        );
+        panel.enter_notice_scope(&center, id);
+        let inner = panel.query_editor().unwrap().1.0.as_ref().unwrap();
+        let outer = inner.outer.as_ref().unwrap();
+        assert!(outer.group.is_none());
+        assert!(outer.drag_anchor.is_none());
+        let inner_log = Arc::downgrade(inner);
+        let outer_log = Arc::downgrade(outer);
+        let mut snapshot = panel.clone();
+        assert!(snapshot.search_log().is_none());
+        panel.cancel();
+        assert!(inner_log.upgrade().is_none() && outer_log.upgrade().is_none());
+        snapshot.edit_notification_query(&center, NotificationEdit::Cancel);
+        assert_eq!(snapshot.search_query(), Some("r"));
+        assert!(snapshot.search_log().is_none());
     }
 
     #[test]

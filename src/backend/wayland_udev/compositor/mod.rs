@@ -4883,8 +4883,19 @@ impl WaylandCompositor {
         self.recording.stats()
     }
 
+    pub(crate) fn benchmark_system(
+        &self,
+    ) -> crate::backend::compositor_common::benchmark::SystemInfo {
+        crate::backend::compositor_common::benchmark::SystemInfo::from_gl(
+            &self.gl_renderer,
+            &self.gl_version,
+            self.screen_w,
+            self.screen_h,
+        )
+    }
+
     pub(crate) fn benchmark_start(&mut self, frames: u32, warmup: u32) -> bool {
-        use crate::backend::compositor_common::benchmark::{BenchmarkConfig, SystemInfo};
+        use crate::backend::compositor_common::benchmark::BenchmarkConfig;
         if let Err(error) = self.benchmark.try_start(frames, warmup) {
             log::warn!("benchmark: refused to start: {error}");
             return false;
@@ -4892,11 +4903,7 @@ impl WaylandCompositor {
         self.pointer_latency.pending = None;
         self.benchmark.input_latency_kind =
             Some(crate::backend::compositor_common::benchmark::WAYLAND_POINTER_TO_RENDER_END);
-        self.benchmark.system_info = SystemInfo {
-            gpu: self.gl_renderer.clone(),
-            driver: self.gl_version.clone(),
-            resolution: format!("{}x{}", self.screen_w, self.screen_h),
-        };
+        self.benchmark.system_info = self.benchmark_system();
         self.benchmark.bench_config = BenchmarkConfig {
             blur_enabled: self.blur_enabled,
             blur_strength: self.blur_strength,

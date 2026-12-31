@@ -4,8 +4,8 @@ use super::super::{code_workspace, image_workspace, media_workspace, pdf, text_w
 use super::tracked::Classifier;
 use jwm_content_index::RESEARCH_WALK_OPTIONS;
 use jwm_file_core::{
-    Cancellation, FileIdentity, FileKind, IndexEntry, open_indexed_preview,
-    visit_local_index_for_browse,
+    Cancellation, FileIdentity, FileKind, IndexEntry, display_contains, display_native_name,
+    fold_display_query, open_indexed_preview, visit_local_index_for_browse,
 };
 use jwm_knowledge::{
     local_source,
@@ -196,6 +196,9 @@ pub(in crate::knowledge_ui) struct SourceFile {
     pub(in crate::knowledge_ui) project_mark: Arc<SourceMark>,
     // Lowercase UTF-8 paths can be searched directly without a second copy.
     folded: Option<Box<str>>,
+    // Offset in the folded display key, whose byte length can differ from
+    // the native path. Sort comparisons never need to re-scan the parent.
+    name_start: usize,
 }
 
 impl SourceFile {
@@ -205,8 +208,12 @@ impl SourceFile {
             .unwrap_or_else(|| self.full.to_str().expect("unfolded UTF-8 path"))
     }
 
-    fn name_key(&self) -> &str {
-        self.search_key().rsplit('/').next().unwrap_or_default()
+    fn name_key(&self) -> &[u8] {
+        let key = self
+            .folded
+            .as_deref()
+            .map_or_else(|| self.full.as_os_str().as_encoded_bytes(), str::as_bytes);
+        &key[self.name_start..]
     }
 }
 
@@ -250,9 +257,43 @@ impl BrowseScope {
     }
 }
 
+struct FilenameTerm {
+    display: String,
+    path_alias: Option<String>,
+    note: String,
+}
+
+impl FilenameTerm {
+    fn new(text: &str) -> Self {
+        // Pasted display escapes refer to native bytes. Keep accepting
+        // ordinary backslash-separated paths without turning \x80 into /x80.
+        let note = text.replace('\\', "/");
+        let escape = text.contains(r"\\")
+            || text.as_bytes().windows(4).any(|bytes| {
+                bytes.starts_with(b"\\x")
+                    && bytes[2].is_ascii_hexdigit()
+                    && bytes[3].is_ascii_hexdigit()
+            });
+        let path_alias = (note != text && !escape).then(|| fold_display_query(&note));
+        Self {
+            display: fold_display_query(text),
+            path_alias,
+            note,
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        display_contains(path, &self.display)
+            || self
+                .path_alias
+                .as_ref()
+                .is_some_and(|alias| display_contains(path, alias))
+    }
+}
+
 pub(in crate::knowledge_ui) struct FilenameQuery {
-    terms: Vec<String>,
-    directories: Vec<String>,
+    terms: Vec<FilenameTerm>,
+    directories: Vec<FilenameTerm>,
 }
 
 impl FilenameQuery {
@@ -260,16 +301,16 @@ impl FilenameQuery {
         let mut terms = Vec::new();
         let mut directories = Vec::new();
         for word in query.split_whitespace() {
-            let word = word.to_lowercase().replace('\\', "/");
+            let word = word.to_lowercase();
             if let Some(directory) = word
                 .strip_prefix("dir:")
                 .or_else(|| word.strip_prefix("folder:"))
             {
                 if !directory.is_empty() {
-                    directories.push(directory.trim_matches('/').to_owned());
+                    directories.push(FilenameTerm::new(directory.trim_matches('/')));
                 }
             } else if word != "-" {
-                terms.push(word);
+                terms.push(FilenameTerm::new(&word));
             }
         }
         Self { terms, directories }
@@ -280,19 +321,19 @@ impl FilenameQuery {
             return true;
         }
         let path = file.search_key();
-        let directory = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if !self.directories.iter().all(|term| directory.contains(term)) {
+        let directory = &path[..file.name_start.saturating_sub(1)];
+        if !self.directories.iter().all(|term| term.matches(directory)) {
             return false;
         }
         let mut notes = None;
         self.terms.iter().all(|term| {
-            path.contains(term)
+            term.matches(path)
                 || ((!file.mark.note.is_empty() || !file.project_mark.note.is_empty())
                     && notes
                         .get_or_insert_with(|| {
                             format!("{} {}", file.mark.note, file.project_mark.note).to_lowercase()
                         })
-                        .contains(term))
+                        .contains(&term.note))
         })
     }
 }
@@ -308,26 +349,32 @@ pub(in crate::knowledge_ui) fn project_path(file: &SourceFile) -> Option<&Path> 
 
 pub(in crate::knowledge_ui) fn sort_files(files: &mut [SourceFile], order: SortOrder) {
     // Full path breaks ties in this de-duplicated inventory. Sort in place.
-    files.sort_unstable_by(|left, right| {
-        let date_order = match order {
-            SortOrder::RecentlyAdded => right.added.cmp(&left.added),
-            SortOrder::RecentlyModified => right.modified.cmp(&left.modified),
-            SortOrder::Name => std::cmp::Ordering::Equal,
-            SortOrder::Size => right.bytes.cmp(&left.bytes),
-            SortOrder::CollectedFirst => (right.mark.starred || right.project_mark.starred)
-                .cmp(&(left.mark.starred || left.project_mark.starred))
-                .then_with(|| {
-                    right
-                        .collected_id
-                        .is_some()
-                        .cmp(&left.collected_id.is_some())
-                })
-                .then_with(|| right.modified.cmp(&left.modified)),
-        };
-        date_order
-            .then_with(|| left.name_key().cmp(right.name_key()))
-            .then_with(|| left.full.cmp(&right.full))
-    });
+    files.sort_unstable_by(|left, right| compare_files(left, right, order));
+}
+
+pub(super) fn compare_files(
+    left: &SourceFile,
+    right: &SourceFile,
+    order: SortOrder,
+) -> std::cmp::Ordering {
+    let date_order = match order {
+        SortOrder::RecentlyAdded => right.added.cmp(&left.added),
+        SortOrder::RecentlyModified => right.modified.cmp(&left.modified),
+        SortOrder::Name => std::cmp::Ordering::Equal,
+        SortOrder::Size => right.bytes.cmp(&left.bytes),
+        SortOrder::CollectedFirst => (right.mark.starred || right.project_mark.starred)
+            .cmp(&(left.mark.starred || left.project_mark.starred))
+            .then_with(|| {
+                right
+                    .collected_id
+                    .is_some()
+                    .cmp(&left.collected_id.is_some())
+            })
+            .then_with(|| right.modified.cmp(&left.modified)),
+    };
+    date_order
+        .then_with(|| left.name_key().cmp(right.name_key()))
+        .then_with(|| left.full.cmp(&right.full))
 }
 
 pub(in crate::knowledge_ui) fn scan_roots(
@@ -659,14 +706,34 @@ fn from_metadata(
     let modified = entry.modified.unwrap_or(UNIX_EPOCH);
     let added = created.unwrap_or(modified);
     let full = root.path.join(relative);
-    let folded = match full.to_str() {
-        Some(path) if path.is_ascii() && !path.bytes().any(|b| b.is_ascii_uppercase()) => None,
-        _ => Some(full.to_string_lossy().to_lowercase().into_boxed_str()),
+    // Borrow plain lowercase paths directly. Escaped names need the same
+    // lossless spelling the list uses, including invalid UTF-8 and quotes.
+    let folded = if full.as_os_str().as_encoded_bytes().iter().all(|&byte| {
+        (b' '..=b'~').contains(&byte)
+            && !byte.is_ascii_uppercase()
+            && !matches!(byte, b'\\' | b'\'' | b'"')
+    }) {
+        None
+    } else {
+        let mut text = display_native_name(full.as_os_str());
+        if text.is_ascii() {
+            text.make_ascii_lowercase();
+        } else {
+            text = text.to_lowercase();
+        }
+        Some(text.into_boxed_str())
     };
+    let name_start = folded
+        .as_deref()
+        .map_or_else(|| full.as_os_str().as_encoded_bytes(), str::as_bytes)
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(0, |index| index + 1);
     Some(SourceFile {
         root: root.path.clone(),
         root_identity,
         folded,
+        name_start,
         relative: relative.into(),
         full,
         identity,
@@ -686,6 +753,88 @@ fn from_metadata(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink, time::Duration};
+
+    #[test]
+    fn filename_query_roundtrips_displayed_native_names_notes_and_directory_terms() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let base = std::env::temp_dir().join(format!(
+            "jwm-source-query-{}",
+            jwm_knowledge::markdown::new_id().unwrap()
+        ));
+        let raw = OsStr::from_bytes(b"memo-\x80.md");
+        let literal = OsStr::new(r"memo-\x80.md");
+        let replacement = OsStr::new("memo-�.md");
+        let quote = OsStr::new("Ray's.md");
+        let newline = OsStr::new("row\nbreak.md");
+        fs::create_dir(&base).unwrap();
+        for name in [
+            raw,
+            literal,
+            replacement,
+            quote,
+            newline,
+            OsStr::new("x80.md"),
+        ] {
+            fs::write(base.join(name), "fixture").unwrap();
+        }
+        for name in [
+            OsStr::from_bytes(b"reports-\x80"),
+            OsStr::new(r"reports-\x80"),
+            OsStr::new("reports-�"),
+            OsStr::new("reports/nested"),
+        ] {
+            fs::create_dir_all(base.join(name)).unwrap();
+            fs::write(base.join(name).join("summary.txt"), "report").unwrap();
+        }
+        let root = Root {
+            path: base.clone(),
+            identity: local_source::root_identity(&base)
+                .unwrap()
+                .key_bytes()
+                .to_vec(),
+        };
+        let mut files = scan_roots(&[root], &[], &Cancellation::default())
+            .unwrap()
+            .files;
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(files.len(), 10);
+        let quoted = files
+            .iter_mut()
+            .find(|file| file.relative == Path::new(quote))
+            .unwrap();
+        Arc::make_mut(&mut quoted.mark).note = "Bob's field notes".into();
+        let matched = |text: &str| {
+            let query = FilenameQuery::new(text);
+            files
+                .iter()
+                .filter(|file| query.matches(file))
+                .map(|file| file.relative.clone())
+                .collect::<Vec<_>>()
+        };
+        for name in [raw, literal, replacement, quote, newline] {
+            let shown = jwm_file_core::display_native_name(name);
+            assert_eq!(matched(&shown), [PathBuf::from(name)], "{shown:?}");
+        }
+        assert_eq!(matched(r"\x80.md"), [PathBuf::from(raw)]);
+        assert_eq!(matched(r"\\x80.md"), [PathBuf::from(literal)]);
+        assert_eq!(matched("Ray's"), [PathBuf::from(quote)]);
+        assert_eq!(matched("BOB's notes"), [PathBuf::from(quote)]);
+        for folder in [
+            OsStr::from_bytes(b"reports-\x80"),
+            OsStr::new(r"reports-\x80"),
+            OsStr::new("reports-�"),
+        ] {
+            let name = jwm_file_core::display_native_name(folder);
+            assert_eq!(
+                matched(&format!("dir:{name} summary")),
+                [Path::new(folder).join("summary.txt")]
+            );
+        }
+        assert_eq!(
+            matched(r"folder:reports\nested"),
+            [PathBuf::from("reports/nested/summary.txt")]
+        );
+    }
 
     #[test]
     fn overlapping_sources_deduplicate_paths_and_preserve_raw_names_and_witnesses() {

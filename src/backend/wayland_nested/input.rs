@@ -89,6 +89,7 @@ impl Host {
 
         // A release can be lost when the host window loses focus. Drop
         // focus first so no client receives our synthetic releases.
+        state.cancel_popup_click();
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(kbd) = state.seat.get_keyboard() {
             if debug_keys {
@@ -326,6 +327,7 @@ fn reconcile_pointer_owner(state: &mut JwmWaylandState, shared: &Mutex<SharedSta
         s.wm_pointer_target = None;
         (releases, opened, epoch_changed)
     };
+    state.cancel_popup_click();
     let Some(pointer) = state.seat.get_pointer() else {
         return;
     };
@@ -401,6 +403,9 @@ fn pointer_event(
     mods: u16,
 ) -> Option<BackendEvent> {
     reconcile_pointer_owner(state, shared);
+    if button.is_some_and(|(_, edge)| edge == ButtonState::Pressed) {
+        state.cancel_popup_click();
+    }
     let (modal, swallowed_release, dragging) = {
         let mut s = shared.lock_safe();
         if let Some((code, button_state)) = button {
@@ -557,14 +562,15 @@ fn pointer_event(
                 s.client_pressed_buttons.remove(&code);
             }
             drop(s);
-            pointer.button(
-                state,
+            state.local_pointer_button(
+                &pointer,
                 &ButtonEvent {
                     serial: SERIAL_COUNTER.next_serial(),
                     time,
                     button: code,
                     state: button_state,
                 },
+                None,
             );
         }
         pointer.frame(state);
@@ -600,7 +606,7 @@ fn keyboard_input(
     }
     let pressed = key_state == KeyState::Pressed;
     let grabbed = shared.lock_safe().wm_owns_keyboard();
-    let (mods, policy) = desktop_key(
+    let (raw_key_state, policy) = desktop_key(
         state,
         keycode,
         key_state,
@@ -613,6 +619,7 @@ fn keyboard_input(
                 .filter_key(u32::from(keycode), pressed, modifiers)
         },
     );
+    let mods = Mods::from_bits_truncate(raw_key_state).bits();
     let mirror_releases = {
         let mut s = shared.lock_safe();
         s.mods_state = mods;
@@ -631,7 +638,7 @@ fn keyboard_input(
             .unwrap()
             .push_back(BackendEvent::KeyPress {
                 keycode: code,
-                state: mods,
+                state: raw_key_state,
                 time: time.millis(),
                 repeat: false,
             });
@@ -715,12 +722,12 @@ fn dispatch_input<B: InputBackend>(
         }
         InputEvent::PointerMotionAbsolute { event, .. } => {
             let time = event.time();
-            let size = match shared.lock_safe().output {
-                Some(o) => (o.width.max(1), o.height.max(1)),
-                None => (1280, 720),
-            };
-            let pos = event.position_transformed(size.into());
-            pointer_event(state, shared, (pos.x, pos.y).into(), None, time, None, 0)
+            // Both nested hosts report window-local pixels, the same units
+            // used by Host::apply_mode. Winit can normalize a queued move
+            // against an already resized window while policy still has the
+            // previous mode. Rescaling that fraction moves the pointer twice.
+            let location = (event.x().max(0.0), event.y().max(0.0)).into();
+            pointer_event(state, shared, location, None, time, None, 0)
         }
         InputEvent::PointerButton { event, .. } => {
             let time = event.time();

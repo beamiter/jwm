@@ -22,6 +22,7 @@ use crate::backend::common_define::{
 };
 use crate::backend::error::{BackendContextExt, BackendError};
 use crate::backend::x11::scheduling;
+use crate::backend::x11::text_layouts::{TextLayouts, xcb_text};
 use crate::backend::x11::wm::compositor_delegation::X11CompositorDesiredState;
 use crate::backend::x11::wm::event_bridge::{
     CompositorEventSources, compositor_event_ops, initial_remote_capture_op,
@@ -705,6 +706,7 @@ fn with_resize_server_grab<T>(
 
 pub struct XcbBackend {
     conn: Arc<xcb::Connection>,
+    gesture_host: crate::application::X11GestureHost,
     root: x::Window,
     root_id: WindowId,
     ids: XcbIdRegistry,
@@ -716,7 +718,7 @@ pub struct XcbBackend {
     input_ops: Box<dyn InputOps>,
     property_ops: Box<dyn PropertyOps>,
     output_ops: Box<dyn OutputOps>,
-    key_ops: Box<dyn KeyOps>,
+    key_ops: Box<XcbKeyOps>,
     ewmh: Option<Box<dyn EwmhFacade>>,
     cursor_provider: Box<dyn CursorProvider>,
     color_allocator: Box<dyn ColorAllocator>,
@@ -1594,6 +1596,7 @@ impl XcbBackend {
     }
 
     pub fn new() -> XcbResult<Self> {
+        let gesture_host = crate::application::X11GestureHost::from_env();
         // Before any worker thread exists: the compositor, clipboard and tray
         // threads started below must inherit a blocked SIGCHLD, or one of them
         // can swallow the signal `run`'s signalfd is waiting for.
@@ -1610,6 +1613,7 @@ impl XcbBackend {
                 xcb::Extension::XFixes,
                 xcb::Extension::Render,
                 xcb::Extension::ScreenSaver,
+                xcb::Extension::Xkb,
             ],
         )
         .map_err(xcb_err)?;
@@ -1752,6 +1756,7 @@ impl XcbBackend {
 
         let mut backend = Self {
             conn,
+            gesture_host,
             root,
             root_id,
             ids,
@@ -2292,7 +2297,21 @@ impl XcbBackend {
                     shaped: ev.shaped(),
                 })
             }
-            xcb::Event::X(x::Event::MappingNotify(_)) => Some(BackendEvent::MappingNotify),
+            xcb::Event::X(x::Event::MappingNotify(_))
+                if self.key_ops.text_layouts.keyboard.is_none() =>
+            {
+                Some(BackendEvent::MappingNotify)
+            }
+            xcb::Event::Xkb(xcb::xkb::Event::MapNotify(ev))
+                if self.key_ops.text_layouts.keyboard == Some(ev.device_id()) =>
+            {
+                Some(BackendEvent::MappingNotify)
+            }
+            xcb::Event::Xkb(xcb::xkb::Event::NewKeyboardNotify(ev))
+                if self.key_ops.text_layouts.keyboard == Some(ev.device_id()) =>
+            {
+                Some(BackendEvent::MappingNotify)
+            }
             xcb::Event::X(x::Event::ClientMessage(ev)) => self.map_client_message(ev),
             _ => None,
         }
@@ -2920,7 +2939,7 @@ impl Backend for XcbBackend {
     }
 
     fn on_focused_client_changed(&mut self, win: Option<WindowId>) -> XcbResult<()> {
-        if let Some(w) = win {
+        let focused = if let Some(w) = win {
             let native = self.ids.window(w)?;
             let properties = super::focus::query(
                 &self.conn,
@@ -2955,9 +2974,11 @@ impl Backend for XcbBackend {
                     let _ = self.window_ops.send_take_focus(w);
                 }
             }
+            Some(native.resource_id())
         } else {
             self.window_ops.set_input_focus_root()?;
-        }
+            None
+        };
 
         if let Some(ewmh) = self.ewmh.as_ref() {
             match win {
@@ -2966,7 +2987,7 @@ impl Backend for XcbBackend {
             }
         }
         if let Some(compositor) = self.compositor.as_mut() {
-            compositor.force_full_redraw();
+            compositor.redraw_for_focus(focused);
         }
         Ok(())
     }
@@ -3237,7 +3258,7 @@ impl Backend for XcbBackend {
 
         // Native XI2.4 gesture stream, independent of the WM transport.
         // Failure is nonfatal: ordinary pointer/keyboard handling stays intact.
-        match crate::backend::x11::gesture_input::GestureEventSource::new() {
+        match crate::backend::x11::gesture_input::GestureEventSource::new(&self.gesture_host) {
             Ok(source) => {
                 if let Err(error) = handle.insert_source(source, |event, _, data| {
                     data.compositor_frame_consumed_this_dispatch = false;
@@ -4078,6 +4099,24 @@ impl WindowOps for XcbWindowOps {
                 value_list: &[x::Cw::EventMask(event_mask_from_bits(mask))],
             })
             .map_err(xcb_err)
+    }
+
+    fn release_client_events(&self, win: WindowId) -> XcbResult<bool> {
+        let window = self.win(win)?;
+        match self
+            .conn
+            .send_and_check_request(&x::ChangeWindowAttributes {
+                window,
+                value_list: &[x::Cw::EventMask(x::EventMask::NO_EVENT)],
+            }) {
+            Ok(()) => Ok(true),
+            Err(xcb::ProtocolError::X(x::Error::Window(error), _))
+                if error.bad_value() == window.resource_id() =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(xcb_err(error)),
+        }
     }
 
     fn add_event_mask(&self, win: WindowId, mask: u32) -> XcbResult<()> {
@@ -5676,6 +5715,7 @@ impl GrabRequests for XcbGrabRequests<'_> {
 
 struct XcbKeyOps {
     conn: Arc<xcb::Connection>,
+    text_layouts: TextLayouts,
     ids: XcbIdRegistry,
     min_keycode: u8,
     max_keycode: u8,
@@ -5693,6 +5733,7 @@ impl XcbKeyOps {
         numlock_mask: Arc<RwLock<Option<x::ModMask>>>,
     ) -> Self {
         Self {
+            text_layouts: xcb_text::subscribe(&conn).unwrap_or_default(),
             conn,
             ids,
             min_keycode,
@@ -5721,12 +5762,12 @@ impl XcbKeyOps {
         let per = usize::from(reply.keysyms_per_keycode()).max(1);
         let mut primary_keysym_to_keycodes: HashMap<KeySym, Vec<u8>> = HashMap::new();
         let mut keysym_to_keycodes: HashMap<KeySym, Vec<u8>> = HashMap::new();
-        let mut keycode_to_keysym: HashMap<u8, KeySym> = HashMap::new();
+        let mut keycode_to_levels = HashMap::new();
 
         for (idx, symbols) in reply.keysyms().chunks(per).enumerate() {
             let keycode = self.min_keycode.saturating_add(idx as u8);
             if let Some(&primary) = symbols.first().filter(|&&sym| sym != 0) {
-                keycode_to_keysym.insert(keycode, primary);
+                keycode_to_levels.insert(keycode, [primary, symbols.get(1).copied().unwrap_or(0)]);
                 primary_keysym_to_keycodes
                     .entry(primary)
                     .or_default()
@@ -5740,7 +5781,7 @@ impl XcbKeyOps {
         let map = Arc::new(XcbKeymap {
             primary_keysym_to_keycodes,
             keysym_to_keycodes,
-            keycode_to_keysym,
+            keycode_to_levels,
         });
         *self.keymap.write().unwrap() = Some(map.clone());
         Ok(map)
@@ -5835,7 +5876,7 @@ impl XcbKeyOps {
 struct XcbKeymap {
     primary_keysym_to_keycodes: HashMap<KeySym, Vec<u8>>,
     keysym_to_keycodes: HashMap<KeySym, Vec<u8>>,
-    keycode_to_keysym: HashMap<u8, KeySym>,
+    keycode_to_levels: HashMap<u8, [KeySym; 2]>,
 }
 
 impl KeyOps for XcbKeyOps {
@@ -5901,12 +5942,26 @@ impl KeyOps for XcbKeyOps {
 
     fn keysym_from_keycode(&mut self, keycode: u8) -> XcbResult<KeySym> {
         let keymap = self.load_keymap()?;
-        Ok(keymap.keycode_to_keysym.get(&keycode).copied().unwrap_or(0))
+        Ok(keymap
+            .keycode_to_levels
+            .get(&keycode)
+            .map_or(0, |levels| levels[0]))
+    }
+
+    fn second_level_keysym(&self, keycode: u8) -> Option<KeySym> {
+        let map = self.keymap.read().ok()?;
+        let sym = map.as_ref()?.keycode_to_levels.get(&keycode)?[1];
+        (sym != 0).then_some(sym)
+    }
+
+    fn mapped_text_keysym(&mut self, keycode: u8, state: u16) -> Option<KeySym> {
+        self.text_layouts.symbol(keycode, state)
     }
 
     fn clear_cache(&mut self) {
         *self.keymap.write().unwrap() = None;
         *self.numlock_mask.write().unwrap() = None;
+        self.text_layouts.refresh(|| xcb_text::read(&self.conn));
     }
 }
 
@@ -8568,11 +8623,6 @@ mod parity_tests {
         // through that program outside the main pass must reset them before
         // its first draw, or a thumbnail's saturation depends on stacking
         // order — what the readback thumbnail already does.
-        let desat = format!("uniform_1_f32(self.win_uniforms.{}.as_ref(), 0.0)", "desat");
-        let ripple = format!(
-            "uniform_1_f32(self.win_uniforms.{}.as_ref(), 0.0)",
-            "ripple_amplitude"
-        );
         for (label, src, function, first_draw) in [
             (
                 "capture_window_thumbnail",
@@ -8585,6 +8635,12 @@ mod parity_tests {
                 X11_COMPOSITOR_RENDER_SRC,
                 "unsafe fn render_tags_grid_live_cell",
                 "for (window, norm) in &live.windows",
+            ),
+            (
+                "paint_system_ui_preview",
+                X11_COMPOSITOR_RENDER_SRC,
+                "fn paint_system_ui_preview(",
+                "self.draw_arrays(",
             ),
             (
                 "render_expose",
@@ -8612,12 +8668,31 @@ mod parity_tests {
                     "Exposé must draw the bound window texture"
                 );
             }
-            for (name, needle) in [("desat", &desat), ("ripple_amplitude", &ripple)] {
+            // Modal previews may use a color-corrected program. Its locations
+            // belong to that program, so a reset on win_uniforms would be wrong.
+            let (locations, bound) = if matches!(
+                label,
+                "render_tags_grid_live_cell" | "paint_system_ui_preview"
+            ) {
+                let binding = "let uniforms = self.bind_panel_preview();";
+                let bound = body
+                    .find(binding)
+                    .unwrap_or_else(|| panic!("{label} must bind its preview program"));
+                ("uniforms", bound + binding.len())
+            } else {
+                ("self.win_uniforms", 0)
+            };
+            for (name, value) in [
+                ("desat", "0.0"),
+                ("ripple_amplitude", "0.0"),
+                ("ripple_progress", "-1.0"),
+            ] {
+                let needle = format!("uniform_1_f32({locations}.{name}.as_ref(), {value})");
                 let reset = body
-                    .find(needle.as_str())
+                    .find(&needle)
                     .unwrap_or_else(|| panic!("{label} must reset `{name}` before drawing"));
                 assert!(
-                    reset < draw,
+                    bound <= reset && reset < draw,
                     "{label} must reset `{name}` before its first window draw"
                 );
             }
@@ -9901,7 +9976,7 @@ mod parity_tests {
         );
 
         let diagnostics_start = render_impl
-            .find("Track render diagnostics only when info logging is enabled")
+            .find("Track render diagnostics only when debug logging is enabled")
             .expect("missing render diagnostics comment");
         let diagnostics_end = render_impl[diagnostics_start..]
             .find("Phase 2.3: Direct scanout check")
@@ -9909,12 +9984,14 @@ mod parity_tests {
             .expect("missing direct scanout marker after diagnostics");
         let diagnostics_body = &render_impl[diagnostics_start..diagnostics_end];
         assert!(
-            diagnostics_body.contains("if log::log_enabled!(log::Level::Info)")
-                && diagnostics_body.contains("RENDER_LOG_COUNT")
-                && diagnostics_body.contains("RENDER_FREQ_COUNT")
-                && diagnostics_body.find("if log::log_enabled!(log::Level::Info)")
-                    < diagnostics_body.find("RENDER_LOG_COUNT"),
-            "render diagnostics counters should stay behind the info-log guard"
+            diagnostics_body.contains("if log::log_enabled!(log::Level::Debug)")
+                && diagnostics_body.contains("observe_render_attempt(bench_frame_start)")
+                && diagnostics_body.find("if log::log_enabled!(log::Level::Debug)")
+                    < diagnostics_body.find("observe_render_attempt")
+                && !diagnostics_body.contains("log::info!(")
+                && !diagnostics_body.contains("SystemTime::now")
+                && !diagnostics_body.contains("fetch_add("),
+            "render diagnostics counters should stay behind the debug-log guard"
         );
 
         let compositor_struct_start = X11_COMPOSITOR_MOD_SRC

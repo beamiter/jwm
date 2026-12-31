@@ -778,7 +778,7 @@ impl Pane {
             cancel.cancel();
         }
         self.epoch.set(self.epoch.get().wrapping_add(1));
-        self.markdown.clear();
+        self.markdown.show_message("");
         self.markdown.widget().set_visible(false);
         if let Some((engine, resources)) = self.presentation.take() {
             resources.cancel();

@@ -5,6 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod reorder;
 mod thumbnail_probe;
 mod two_window;
 pub(crate) mod wheel_probe;

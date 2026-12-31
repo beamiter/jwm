@@ -158,17 +158,18 @@ impl ShortcutRow {
     }
 
     fn display(&self) -> Self {
-        let keys = self
-            .keys
-            .split(" then ")
-            .map(|step| {
-                step.split('+')
-                    .map(|k| key_name(k).into_owned())
-                    .collect::<Vec<_>>()
-                    .join("+")
-            })
-            .collect::<Vec<_>>()
-            .join(" then ");
+        let mut keys = String::with_capacity(self.keys.len());
+        for (step_index, step) in self.keys.split(" then ").enumerate() {
+            if step_index != 0 {
+                keys.push_str(" then ");
+            }
+            for (index, key) in step.split('+').enumerate() {
+                if index != 0 {
+                    keys.push('+');
+                }
+                push_key_name(&mut keys, key);
+            }
+        }
         let mut action = match self.action.as_str() {
             "eva_toggle" => "Toggle EVA".to_owned(),
             "eva_wake_toggle" => "Toggle EVA wake word".to_owned(),
@@ -258,12 +259,22 @@ impl ShortcutRow {
     }
 }
 
-fn key_name(key: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow::*;
-    if key.len() == 1 {
-        return Owned(key.to_ascii_uppercase());
+fn push_key_name(output: &mut String, key: &str) {
+    if let [byte] = key.as_bytes() {
+        output.push(char::from(byte.to_ascii_uppercase()));
+        return;
     }
-    Borrowed(match key {
+    if let Some(keypad) = key.strip_prefix("KP_") {
+        let label = match keypad {
+            "Prior" | "Page_Up" => "Page Up",
+            "Next" | "Page_Down" => "Page Down",
+            other => other,
+        };
+        output.push_str("Numpad ");
+        output.push_str(label);
+        return;
+    }
+    output.push_str(match key {
         "Mod1" => "Alt",
         "Control" => "Ctrl",
         "Mod4" | "Win" => "Super",
@@ -287,7 +298,7 @@ fn key_name(key: &str) -> std::borrow::Cow<'_, str> {
         "XF86AudioNext" => "Next track",
         "XF86AudioStop" => "Stop",
         other => other,
-    })
+    });
 }
 
 fn aliases(action: &str) -> &'static str {
@@ -343,11 +354,21 @@ fn canonical(key: &str) -> &str {
         "mod1" => "alt",
         "mod4" | "win" => "super",
         "control" => "ctrl",
+        "lock" => "capslock",
         "return" => "enter",
         "escape" => "esc",
+        "kp_prior" => "kp_page_up",
+        "kp_next" => "kp_page_down",
         "slash" => "/",
         other => other,
     }
+}
+
+fn modifier(key: &str) -> bool {
+    matches!(
+        canonical(key),
+        "alt" | "ctrl" | "shift" | "super" | "mod2" | "mod3" | "mod5" | "capslock"
+    )
 }
 
 // A complete combination is an exact lookup. In particular Alt+R must not
@@ -362,7 +383,7 @@ fn combination(step: &str, query: &str, following: &[&str]) -> bool {
     let Some((wanted, suffix)) = query.rsplit_once('+') else {
         return false;
     };
-    let mut actual: Vec<_> = modifiers.split('+').map(canonical).collect();
+    let mut actual: smallvec::SmallVec<[&str; 4]> = modifiers.split('+').map(canonical).collect();
     for part in wanted.split('+') {
         let Some(index) = actual.iter().position(|&m| m == canonical(part)) else {
             return false;
@@ -432,7 +453,7 @@ fn binding(keys: [&str; 2], word: &str, following: &[&str]) -> Option<bool> {
                 .any(|step| combination(step, word, following))
         }));
     }
-    if matches!(canonical(word), "alt" | "ctrl" | "shift" | "super") {
+    if modifier(word) || matches!(canonical(word), "kp_page_up" | "kp_page_down") {
         return Some(keys.iter().any(|keys| {
             keys.split(" then ")
                 .flat_map(|step| step.split('+'))
@@ -442,8 +463,75 @@ fn binding(keys: [&str; 2], word: &str, following: &[&str]) -> Option<bool> {
     None
 }
 
-pub(super) fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
-    let query = lowercase_key(query).replace('＋', "+").replace(" + ", "+");
+// Join spaced keycaps before the shared parser splits them into search
+// terms. Keep quoted action text literal, including its choice of plus sign.
+fn shortcut_query(input: &str) -> String {
+    let input = lowercase_key(input);
+    if !input.contains(['+', '＋']) {
+        return input;
+    }
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input.as_str();
+    let mut closing = None;
+    let mut quoted_action = false;
+    while let Some(ch) = rest.chars().next() {
+        rest = &rest[ch.len_utf8()..];
+        if closing == Some(ch) {
+            closing = None;
+            quoted_action = false;
+        } else if closing.is_none() && matches!(ch, '"' | '“') {
+            closing = Some(if ch == '“' { '”' } else { '"' });
+            quoted_action = result
+                .strip_suffix([':', '：'])
+                .and_then(|prefix| prefix.split_whitespace().next_back())
+                .is_some_and(|name| {
+                    field(name.trim_start_matches(['-', '－'])) == Some(Field::Action)
+                });
+        }
+        if quoted_action || !matches!(ch, '+' | '＋') {
+            result.push(ch);
+            continue;
+        }
+        let left = result.trim_end();
+        let part = left
+            .rsplit(|c: char| c.is_whitespace() || matches!(c, '+' | ':' | '：' | '"' | '“'))
+            .next()
+            .unwrap_or_default();
+        if modifier(part.trim_start_matches(['-', '－'])) {
+            // A trailing "Ctrl+" remains a modifier prefix before another
+            // filter, exclusion or ordinary action word.
+            let next = rest.split_whitespace().next().unwrap_or_default();
+            let key = next.trim_end_matches(['"', '”']);
+            // "Ctrl+ Alt+ V" has two spaces after separators. Inspect
+            // only the first keycap of "Alt+" for the modifier check.
+            let first = key.split(['+', '＋']).next().unwrap_or_default();
+            let join = closing.is_some()
+                || left.len() != result.len()
+                || key.chars().count() == 1
+                || modifier(first);
+            result.truncate(left.len());
+            if join
+                && !next.starts_with(['"', '“'])
+                && (!next.starts_with(['-', '－']) || key == "-")
+                && !next
+                    .split_once([':', '：'])
+                    .is_some_and(|(name, _)| field(name).is_some())
+            {
+                rest = rest.trim_start();
+            }
+        }
+        result.push('+');
+    }
+    result
+}
+
+pub(super) fn search_scoped(
+    lines: &[ShortcutRow],
+    query: &str,
+    scope: Option<ShortcutScope>,
+) -> Vec<usize> {
+    let scope = scope.filter(|s| *s != ShortcutScope::All);
+    let query = shortcut_query(query);
     let mut filters = Vec::new();
     let Some(ranked) = search_terms::ranked(&query, field, |term| {
         if term.field != Some(Field::Action)
@@ -458,12 +546,23 @@ pub(super) fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
     };
     let words: Vec<_> = ranked.split_whitespace().collect();
     if words.is_empty() && filters.is_empty() {
-        return (0..lines.len()).collect();
+        return match scope {
+            None => (0..lines.len()).collect(),
+            Some(group) => lines
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| (row.scope == group).then_some(index))
+                .collect(),
+        };
     }
     let mut scored: Vec<_> = lines
         .iter()
         .enumerate()
         .filter_map(|(i, line)| {
+            // Preserve original row indices and rank only the visible group.
+            if scope.is_some_and(|group| line.scope != group) {
+                return None;
+            }
             let display = line.display();
             let keys = [lowercase_key(&line.keys), lowercase_key(&display.keys)];
             let keys = keys.each_ref().map(String::as_str);
@@ -520,6 +619,10 @@ pub(super) fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search(lines: &[ShortcutRow], query: &str) -> Vec<usize> {
+        search_scoped(lines, query, None)
+    }
 
     fn row(keys: &str, action: &str) -> ShortcutRow {
         ShortcutRow {
@@ -616,6 +719,97 @@ mod tests {
     }
 
     #[test]
+    fn spaced_chords_keep_exact_modifiers_and_literal_action_filters() {
+        let rows = [
+            row("Control+v", "build + run"),
+            row("Control+Shift+v", "build+run"),
+            row("Control+XF86AudioRaiseVolume", "Ctrl　＋　V"),
+            row("Mod4+x then Control+v", "editor"),
+            row("Mod1+minus", "editor"),
+        ];
+        for query in [
+            "Ctrl +V",
+            "Ctrl+ V",
+            "Ctrl   +    V",
+            "按键：Control　＋　V",
+            "快捷键：“Ctrl　＋V”",
+        ] {
+            assert_eq!(search(&rows, query), vec![0, 3], "{query}");
+        }
+        assert_eq!(search(&rows, "Shift　＋ Ctrl  +  V"), vec![1]);
+        for query in [
+            "Ctrl+ Shift+ V",
+            "Ctrl+ Shift+V",
+            "按键：Ctrl＋　Shift＋　V",
+        ] {
+            assert_eq!(search(&rows, query), vec![1], "{query}");
+        }
+        assert_eq!(search(&rows, "按键：“Ctrl＋　Volume up”"), vec![2]);
+        assert_eq!(search(&rows, "按键：“Win ＋ X then Ctrl　＋　V”"), vec![3]);
+        assert_eq!(search(&rows, "key:Alt + -"), vec![4]);
+        assert_eq!(search(&rows, "key:ctrl+ -key:Ctrl  +  V"), vec![1, 2]);
+        assert_eq!(search(&rows, "key:ctrl+ editor"), vec![3]);
+        assert_eq!(search(&rows, r#"action:"build + run""#), vec![0]);
+        assert_eq!(search(&rows, "操作：“Ctrl　＋　V”"), vec![2]);
+        assert_eq!(search(&rows, "key:Ctrl + V －动作：“build + run”"), vec![3]);
+        assert!(search(&rows, "动作：“Ctrl　＋　V").is_empty());
+    }
+
+    #[test]
+    fn spaced_custom_modifiers_match_only_the_configured_chord() {
+        let rows = [
+            row("Mod5+q", "calendar"),
+            row("Mod3+q", "show_keybindings"),
+            row("Mod2+q", "Mod5 + Q"),
+            row("Mod5+Control+q", "editor"),
+            row("Lock+q", "leader"),
+            row("CapsLock+e", "other leader"),
+        ];
+        for (query, index) in [
+            ("Mod5 + Q", 0),
+            ("按键：Mod3　＋　Q", 1),
+            ("快捷键：“Mod2 + Q”", 2),
+            ("key:Ctrl+ Mod5 + Q", 3),
+            ("key:CapsLock + Q", 4),
+            ("key:Lock　＋　E", 5),
+            (r#"action:"Mod5 + Q""#, 2),
+        ] {
+            assert_eq!(search(&rows, query), vec![index], "{query}");
+        }
+        assert_eq!(search(&rows, "key:Mod5+ －按键：Mod5　＋　Q"), vec![3]);
+        assert!(search(&rows, "key:AltGr + Q").is_empty());
+    }
+
+    #[test]
+    fn keypad_names_and_page_aliases_keep_their_distinct_shortcuts() {
+        let rows = [
+            row("Control+KP_Left", "next"),
+            row("Control+Left", "previous"),
+            row("Control+KP_Prior", "up"),
+            row("Control+KP_Page_Down", "down"),
+            row("Control+KP_Enter", "apply"),
+            row("Control+Return", "open"),
+        ];
+        assert_eq!(rows[0].display().keys, "Ctrl+Numpad Left");
+        assert_eq!(rows[2].display().keys, "Ctrl+Numpad Page Up");
+        assert_eq!(rows[2].keys, "Control+KP_Prior");
+        for (query, index) in [
+            ("Ctrl+Left", 1),
+            ("ctrl+kp_left", 0),
+            ("Ctrl+Numpad Left", 0),
+            ("Ctrl+KP_Page_Up", 2),
+            ("key:KP_Page_Up", 2),
+            ("按键：“Ctrl＋Numpad Page Up”", 2),
+            ("Ctrl+KP_Next", 3),
+            ("key:KP_Next", 3),
+            ("Ctrl+Numpad Enter", 4),
+            ("Ctrl+Enter", 5),
+        ] {
+            assert_eq!(search(&rows, query), vec![index], "{query}");
+        }
+    }
+
+    #[test]
     fn named_media_keys_match_the_entire_displayed_label_or_configured_symbol() {
         let rows = [
             row("Control+XF86AudioRaiseVolume", "togglebar"),
@@ -639,6 +833,7 @@ mod tests {
         ];
         assert_eq!(search(&rows, "录屏 ctrl"), vec![0, 1]);
         assert_eq!(search(&rows, "record alt"), vec![0]);
+        assert_eq!(search(&rows, "Ctrl+ Alt+ V"), vec![2]);
         assert_eq!(search(&rows, "剪贴板"), vec![2]);
         assert_eq!(search(&rows, "clipboard_picker"), vec![2]);
         assert_eq!(search(&rows, "custom left"), vec![3]);
@@ -781,6 +976,48 @@ mod tests {
                 guide.push_char(c);
             }
             assert_eq!(guide.overlay_parts().scroll.unwrap().total, n);
+        }
+    }
+
+    #[test]
+    fn shortcut_scopes_keep_original_indices_and_global_score_order() {
+        let mut rows = [
+            row("Mod4+w", "window_switcher"),
+            row("Mod4+Control+w", "wallpaper_picker"),
+            row("Super+w", "show_desktop"),
+            row("Mod4+e then Control+KP_Prior", "calendar"),
+            row("3f left", "window_switcher"),
+            row("Mod4+u", "window_switcher"),
+        ];
+        rows[4].scope = ShortcutScope::Gestures;
+        for query in [
+            "",
+            "w",
+            "Switch windows",
+            "key:Super+w",
+            "-key:ctrl",
+            "key:\"super+e then ctrl+Numpad Page Up\"",
+            "按键：",
+        ] {
+            let all = search(&rows, query);
+            assert_eq!(search_scoped(&rows, query, Some(ShortcutScope::All)), all);
+            for group in [
+                ShortcutScope::Apps,
+                ShortcutScope::Windows,
+                ShortcutScope::Gestures,
+                ShortcutScope::Layouts,
+            ] {
+                let expected: Vec<_> = all
+                    .iter()
+                    .copied()
+                    .filter(|&index| rows[index].scope == group)
+                    .collect();
+                assert_eq!(
+                    search_scoped(&rows, query, Some(group)),
+                    expected,
+                    "{query:?} {group:?}"
+                );
+            }
         }
     }
 

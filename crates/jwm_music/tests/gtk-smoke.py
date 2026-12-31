@@ -13,6 +13,7 @@ import pyatspi
 from gi.repository import Gio, GLib
 from restart_receipt import snapshot
 from advancement_receipt import AdvancementReceipt, after_timeout
+from gtk_music_visibility import confirm_search_result
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin-dir", type=Path)
@@ -28,6 +29,8 @@ with tempfile.TemporaryDirectory(prefix="jwm-music-gtk-") as temporary:
     runtime.mkdir(mode=0o700)
     environment = {
         **os.environ,
+        "HOME": str(root),
+        "XDG_DATA_HOME": str(root / "data"),
         "XDG_STATE_HOME": str(root / "state"),
         "XDG_RUNTIME_DIR": str(runtime),
         "XDG_CONFIG_HOME": str(root / "config"),
@@ -153,6 +156,34 @@ os.execv(real, [real, *sys.argv[1:]])
             queue_debug=debug.execute("SELECT q.id,t.path,q.identity=t.identity FROM queue_items q JOIN tracks t ON t.id=q.track_id").fetchall()
         raise AssertionError("Expected MPRIS engine state not observed\n"+log.read()+"\n"+str(queue_debug)+"\n"+str([(node.getRoleName(),node.name) for node in nodes()]))
     try:
+        # On GTK 4.6 a native chooser released just after show() never
+        # reaches the user. Require a mapped chooser owned by this app,
+        # cancel it with the keyboard, then scan the original root.
+        def owned_windows(title):
+            result = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--all", "--pid", str(process.pid),
+                 "--name", f"^{title}$"], capture_output=True, text=True, timeout=3,
+            )
+            assert result.returncode in (0, 1)
+            return result.stdout.splitlines()
+
+        add = wait(lambda items: next((node for node in items
+                   if node.getRoleName() == "push button" and node.name == "Add folder"
+                   and node.getApplication().get_process_id() == process.pid
+                   and node.getState().contains(pyatspi.STATE_SENSITIVE)), None))
+        assert add.queryAction().doAction(0)
+        chooser, = wait(lambda _: owned_windows("Add music folder"))
+        assert chooser.isdecimal()
+        subprocess.run(["xdotool", "windowfocus", "--sync", chooser], check=True, timeout=3)
+        assert subprocess.check_output(["xdotool", "getwindowfocus", "-f"], text=True,
+                                       timeout=3).strip() == chooser
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "Escape"], check=True, timeout=3)
+        wait(lambda _: not owned_windows("Add music folder"))
+        owner, = owned_windows("JWM Music")
+        subprocess.run(["xdotool", "windowfocus", "--sync", owner], check=True, timeout=3)
+        with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as db:
+            assert db.execute("SELECT path FROM roots").fetchall() == [(str(music),)]
+        print("PASS owned Add music folder chooser stayed open until Escape", flush=True)
         button = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Scan folder"), None))
         assert button.queryAction().doAction(0)
         wait(lambda all_nodes: any("Native Library Fixture" in node.name for node in all_nodes))
@@ -161,20 +192,23 @@ os.execv(real, [real, *sys.argv[1:]])
         wait(lambda all_nodes: not any("Native Library Fixture" in node.name for node in all_nodes))
         search.queryEditableText().setTextContents("Native")
         wait(lambda all_nodes: any("Native Library Fixture" in node.name for node in all_nodes))
+        # An invalid query must stop reporting BUSY but keep stale rows
+        # unavailable. The next valid generation must recover normally.
+        assert search.queryEditableText().setTextContents("x" * 4097)
+        wait(lambda all_nodes: any(node.name == "Music query exceeds 4096 bytes" for node in all_nodes)
+             and any(node.getRoleName() == "list" and node.name == "Library"
+                     and node.getApplication().get_process_id() == process.pid
+                     and not node.getState().contains(pyatspi.STATE_SENSITIVE)
+                     and not node.getState().contains(pyatspi.STATE_BUSY) for node in all_nodes))
         # Consecutive real entry edits must settle on the latest actionable
         # result. Use distinct one-row targets and the same
         # list/selection oracle used by the native scan-pressure fixture.
-        def actionable_search(all_nodes, title):
-            return any(
-                node.getRoleName() == "list" and node.name == "Library"
-                and node.childCount == 1
-                and node.getState().contains(pyatspi.STATE_SENSITIVE)
-                and node[0].childCount == 1
-                and node[0][0].name.startswith(title + "\n")
-                and node[0][0].getState().contains(pyatspi.STATE_SHOWING)
-                and node[0].getState().contains(pyatspi.STATE_SELECTED)
-                for node in all_nodes
-            )
+        controls = {("list", "Playback queue"), ("slider", "Volume"), ("slider", "Playback position")}
+        wait(lambda all_nodes: controls <= {
+            (node.getRoleName(), node.name) for node in all_nodes
+            if node.getRoleName() in ("list", "slider")
+            and node.getApplication().get_process_id() == process.pid
+        })
         for query, title in [("Queue First", "Queue First"),
                              ("Queue Second", "Queue Second"),
                              ("Native", "Native Library Fixture")]:
@@ -182,8 +216,8 @@ os.execv(real, [real, *sys.argv[1:]])
             assert search.queryEditableText().setTextContents("obsolete")
             started = time.monotonic_ns()
             assert search.queryEditableText().setTextContents(query)
-            wait(lambda all_nodes: actionable_search(all_nodes, title))
-            print(f"Music latest query actionable: {title}, receipt {(time.monotonic_ns()-started)/1e6:.2f}ms (AT-SPI polling)", flush=True)
+            confirm_search_result(wait, title, process.pid, pyatspi)
+            print(f"Music latest query actionable: {title}, receipt {(time.monotonic_ns()-started)/1e6:.2f}ms (including AT-SPI and focus verification)", flush=True)
         label = wait(lambda all_nodes: next((node for node in all_nodes if "Native Library Fixture" in node.name),None))
         identifier = subprocess.check_output(["xdotool","search","--onlyvisible","--name","^JWM Music$"],text=True).splitlines()[0]
         subprocess.run(["xdotool","windowfocus","--sync",identifier,"key","ctrl+p"],check=True)
@@ -209,8 +243,30 @@ os.execv(real, [real, *sys.argv[1:]])
         media_wait(lambda: property_value("Metadata").lookup_value("xesam:title",None).unpack() == "Native Library Fixture")
         call(player_interface,"Pause")
         media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
+        slider = wait(lambda all_nodes: next((
+            node.queryValue() for node in all_nodes
+            if node.getRoleName() == "slider" and node.name == "Playback position"
+            and node.getApplication().get_process_id() == process.pid
+        ), None))
+        # Send the next operation without waiting for the previous flush.
+        call(player_interface,"SetPosition",GLib.Variant("(ox)",(track_id.unpack(),3_000_000)))
+        for offset in (1_000_000, 1_000_000, -1_000_000, 2_000_000):
+            call(player_interface,"Seek",GLib.Variant("(x)",(offset,)))
+        media_wait(lambda: 5.9 <= slider.currentValue <= 6.1
+                   and 5_900_000 <= property_value("Position").unpack() <= 6_100_000)
+        assert property_value("PlaybackStatus").unpack() == "Paused"
+        assert property_value("Metadata").lookup_value("mpris:trackid",None).unpack() == track_id.unpack()
+        print("PASS Music paused absolute and consecutive relative seeks reach the same slider and clock position")
+        # A stale MPRIS request must not cancel a legitimate scrub. A later
+        # valid position must win even after GTK's next slider refresh.
+        slider.currentValue = 7.
+        call(player_interface,"SetPosition",GLib.Variant("(ox)",("/org/jwm/Music/stale",1_000_000)))
+        media_wait(lambda: 6_900_000 <= property_value("Position").unpack() <= 7_200_000)
+        slider.currentValue = 8.
         call(player_interface,"SetPosition",GLib.Variant("(ox)",(track_id.unpack(),3_000_000)))
         media_wait(lambda: 2_900_000 <= property_value("Position").unpack() <= 3_200_000)
+        media_wait(lambda: 2.9 <= slider.currentValue <= 3.2
+                   and 2_900_000 <= property_value("Position").unpack() <= 3_200_000)
         media_wait(lambda: any(name == "Seeked" and 2_900_000 <= values[0] <= 3_200_000 for name,values in signals))
         call(player_interface,"SetPosition",GLib.Variant("(ox)",("/org/jwm/Music/stale",7_000_000)))
         assert 2_900_000 <= property_value("Position").unpack() <= 3_200_000
@@ -226,6 +282,18 @@ os.execv(real, [real, *sys.argv[1:]])
         assert abs(property_value("Volume").unpack()-0.32) < 0.001
         call(player_interface,"Stop")
         media_wait(lambda: property_value("PlaybackStatus").unpack() == "Stopped")
+        for second_command in ("Pause", "PlayPause"):
+            # No wait for Playing. The second request can arrive during preroll.
+            call(player_interface, "Play")
+            call(player_interface, second_command)
+            media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
+            held = property_value("Position").unpack()
+            time.sleep(.18)
+            assert property_value("PlaybackStatus").unpack() == "Paused", second_command
+            assert abs(property_value("Position").unpack() - held) < 50_000
+            assert property_value("Metadata").lookup_value("mpris:trackid", None).unpack() == track_id.unpack()
+            call(player_interface, "Stop")
+            media_wait(lambda: property_value("PlaybackStatus").unpack() == "Stopped")
         call(player_interface,"Play")
         media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing")
         assert property_value("Position").unpack() < 2_000_000
@@ -463,8 +531,98 @@ os.execv(real, [real, *sys.argv[1:]])
         call(player_interface,"Next")
         media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_second.as_uri())
         assert property_value("PlaybackStatus").unpack() == "Stopped"
+        # Issue navigation before preroll finishes. Both directions must
+        # carry the latest request to the next source, even from stopped.
+        for follow_up in (None, "Pause", "PlayPause"):
+            expected = "Playing" if follow_up is None else "Paused"
+            for direction, target in (("Previous", queue_first), ("Next", queue_second)):
+                call(player_interface, "Stop")
+                media_wait(lambda: property_value("PlaybackStatus").unpack() == "Stopped"
+                           and property_value("CanGo" + direction).unpack())
+                previous_track = property_value("Metadata").lookup_value("mpris:trackid", None).unpack()
+                call(player_interface, "Play")
+                if follow_up:
+                    call(player_interface, follow_up)
+                call(player_interface, direction)
+                media_wait(lambda: property_value("Metadata").lookup_value("xesam:url", None).unpack() == target.as_uri()
+                           and property_value("Metadata").lookup_value("mpris:trackid", None).unpack() != previous_track
+                           and property_value("PlaybackStatus").unpack() == expected)
+                if expected == "Playing":
+                    media_wait(lambda: property_value("Position").unpack() > 50_000)
+                else:
+                    held = property_value("Position").unpack()
+                    time.sleep(.08)
+                    assert abs(property_value("Position").unpack() - held) < 5_000
+                assert property_value("PlaybackStatus").unpack() == expected
+                assert property_value("Metadata").lookup_value("xesam:url", None).unpack() == target.as_uri()
+        print("PASS Music immediately queued Next and Previous retain Play, Pause and PlayPause intent")
+        # Keep the fixture cursor busy so Stop and an optional Play arrive
+        # before the worker can return the selected source.
+        for direction, target, resume in (("Previous", queue_first, False), ("Next", queue_second, True)):
+            call(player_interface, "Play")
+            media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing"
+                       and property_value("Position").unpack() > 50_000
+                       and property_value("CanGo" + direction).unpack())
+            old_id = property_value("Metadata").lookup_value("mpris:trackid", None).unpack()
+            database = root / "state/jwm/music/library.sqlite3"
+            writer = sqlite3.connect(database, timeout=1)
+            try:
+                writer.execute("BEGIN IMMEDIATE")
+                call(player_interface, direction)
+                call(player_interface, "Stop")
+                if resume:
+                    call(player_interface, "Play")
+                    time.sleep(.08)
+                assert property_value("PlaybackStatus").unpack() == "Stopped"
+                assert property_value("Position").unpack() == 0
+                assert property_value("Metadata").lookup_value("mpris:trackid", None).unpack() == old_id
+            finally:
+                writer.rollback()
+                writer.close()
+            expected = "Playing" if resume else "Stopped"
+            media_wait(lambda: property_value("Metadata").lookup_value("xesam:url", None).unpack() == target.as_uri()
+                       and property_value("Metadata").lookup_value("mpris:trackid", None).unpack() != old_id
+                       and property_value("PlaybackStatus").unpack() == expected)
+            receipt = snapshot(database, target)
+            assert receipt["available"] and receipt["cursor"] == receipt["expected_target"]
+            if resume:
+                media_wait(lambda: property_value("Position").unpack() > 50_000)
+            else:
+                assert property_value("Position").unpack() == 0
+        print("PASS Music Stop silences the old source and queued Play reaches only the selected track")
         call(player_interface,"Play")
         media_wait(lambda: property_value("PlaybackStatus").unpack() == "Playing")
+        # Let a manual skip race the first track's natural end. Holding
+        # the cursor writer must not let a preloaded stream take over and
+        # invalidate the manual request before its reply reaches GTK.
+        assert queue_button.queryAction().doAction(0)
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url", None).unpack() == queue_first.as_uri()
+                   and property_value("PlaybackStatus").unpack() == "Playing"
+                   and property_value("CanGoNext").unpack()
+                   and property_value("Position").unpack() >= 1_400_000)
+        database = root / "state/jwm/music/library.sqlite3"
+        writer = sqlite3.connect(database, timeout=1)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            playing = property_value("Metadata").unpack()
+            assert playing["xesam:url"] == queue_first.as_uri()
+            remaining = playing["mpris:length"] - property_value("Position").unpack()
+            assert 0 < remaining <= 650_000
+            call(player_interface, "Next")
+            time.sleep(remaining / 1_000_000 + .25)
+            held = snapshot(database, queue_first)
+            assert held["available"] and held["cursor"] == held["expected_target"]
+        finally:
+            writer.rollback()
+            writer.close()
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url", None).unpack() == queue_second.as_uri()
+                   and property_value("PlaybackStatus").unpack() == "Playing"
+                   and property_value("CanGoPrevious").unpack())
+        assert property_value("Metadata").lookup_value("mpris:trackid", None).unpack() != playing["mpris:trackid"]
+        advanced = property_value("Position").unpack()
+        media_wait(lambda: property_value("Position").unpack() > advanced + 50_000)
+        assert queue_state() == (2, second_id)
+        print("PASS Music accepted Next survives a delayed queue writer across the end of the old track")
         # Finally prove the automatic EOS route independently of Next.
         assert queue_button.queryAction().doAction(0)
         media_wait(lambda: property_value("Metadata").lookup_value("xesam:url",None).unpack() == queue_first.as_uri())

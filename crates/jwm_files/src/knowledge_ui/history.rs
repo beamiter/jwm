@@ -5,6 +5,7 @@ use super::{
     remote_sources, scroll, source_browser::preview,
 };
 use gtk4::{self as gtk, gio, glib, prelude::*};
+use jwm_content_ui::results::current_row_index;
 use jwm_file_core::Cancellation;
 use jwm_knowledge::store::SpaceId;
 use std::{
@@ -369,18 +370,20 @@ impl Pane {
             }
         });
         let weak = Rc::downgrade(self);
-        self.results.connect_row_selected(move |_, selected| {
+        self.results.connect_row_selected(move |list, selected| {
             if let Some(pane) = weak.upgrade().filter(|pane| !pane.rendering.get()) {
                 pane.sync();
-                if let Some(row) = selected {
-                    pane.open_preview(row.index() as usize, true);
+                if let Some(index) = selected.and_then(|row| current_row_index(list, row)) {
+                    pane.open_preview(index as usize, true);
                 }
             }
         });
         let weak = Rc::downgrade(self);
-        self.results.connect_row_activated(move |_, row| {
-            if let Some(pane) = weak.upgrade() {
-                pane.locate(row.index() as usize);
+        self.results.connect_row_activated(move |list, row| {
+            if let Some(pane) = weak.upgrade()
+                && let Some(index) = current_row_index(list, row)
+            {
+                pane.locate(index as usize);
             }
         });
         let weak = Rc::downgrade(self);

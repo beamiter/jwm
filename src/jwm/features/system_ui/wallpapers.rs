@@ -128,8 +128,7 @@ impl SystemUiState {
         }
         *scope = next;
         *list_scroll = None;
-        self.refresh_matches();
-        self.select_exact_sky_destination();
+        self.refresh_search_after_edit();
         true
     }
 
@@ -354,6 +353,27 @@ mod tests {
             };
             assert_eq!(panel.selected_wallpaper_choice(), Some(expected), "{query}");
         }
+    }
+
+    #[test]
+    fn deleting_a_word_restores_the_exact_sky_destination_before_partial_matches() {
+        let config = crate::config::Config::default();
+        let mut panel = SystemUiState::wallpaper_picker(&[], "", "/");
+        panel.set_wallpaper_astronomy_controls(config.behavior(), &[], &WallpaperTarget::All);
+        panel.set_wallpaper_scope(WallpaperScope::Scenes);
+        for ch in "M1 eagle".chars() {
+            panel.push_char(ch);
+        }
+        assert_eq!(
+            panel.selected_wallpaper_choice(),
+            Some("jwm-wallpaper:sky:eagle")
+        );
+        panel.delete_search_word(&crate::jwm::features::ClipboardHistory::new());
+        assert_eq!(panel.search_query(), Some("M1 "));
+        assert_eq!(
+            panel.selected_wallpaper_choice(),
+            Some("jwm-wallpaper:sky:crab")
+        );
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub(crate) struct FrameStats {
     pub(crate) frame_count: u64,
     fps_epoch: Option<(Instant, u64)>,
     fps: f32,
+    render_attempts: u64,
+    render_log_epoch: Option<(Instant, u64)>,
     /// Successful swap-to-swap intervals, in milliseconds. Damage-driven
     /// idle gaps belong here, but must never lower adaptive blur quality.
     pub(crate) frame_times_ms: VecDeque<f32>,
@@ -38,6 +40,21 @@ impl FrameStats {
             frame_times_ms: VecDeque::with_capacity(FRAME_SAMPLES),
             ..Self::default()
         }
+    }
+
+    /// Render entry includes bypassed and aborted frames. Keep diagnostics
+    /// local to this compositor and separate from the successful swap rate.
+    pub(crate) fn observe_render_attempt(&mut self, now: Instant) -> (u64, Option<f64>) {
+        let count = self.render_attempts;
+        self.render_attempts = count.saturating_add(1);
+        let epoch = self.render_log_epoch.get_or_insert((now, count));
+        let elapsed = now.saturating_duration_since(epoch.0);
+        let rate = (elapsed >= Duration::from_secs(2)).then(|| {
+            let frames = count - epoch.1;
+            *epoch = (now, count);
+            frames as f64 / elapsed.as_secs_f64()
+        });
+        (count, rate)
     }
 
     /// Count a frame only after GLX/EGL reports a successful swap. The
@@ -118,6 +135,26 @@ mod tests {
         assert_eq!(stats.pointer_latency.samples.capacity(), 300);
         assert!(stats.pointer_latency.pending.is_none());
         assert_eq!(stats.interval_summary_ms(), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn render_diagnostics_wait_for_a_full_interval_and_never_count_swaps() {
+        let start = Instant::now();
+        let mut stats = FrameStats::new();
+        let mut second = FrameStats::new();
+        for n in 0..120 {
+            let now = start + Duration::from_nanos(n * 1_000_000_000 / 60);
+            assert_eq!(stats.observe_render_attempt(now), (n, None));
+        }
+        let next = start + Duration::from_secs(2);
+        assert_eq!(stats.observe_render_attempt(next), (120, Some(60.0)));
+        assert_eq!(second.observe_render_attempt(next), (0, None));
+        assert_eq!(stats.observe_render_attempt(start), (121, None));
+        let later = next + Duration::from_secs(4);
+        assert_eq!(stats.observe_render_attempt(later), (122, Some(0.5)));
+        assert_eq!(stats.frame_count, 0);
+        assert_eq!(stats.fps(later), 0.0);
+        assert!(stats.frame_times_ms.is_empty());
     }
 
     #[test]

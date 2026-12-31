@@ -33,6 +33,7 @@ pub struct Handover {
 }
 #[derive(Clone, Copy)]
 struct DeferredSeek {
+    confirmed_position: f64,
     seconds: f64,
     state: &'static str,
     requested: bool,
@@ -216,7 +217,9 @@ impl Engine {
         }
         Ok(())
     }
-    fn invalidate_prepared(&self) {
+    // Check for an already handed-off URI under the same lock that revokes
+    // the callback. It cannot install one between this check and revocation.
+    fn invalidate_prepared(&self) -> (bool, Option<QueueToken>) {
         let mut state = self
             .gapless
             .lock()
@@ -225,6 +228,7 @@ impl Engine {
         state.allow = false;
         state.prepared = None;
         self.gapless_ready.notify_all();
+        (state.pending.is_some(), state.current)
     }
     pub fn bind_queue(&self, token: QueueToken, prepared: Option<PreparedGapless>) {
         let playing = self.playing();
@@ -255,13 +259,7 @@ impl Engine {
     /// Queue edits/seek revoke speculative reads. Reload only if playbin has
     /// already accepted a pending URI, retaining the old source and position.
     pub fn disarm_gapless(&self) -> Result<(), String> {
-        let (pending, token) = {
-            let state = self
-                .gapless
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            (state.pending.is_some(), state.current)
-        };
+        let (pending, token) = self.invalidate_prepared();
         if pending {
             let position = self.position();
             let transport = if self.pipeline.pending_state() == gst::State::Playing {
@@ -288,14 +286,13 @@ impl Engine {
             )?;
             if transport != "Stopped" {
                 self.deferred.set(Some(DeferredSeek {
+                    confirmed_position: position,
                     seconds: position,
                     state: transport,
                     requested: false,
                     started: Instant::now(),
                 }));
             }
-        } else {
-            self.invalidate_prepared();
         }
         Ok(())
     }
@@ -354,6 +351,7 @@ impl Engine {
         state.pending = None;
         state.current = None;
         state.awaiting_commit = false;
+        state.position = Duration::ZERO;
         self.group.set(None);
         self.handover.borrow_mut().take();
         self.deferred.set(None);
@@ -376,15 +374,26 @@ impl Engine {
     pub fn settled(&self) -> bool {
         self.pipeline.pending_state() == gst::State::VoidPending
     }
+    /// During a cancelled handover, preroll can report paused at zero for
+    /// the same file. Keep its last position until a seek is confirmed.
+    pub fn checkpoint(&self) -> Option<(f64, &'static str)> {
+        if let Some(seek) = self.deferred.get() {
+            return Some((seek.confirmed_position, seek.state));
+        }
+        self.settled().then(|| (self.position(), self.status()))
+    }
     pub fn can_play(&self) -> bool {
         self.source.borrow().is_some()
     }
-    pub fn status(&self) -> &'static str {
-        match self.pipeline.current_state() {
+    fn status_for(state: gst::State) -> &'static str {
+        match state {
             gst::State::Playing => "Playing",
             gst::State::Paused => "Paused",
             _ => "Stopped",
         }
+    }
+    pub fn status(&self) -> &'static str {
+        Self::status_for(self.pipeline.current_state())
     }
     pub fn can_seek(&self) -> bool {
         let mut query = gst::query::Seeking::new(gst::Format::Time);
@@ -405,17 +414,45 @@ impl Engine {
     pub fn playing(&self) -> bool {
         self.pipeline.current_state() == gst::State::Playing
     }
-    pub fn position(&self) -> f64 {
-        let position = self
-            .pipeline
-            .query_position::<gst::ClockTime>()
-            .map(|time| time.seconds_f64())
-            .unwrap_or(0.);
+    /// For subsequent transport commands only. Preroll can still report
+    /// Ready for either a Play or a Pause request.
+    pub fn requested_status(&self) -> &'static str {
+        if let Some(seek) = self.deferred.get() {
+            return seek.state;
+        }
+        let (result, current, pending) = self.pipeline.state(gst::ClockTime::ZERO);
+        if result.is_err() {
+            return "Stopped";
+        }
+        Self::status_for(if pending == gst::State::VoidPending {
+            current
+        } else {
+            pending
+        })
+    }
+    pub fn playback_requested(&self) -> bool {
+        self.requested_status() == "Playing"
+    }
+    /// A flushing seek can make the position temporarily unavailable.
+    /// Only a successful query can confirm a seek or advance the clock.
+    pub fn observed_position(&self) -> Option<f64> {
+        let position = self.pipeline.query_position::<gst::ClockTime>()?;
         self.gapless
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .position = Duration::from_secs_f64(position);
-        position
+            .position = Duration::from_nanos(position.nseconds());
+        Some(position.seconds_f64())
+    }
+    /// For display and checkpoints only. Open, Stop and gapless handover
+    /// all reset this source's last confirmed position.
+    pub fn position(&self) -> f64 {
+        self.observed_position().unwrap_or_else(|| {
+            self.gapless
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .position
+                .as_secs_f64()
+        })
     }
     pub fn duration(&self) -> f64 {
         self.pipeline
@@ -475,7 +512,11 @@ impl Engine {
                 }
                 seek.requested = true;
                 self.deferred.set(Some(seek));
-            } else if seek.requested && (self.position() - seek.seconds).abs() < 0.1 {
+            } else if seek.requested
+                && self
+                    .observed_position()
+                    .is_some_and(|position| (position - seek.seconds).abs() < 0.1)
+            {
                 self.deferred.set(None);
                 if seek.state == "Playing" {
                     let _ = self.play();
@@ -585,9 +626,53 @@ mod tests {
         }
         engine.pause().unwrap();
         engine.seek(1.).unwrap();
+        let wait_for = |target: f64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(engine.poll().is_none());
+                if engine
+                    .observed_position()
+                    .is_some_and(|position| (position - target).abs() < 0.02)
+                {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "target {target}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(1.);
+        engine.seek(0.).unwrap();
+        wait_for(0.);
+        assert!(engine.position() < 0.02);
+        engine.seek(2.7).unwrap();
+        wait_for(2.7);
         engine.play().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(message) = engine.poll() {
+                assert_eq!(message, "Playback finished");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(engine.take_finished());
+        assert_eq!(engine.position(), 0.);
+        assert_eq!(engine.requested_status(), "Stopped");
+        assert!(!engine.playback_requested());
+        engine.play().unwrap();
+        assert_eq!(engine.requested_status(), "Playing");
+        assert!(engine.playback_requested());
+        engine.pause().unwrap();
+        assert_eq!(engine.requested_status(), "Paused");
+        assert!(!engine.playback_requested());
+        engine.play().unwrap();
+        assert!(engine.playback_requested());
         engine.stop();
+        assert_eq!(engine.requested_status(), "Stopped");
+        assert!(!engine.playback_requested());
         assert!(!engine.playing());
+        assert_eq!(engine.position(), 0.);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -1065,11 +1150,17 @@ mod gapless_guard_tests {
             .open_indexed(file, "Playing", Some(token), Some(candidate))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
-        while !engine.playing() || engine.gapless.lock().unwrap().pending.is_none() {
+        while !engine.playing()
+            || engine.position() < 0.05
+            || engine.gapless.lock().unwrap().pending.is_none()
+        {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
         engine.seek(0.1).unwrap();
+        let (confirmed, state) = engine.checkpoint().unwrap();
+        assert!(confirmed >= 0.05);
+        assert_eq!(state, "Playing");
         engine.pause().unwrap();
         // A second user selection can arrive before the next UI poll.
         while !engine.settled() || engine.duration() < 0.5 || !engine.can_seek() {
@@ -1077,6 +1168,7 @@ mod gapless_guard_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         engine.seek(0.4).unwrap();
+        assert_eq!(engine.checkpoint(), Some((confirmed, "Paused")));
         while engine.deferred.get().is_some() || !engine.settled() {
             assert!(engine.poll().is_none());
             assert!(engine.take_handover().is_none());
@@ -1085,8 +1177,12 @@ mod gapless_guard_tests {
         }
         assert_eq!(engine.status(), "Paused");
         assert!((engine.position() - 0.4).abs() < 0.05);
+        let (confirmed, state) = engine.checkpoint().unwrap();
+        assert!((confirmed - 0.4).abs() < 0.05);
+        assert_eq!(state, "Paused");
         assert!(fixture.library.queue().unwrap()[0].current);
         engine.stop();
+        assert_eq!(engine.checkpoint(), Some((0., "Stopped")));
         drop(engine);
         drop(fixture.library);
         std::fs::remove_dir_all(fixture.root).unwrap();

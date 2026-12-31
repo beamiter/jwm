@@ -1,13 +1,15 @@
 //! Find projects by title or review notes without changing the active file query.
 
-use super::{SourceFile, View, clear_rows, display_path, project_path, scroll};
-use gtk4::{self as gtk, prelude::*};
+use super::{Pane, View, clear_rows, display_path, scroll};
+use gtk4::{self as gtk, glib, prelude::*};
+use jwm_content_ui::results::current_row_index;
+use jwm_file_core::{display_contains, fold_display_query};
 use jwm_knowledge::store::{AssetLabel, SourceMark};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
 };
 
 const PAGE_SIZE: usize = 80;
@@ -18,23 +20,34 @@ struct Project {
     name: String,
     files: usize,
     marked_files: usize,
-    mark: SourceMark,
+    mark: Arc<SourceMark>,
 }
 
 impl Project {
-    fn matches(&self, terms: &[String], focused: bool) -> bool {
+    fn matches(&self, terms: &[(String, String)], focused: bool, multiple_roots: bool) -> bool {
         if focused && !marked(&self.mark) && self.marked_files == 0 {
             return false;
         }
-        let haystack = format!(
-            "{} {} {} {}",
-            self.name,
-            self.mark.note,
-            self.mark.label.id(),
-            self.mark.label.label()
-        )
-        .to_lowercase();
-        terms.iter().all(|term| haystack.contains(term))
+        if terms.is_empty() {
+            return true;
+        }
+        // Native paths have display escapes. Notes and status labels are
+        // ordinary text and must keep their literal backslashes and quotes.
+        let path = if multiple_roots {
+            display_path(&self.path).to_lowercase()
+        } else {
+            self.name.to_lowercase()
+        };
+        let mut note = None;
+        terms.iter().all(|(text, display)| {
+            display_contains(&path, display)
+                || self.mark.label.id().contains(text)
+                || self.mark.label.label().contains(text)
+                || (!self.mark.note.is_empty()
+                    && note
+                        .get_or_insert_with(|| self.mark.note.to_lowercase())
+                        .contains(text))
+        })
     }
 }
 
@@ -42,44 +55,48 @@ fn marked(mark: &SourceMark) -> bool {
     mark.starred || mark.label != AssetLabel::None || !mark.note.is_empty()
 }
 
-fn projects(files: &[SourceFile]) -> Vec<Project> {
-    let mut projects = BTreeMap::new();
-    for file in files {
-        let Some(path) = project_path(file) else {
-            continue;
-        };
-        let project = projects.entry(path).or_insert_with(|| Project {
-            name: path
-                .file_name()
-                .map(jwm_file_core::display_native_name)
-                .unwrap_or_else(|| display_path(path)),
-            path: path.to_path_buf(),
-            files: 0,
-            marked_files: 0,
-            mark: (*file.project_mark).clone(),
-        });
-        if !file.git_tracked {
-            project.files += 1;
-        }
-        if marked(&file.mark) {
-            project.marked_files += 1;
-        }
-    }
-    projects.into_values().collect()
+fn projects(pane: &Pane) -> Vec<Project> {
+    let files = pane.files.borrow();
+    pane.directories
+        .borrow()
+        .groups()
+        .map(|(path, members)| {
+            let mut visible = 0;
+            let mut marked_files = 0;
+            for &i in members {
+                let file = &files[i];
+                visible += usize::from(!file.git_tracked);
+                marked_files += usize::from(marked(&file.mark));
+            }
+            Project {
+                name: path
+                    .file_name()
+                    .map(jwm_file_core::display_native_name)
+                    .unwrap_or_else(|| display_path(path)),
+                path: path.to_owned(),
+                files: visible,
+                marked_files,
+                mark: files[members[0]].project_mark.clone(),
+            }
+        })
+        .collect()
 }
 
 pub(super) fn button() -> gtk::Button {
     let button = gtk::Button::from_icon_name("system-search-symbolic");
     button.set_widget_name("jwm-knowledge-find-project");
-    button.set_tooltip_text(Some("按项目名或备注查找项目"));
+    button.set_sensitive(false);
+    button.set_tooltip_text(Some("按项目名、来源、备注或状态查找项目"));
     crate::browser_chrome::accessible_text(&button, "查找项目", None);
     button
 }
 
 pub(super) fn connect(view: &Rc<View>, button: &gtk::Button) {
     let weak = Rc::downgrade(view);
-    button.connect_clicked(move |_| {
-        if let Some(view) = weak.upgrade() {
+    button.connect_clicked(move |button| {
+        if button.is_sensitive()
+            && let Some(view) = weak.upgrade()
+        {
             present(&view);
         }
     });
@@ -87,6 +104,7 @@ pub(super) fn connect(view: &Rc<View>, button: &gtk::Button) {
 
 struct Picker {
     projects: Vec<Project>,
+    multiple_roots: bool,
     filter: gtk::SearchEntry,
     focused: gtk::CheckButton,
     rows: gtk::ListBox,
@@ -96,7 +114,10 @@ struct Picker {
     next: gtk::Button,
     current: Option<PathBuf>,
     offset: Cell<usize>,
-    visible: RefCell<Vec<usize>>,
+    matches: RefCell<Vec<usize>>,
+    pending: RefCell<Option<glib::SourceId>>,
+    accept_on_ready: Cell<bool>,
+    dialog: glib::WeakRef<gtk::Dialog>,
 }
 
 fn present(view: &Rc<View>) {
@@ -125,7 +146,7 @@ fn present(view: &Rc<View>) {
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let filter = gtk::SearchEntry::builder()
         .hexpand(true)
-        .placeholder_text("搜索项目名、备注或状态…")
+        .placeholder_text("搜索项目名、来源、备注或状态…")
         .build();
     filter.set_widget_name("jwm-knowledge-project-search");
     let focused = gtk::CheckButton::with_label("仅重点项目");
@@ -152,7 +173,13 @@ fn present(view: &Rc<View>) {
     let open = dialog.add_button("打开项目", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Accept);
     let picker = Rc::new(Picker {
-        projects: projects(&view.source_browser.files.borrow()),
+        projects: projects(&view.source_browser),
+        multiple_roots: view
+            .source_browser
+            .scope
+            .borrow()
+            .as_ref()
+            .is_some_and(|scope| scope.roots.len() > 1),
         filter,
         focused,
         rows,
@@ -162,25 +189,53 @@ fn present(view: &Rc<View>) {
         next,
         current: state.source_preferences.scope.project,
         offset: Cell::default(),
-        visible: RefCell::default(),
+        matches: RefCell::default(),
+        pending: RefCell::default(),
+        accept_on_ready: Cell::default(),
+        dialog: dialog.downgrade(),
     });
-    picker.connect(&dialog);
-    picker.render();
+    picker.connect();
+    picker.refilter();
+    let tab = view.displayed.get();
     let weak = Rc::downgrade(view);
     let keep = picker.clone();
     dialog.connect_response(move |dialog, response| {
         let next = match response {
             ALL_PROJECTS => Some(None),
-            gtk::ResponseType::Accept => keep.selected().map(Some),
+            gtk::ResponseType::Accept => {
+                let Some(path) = keep.selected() else { return };
+                Some(Some(path))
+            }
             _ => None,
         };
+        keep.cancel();
         dialog.destroy();
-        if let Some(view) = weak
-            .upgrade()
-            .filter(|view| view.current().and_then(|state| state.space) == Some(space))
+        if let Some(view) = weak.upgrade()
+            && view.displayed.get() == tab
+            && view
+                .current()
+                .is_some_and(|state| state.shows_source_files() && state.space == Some(space))
             && let Some(next) = next
         {
+            if let Some(path) = &next
+                && view
+                    .source_browser
+                    .directories
+                    .borrow()
+                    .projects
+                    .position(path)
+                    .is_none()
+            {
+                view.status.set_text("来源项目已更新，请重新选择。");
+                return;
+            }
             view.change_source_folder(next.clone(), next);
+        }
+    });
+    let weak = Rc::downgrade(&picker);
+    dialog.connect_destroy(move |_| {
+        if let Some(picker) = weak.upgrade() {
+            picker.cancel();
         }
     });
     dialog.present();
@@ -188,80 +243,160 @@ fn present(view: &Rc<View>) {
 }
 
 impl Picker {
-    fn connect(self: &Rc<Self>, dialog: &gtk::Dialog) {
+    fn connect(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.filter.connect_changed(move |_| {
+        self.filter.connect_text_notify(move |_| {
             if let Some(picker) = weak.upgrade() {
-                picker.offset.set(0);
-                picker.render();
+                picker.refilter();
             }
         });
+        let focus = gtk::EventControllerFocus::new();
+        let weak = Rc::downgrade(self);
+        focus.connect_leave(move |_| {
+            if let Some(picker) = weak.upgrade() {
+                picker.accept_on_ready.set(false);
+            }
+        });
+        self.filter.add_controller(focus);
         let weak = Rc::downgrade(self);
         self.focused.connect_toggled(move |_| {
             if let Some(picker) = weak.upgrade() {
-                picker.offset.set(0);
-                picker.render();
+                picker.refilter();
             }
         });
         for (button, back) in [(&self.back, true), (&self.next, false)] {
             let weak = Rc::downgrade(self);
-            button.connect_clicked(move |_| {
-                if let Some(picker) = weak.upgrade() {
+            button.connect_clicked(move |button| {
+                if button.is_sensitive()
+                    && let Some(picker) = weak.upgrade()
+                {
                     let offset = picker.offset.get();
                     picker.offset.set(if back {
                         offset.saturating_sub(PAGE_SIZE)
                     } else {
                         offset + PAGE_SIZE
                     });
-                    picker.render();
+                    picker.render_page();
                 }
             });
         }
         let weak = Rc::downgrade(self);
-        self.rows.connect_row_selected(move |_, row| {
-            if let Some(picker) = weak.upgrade() {
-                picker.open.set_sensitive(row.is_some());
-            }
-        });
-        let weak = dialog.downgrade();
-        self.rows.connect_row_activated(move |_, _| {
-            if let Some(dialog) = weak.upgrade() {
-                dialog.response(gtk::ResponseType::Accept);
-            }
-        });
-        let weak = dialog.downgrade();
-        let picker = Rc::downgrade(self);
-        self.filter.connect_activate(move |_| {
-            if let Some(dialog) = weak.upgrade()
-                && picker
-                    .upgrade()
-                    .is_some_and(|picker| picker.selected().is_some())
+        self.rows.connect_row_selected(move |list, row| {
+            if let Some(picker) = weak.upgrade()
+                && row.is_none_or(|row| current_row_index(list, row).is_some())
             {
+                picker
+                    .open
+                    .set_sensitive(picker.rows.is_sensitive() && row.is_some());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.rows.connect_row_activated(move |list, row| {
+            if let Some(picker) = weak.upgrade()
+                && list.is_sensitive()
+                && current_row_index(list, row).is_some()
+                && let Some(dialog) = picker.dialog.upgrade()
+            {
+                list.select_row(Some(row));
                 dialog.response(gtk::ResponseType::Accept);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.filter.connect_activate(move |_| {
+            if let Some(picker) = weak.upgrade() {
+                if picker.pending.borrow().is_some() {
+                    picker.accept_on_ready.set(true);
+                } else if picker.selected().is_some()
+                    && let Some(dialog) = picker.dialog.upgrade()
+                {
+                    dialog.response(gtk::ResponseType::Accept);
+                }
             }
         });
     }
 
     fn selected(&self) -> Option<PathBuf> {
-        let row = self.rows.selected_row()?;
-        let index = *self.visible.borrow().get(row.index() as usize)?;
+        if !self.rows.is_sensitive() {
+            return None;
+        }
+        let row = usize::try_from(self.rows.selected_row()?.index()).ok()?;
+        let index = *self.matches.borrow().get(self.offset.get() + row)?;
         Some(self.projects[index].path.clone())
     }
 
-    fn render(&self) {
-        clear_rows(&self.rows);
-        let needle = self.filter.text().to_lowercase();
-        let terms = needle
+    fn cancel(&self) {
+        self.accept_on_ready.set(false);
+        if let Some(pending) = self.pending.take() {
+            pending.remove();
+            jwm_content_ui::accessibility::set_busy(&self.rows, false);
+        }
+    }
+
+    fn refilter(self: &Rc<Self>) {
+        self.accept_on_ready.set(false);
+        if let Some(pending) = self.pending.take() {
+            pending.remove();
+        } else {
+            jwm_content_ui::accessibility::set_busy(&self.rows, true);
+            self.rows.set_sensitive(false);
+            self.open.set_sensitive(false);
+            self.back.set_sensitive(false);
+            self.next.set_sensitive(false);
+        }
+        let terms = self
+            .filter
+            .text()
             .split_whitespace()
-            .map(str::to_owned)
+            .map(|term| (term.to_lowercase(), fold_display_query(term)))
             .collect::<Vec<_>>();
-        let matches = self
-            .projects
-            .iter()
-            .enumerate()
-            .filter(|(_, project)| project.matches(&terms, self.focused.is_active()))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
+        let focused = self.focused.is_active();
+        let weak = Rc::downgrade(self);
+        let mut matches = Vec::new();
+        let mut next = 0;
+        // Consecutive edits coalesce before GTK builds any rows. For large
+        // catalogs, yield between groups of projects even while matching.
+        let pending =
+            glib::idle_add_local(move || {
+                let Some(picker) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let end = (next + 512).min(picker.projects.len());
+                matches.extend((next..end).filter(|&i| {
+                    picker.projects[i].matches(&terms, focused, picker.multiple_roots)
+                }));
+                next = end;
+                if next < picker.projects.len() {
+                    return glib::ControlFlow::Continue;
+                }
+                picker.pending.take();
+                let selected = picker
+                    .current
+                    .as_ref()
+                    .and_then(|path| {
+                        matches
+                            .binary_search_by(|&i| picker.projects[i].path.cmp(path))
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                picker.offset.set(selected / PAGE_SIZE * PAGE_SIZE);
+                picker.matches.replace(std::mem::take(&mut matches));
+                picker.render_page();
+                picker.rows.set_sensitive(true);
+                jwm_content_ui::accessibility::set_busy(&picker.rows, false);
+                if picker.accept_on_ready.take()
+                    && picker.selected().is_some()
+                    && let Some(dialog) = picker.dialog.upgrade()
+                {
+                    dialog.response(gtk::ResponseType::Accept);
+                }
+                glib::ControlFlow::Break
+            });
+        self.pending.replace(Some(pending));
+    }
+
+    fn render_page(&self) {
+        clear_rows(&self.rows);
+        let matches = self.matches.borrow();
         let offset = self
             .offset
             .get()
@@ -269,7 +404,6 @@ impl Picker {
         self.offset.set(offset);
         let end = (offset + PAGE_SIZE).min(matches.len());
         let visible = &matches[offset..end];
-        self.visible.replace(visible.to_vec());
         for &index in visible {
             let project = &self.projects[index];
             let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -284,9 +418,21 @@ impl Picker {
                     project.name
                 ))
                 .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
                 .build();
             title.add_css_class("heading");
             row.append(&title);
+            if self.multiple_roots
+                && let Some(root) = project.path.parent()
+            {
+                let source = gtk::Label::builder()
+                    .label(display_path(root))
+                    .xalign(0.0)
+                    .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                    .build();
+                source.add_css_class("dim-label");
+                row.append(&source);
+            }
             let details = format!(
                 "{} 份资料 · {} 份有标记 · {}",
                 project.files,
@@ -333,5 +479,11 @@ impl Picker {
             self.projects.len(),
             offset / PAGE_SIZE + 1
         ));
+    }
+}
+
+impl Drop for Picker {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }

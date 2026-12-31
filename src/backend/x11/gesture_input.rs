@@ -119,14 +119,14 @@ pub(crate) struct GestureEventSource {
 impl GestureEventSource {
     /// A missing XI2.4 server or conflicting grab is a nonfatal feature failure:
     /// the caller should log this error and continue running its normal backend.
-    pub(crate) fn new() -> Result<Self, String> {
+    pub(crate) fn new(host: &crate::application::X11GestureHost) -> Result<Self, String> {
         change_status(|status| {
             *status = RuntimeStatus {
                 state: "connecting".into(),
                 ..RuntimeStatus::default()
             }
         });
-        Self::connect().map_err(|error| {
+        Self::connect(host).map_err(|error| {
             let reason = error.to_string();
             change_status(|status| {
                 status.active = false;
@@ -137,8 +137,8 @@ impl GestureEventSource {
         })
     }
 
-    fn connect() -> GestureResult<Self> {
-        let (conn, screen) = xbar_core::x11_connection::connect(None)?;
+    fn connect(host: &crate::application::X11GestureHost) -> GestureResult<Self> {
+        let (conn, screen) = xbar_core::x11_connection::connect(host.display.as_deref())?;
         let root = conn.setup().roots[screen].root;
         let version = conn.xinput_xi_query_version(2, 4)?.reply()?;
         change_status(|status| {
@@ -177,7 +177,7 @@ impl GestureEventSource {
             }],
         )?
         .check()?;
-        let (mut fallback, fallback_error) = match GestureFallback::new() {
+        let (mut fallback, fallback_error) = match GestureFallback::new(host) {
             Ok(fallback) => (Some(fallback), None),
             Err(error) => (None, Some(error)),
         };

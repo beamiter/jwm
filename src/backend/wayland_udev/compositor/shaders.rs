@@ -1594,7 +1594,7 @@ uniform float u_contrast;
 uniform int   u_invert;
 uniform int   u_grayscale;
 // Magnifier uniforms
-uniform int   u_magnifier_enabled;
+uniform int   u_magnifier_enabled; // 0 off, 1 combined pass, 2 lens only
 uniform vec2  u_magnifier_center;  // normalized [0,1] screen coords
 uniform float u_magnifier_radius;  // radius in physical pixels
 uniform float u_magnifier_zoom;    // zoom factor (e.g. 2.0)
@@ -1615,8 +1615,8 @@ out vec4 frag_color;
 vec3 srgb_inverse(vec3 c) {
     c = clamp(c, 0.0, 1.0);
     vec3 lo = c / 12.92;
-    vec3 hi = pow(max((c + 0.055) / 1.055, 0.0), vec3(2.4));
-    return mix(lo, hi, step(0.04045, c));
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, greaterThanEqual(c, vec3(0.04045)));
 }
 
 void main() {
@@ -1626,9 +1626,16 @@ void main() {
     vec2 sample_uv = uv;
 
     // Magnifier effect
-    if (u_magnifier_enabled == 1) {
+    const float ring_width = 2.0;
+    float ring_mix = 0.0;
+    bool hidden = false;
+    bool lens_only = u_magnifier_enabled == 2;
+    if (u_magnifier_enabled != 0) {
         vec2 diff = uv - u_magnifier_center;
         float dist = length(diff * u_rect.zw);
+        hidden = lens_only && dist >= u_magnifier_radius + ring_width;
+        float ring = abs(dist - u_magnifier_radius);
+        ring_mix = (1.0 - smoothstep(0.0, ring_width, ring)) * 0.8;
         if (dist < u_magnifier_radius) {
             // Zoom into the area around the center
             sample_uv = u_magnifier_center + diff / u_magnifier_zoom;
@@ -1636,6 +1643,13 @@ void main() {
     }
 
     vec4 c = texture(u_texture, sample_uv);
+    // Keep the rim at the same stage whether the scene needs one pass
+    // or a separate lens behind clickable chrome. The following inversion
+    // restores the light rim, and custom colour adjustments still apply.
+    bool accessible = lens_only || u_invert == 1 || u_grayscale == 1 || u_colorblind_mode > 0;
+    if (u_magnifier_enabled != 0 && accessible) {
+        c.rgb = mix(c.rgb, vec3(u_invert == 1 ? 0.2 : 0.8), ring_mix);
+    }
 
     // Colorblind correction (Daltonization) — applied before other color adjustments
     if (u_colorblind_mode > 0) {
@@ -1654,12 +1668,16 @@ void main() {
         vec3 lms = rgb_to_lms * c.rgb;
         vec3 sim_lms = lms;
 
+        // Project in this matrix's own LMS coordinates. For L and M,
+        // n = cross(LMS(white), LMS(blue)); for S use LMS(red) in
+        // place of blue. Solving dot(n, projected) = 0 for the missing
+        // channel preserves the neutral axis, including middle gray.
         if (u_colorblind_mode == 1) { // Deuteranopia
-            sim_lms.y = 0.494207 * lms.x + 1.24827 * lms.z;
+            sim_lms.y = 0.95130920 * lms.x + 0.04866992 * lms.z;
         } else if (u_colorblind_mode == 2) { // Protanopia
-            sim_lms.x = 2.02344 * lms.y - 2.52581 * lms.z;
+            sim_lms.x = 1.05118294 * lms.y - 0.05116099 * lms.z;
         } else if (u_colorblind_mode == 3) { // Tritanopia
-            sim_lms.z = -0.395913 * lms.x + 0.801109 * lms.y;
+            sim_lms.z = -0.86744736 * lms.x + 1.86727089 * lms.y;
         }
 
         vec3 sim_rgb = lms_to_rgb * sim_lms;
@@ -1673,7 +1691,7 @@ void main() {
     }
 
     // Invert
-    if (u_invert == 1) {
+    if (u_invert == 1 && !lens_only) {
         c.rgb = 1.0 - c.rgb;
     }
 
@@ -1726,20 +1744,17 @@ void main() {
         // else: u_tone_mapping_method == 0, no tone curve (linear expansion)
     }
 
-    // Magnifier border ring
-    if (u_magnifier_enabled == 1) {
-        vec2 diff = uv - u_magnifier_center;
-        float dist = length(diff * u_rect.zw);
-        float ring = abs(dist - u_magnifier_radius);
-        float ring_width = 2.0;
-        float ring_alpha = 1.0 - smoothstep(0.0, ring_width, ring);
-        c.rgb = mix(c.rgb, vec3(0.8, 0.8, 0.8), ring_alpha * 0.8);
+    if (u_magnifier_enabled != 0 && !accessible) {
+        c.rgb = mix(c.rgb, vec3(0.8), ring_mix);
     }
 
     if (u_scene_linear != 0) {
         c.rgb = srgb_inverse(c.rgb);
     }
-    frag_color = c;
+    // A linear scene cannot round-trip through the 8-bit copy unchanged.
+    // Blend zero outside the lens instead of discarding fragments in this
+    // shader, which would penalize every ordinary full-screen color pass.
+    frag_color = hidden ? vec4(0.0) : c;
 }
 "#;
 

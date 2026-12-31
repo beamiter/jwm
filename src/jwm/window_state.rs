@@ -938,6 +938,7 @@ impl Jwm {
                 .and_then(|client| client.mon)
             {
                 if fullscreen && self.monitor_has_visible_fullscreen(mon_key) {
+                    self.suspend_scrolling_tile(mon_key, client_key);
                     if let Some(monitor_num) =
                         self.state.monitors.get(mon_key).map(|monitor| monitor.num)
                     {
@@ -1955,7 +1956,13 @@ impl Jwm {
             }
         }
         let relinquish_focus = minimized_window_relinquishes_focus(minimized, was_selected);
-        self.arrange(backend, monitor);
+        if !minimized && let Some(monitor) = monitor {
+            // Center a returning scrolling tile before X11 checks for a
+            // parked window. Do not change selection before that check.
+            self.arrange_monitors_for(backend, &[monitor], Some(client_key));
+        } else {
+            self.arrange(backend, monitor);
+        }
         if minimized
             && let Err(error) = self.verify_x11_minimized_client_parked(backend, client_key)
         {

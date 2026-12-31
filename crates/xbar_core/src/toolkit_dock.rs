@@ -61,6 +61,15 @@ struct DockLayout {
     monitor: crate::MonitorGeometry,
     scale_factor: f64,
     shelf: Rect,
+    /// Invalidated on a hover transition even if both events arrive between frames.
+    rendered: Option<DockSizing>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DockSizing {
+    bar_height: f32,
+    right_padding: f32,
+    minimized_overflow: bool,
 }
 
 /// Immutable identity captured by one rendered minimized-window control.
@@ -136,6 +145,26 @@ impl DockBridge {
             snapshot.wm_sequence.unwrap_or_default(),
             transport_generation,
         ));
+        let scale = sane_scale(scale_factor);
+        let sizing = DockSizing {
+            bar_height,
+            right_padding,
+            minimized_overflow: snapshot.minimized_overflow,
+        };
+        // Transport polls and pointer events often carry an identical scene.
+        // Compare the full list because a title or preview flag can change in
+        // place. Leases, retries and queued clicks run in pending_actions.
+        let windows_changed = self.update_windows(&snapshot.minimized_windows);
+        if !windows_changed
+            && self.state_key == next_key
+            && self.layout.is_some_and(|layout| {
+                Some(layout.monitor) == snapshot.geometry
+                    && layout.scale_factor == scale
+                    && layout.rendered == Some(sizing)
+            })
+        {
+            return;
+        }
         // Unavailability is not evidence that a click is stale: managed
         // transport recovery normally publishes an unavailable frame between
         // the retired and replacement handles. Keep the bounded intent while
@@ -160,13 +189,7 @@ impl DockBridge {
             self.retry_not_before = None;
             self.state_key = next_key;
         }
-        // Pointer frames usually reuse the same window list. Compare the
-        // full projection: a title or preview flag can change in place.
-        if self.windows != snapshot.minimized_windows {
-            self.windows.clone_from(&snapshot.minimized_windows);
-        }
 
-        let scale = sane_scale(scale_factor);
         let logical_width = snapshot
             .geometry
             .map(|geometry| {
@@ -259,6 +282,7 @@ impl DockBridge {
                 monitor,
                 scale_factor: scale,
                 shelf,
+                rendered: Some(sizing),
             });
 
         let scene = dock_scene(shelf, self.edge, &self.visible_tokens, self.hovered);
@@ -277,11 +301,26 @@ impl DockBridge {
         });
     }
 
+    // Updating one preview flag or title should not clone every other
+    // window's strings. The snapshot keeps a bounded, ordered list.
+    fn update_windows(&mut self, windows: &[MinimizedWindow]) -> bool {
+        let mut changed = self.windows.len() != windows.len();
+        self.windows.truncate(windows.len());
+        for (old, new) in self.windows.iter_mut().zip(windows) {
+            if old != new {
+                old.clone_from(new);
+                changed = true;
+            }
+        }
+        self.windows
+            .extend_from_slice(&windows[self.windows.len()..]);
+        changed
+    }
+
     /// Iterates over the minimized windows that fit in the current shelf.
     pub fn visible_windows(&self) -> impl Iterator<Item = &MinimizedWindow> {
-        self.windows
-            .iter()
-            .filter(|window| self.visible_tokens.contains(&window.token))
+        // synchronize always takes a contiguous suffix in projection order.
+        self.windows[self.overflow_count()..].iter()
     }
 
     /// Returns the immutable identity a rendered control must capture.
@@ -313,9 +352,7 @@ impl DockBridge {
         self.overflow_bounds()?;
         let token = self
             .windows
-            .iter()
-            .rev()
-            .find(|window| !self.visible_tokens.contains(&window.token))?
+            .get(self.overflow_count().checked_sub(1)?)?
             .token;
         Some(DockItemBinding {
             wm_session_id,
@@ -539,9 +576,7 @@ impl DockBridge {
         {
             return false;
         }
-        self.hovered = Some(binding.token);
-        self.reporter
-            .set_hover(Some(NodeId::MinimizedWindow(binding.token)), &self.windows);
+        self.set_hover(Some(binding.token));
         true
     }
 
@@ -551,8 +586,7 @@ impl DockBridge {
         if !self.matches(binding) || self.hovered != Some(binding.token) {
             return false;
         }
-        self.hovered = None;
-        self.reporter.set_hover(None, &self.windows);
+        self.set_hover(None);
         true
     }
 
@@ -564,9 +598,19 @@ impl DockBridge {
         {
             return false;
         }
-        self.hovered = None;
-        self.reporter.set_hover(None, &self.windows);
+        self.set_hover(None);
         true
+    }
+
+    fn set_hover(&mut self, hovered: Option<WindowToken>) {
+        if self.hovered != hovered
+            && let Some(layout) = &mut self.layout
+        {
+            layout.rendered = None;
+        }
+        self.hovered = hovered;
+        self.reporter
+            .set_hover(hovered.map(NodeId::MinimizedWindow), &self.windows);
     }
 
     /// Restore carries the exact visual rectangle seen by the user, while
@@ -599,8 +643,7 @@ impl DockBridge {
         let Some(action) = self.restore_action(binding) else {
             return false;
         };
-        self.hovered = None;
-        self.reporter.set_hover(None, &self.windows);
+        self.set_hover(None);
         self.pending_restore = Some(action);
         self.retry_not_before = None;
         true
@@ -877,16 +920,17 @@ fn dock_scene(
     let mut scene = Scene {
         viewport: Size::new(shelf.right().max(1.0), shelf.bottom().max(1.0)),
         clip: Rect::new(0.0, 0.0, shelf.right().max(1.0), shelf.bottom().max(1.0)),
-        nodes: vec![SceneNode::RoundedRect {
-            id: NodeId::DockShelf,
-            bounds: shelf,
-            radius: 0.0,
-            fill: Rgba::new(0.0, 0.0, 0.0, 0.0),
-            stroke: None,
-            state: VisualState::default(),
-        }],
+        nodes: Vec::with_capacity(tokens.len() + 1),
         hits: Vec::with_capacity(tokens.len()),
     };
+    scene.nodes.push(SceneNode::RoundedRect {
+        id: NodeId::DockShelf,
+        bounds: shelf,
+        radius: 0.0,
+        fill: Rgba::new(0.0, 0.0, 0.0, 0.0),
+        stroke: None,
+        state: VisualState::default(),
+    });
     for (index, token) in tokens.iter().copied().enumerate() {
         let Some(slot) = dock_item_slot_rect(shelf, edge, index) else {
             continue;
@@ -1004,17 +1048,82 @@ mod tests {
         let binding = bridge.item_binding(WindowToken(7)).unwrap();
         assert!(bridge.enter(binding));
         bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        let static_cards = bridge.reporter.desired_geometry().as_ptr();
+        let hover_cards = bridge.reporter.interactive_geometry().as_ptr();
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        assert_eq!(bridge.reporter.desired_geometry().as_ptr(), static_cards);
+        assert_eq!(bridge.reporter.interactive_geometry().as_ptr(), hover_cards);
         assert_eq!(
             bridge.visible_windows().next().unwrap().title.as_ptr(),
             title
         );
         assert_eq!(bridge.visible_tokens.as_ptr(), slots);
         assert!(bridge.leave(binding));
+        let mut neighbour = model.minimized_windows[0].clone();
+        neighbour.token = WindowToken(8);
+        model.minimized_windows.push(neighbour);
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        assert_eq!(
+            bridge.visible_windows().next().unwrap().title.as_ptr(),
+            title
+        );
+        let neighbour_title = bridge.visible_windows().last().unwrap().title.as_ptr();
         model.minimized_windows[0].title = "新标题".into();
         model.minimized_windows[0].flags = 0;
         bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
         assert_eq!(bridge.visible_windows().next().unwrap().title, "新标题");
+        assert_eq!(
+            bridge.visible_windows().last().unwrap().title.as_ptr(),
+            neighbour_title
+        );
         assert!(!bridge.enter(binding));
+    }
+
+    #[test]
+    fn reentering_before_the_next_frame_rearms_the_same_preview() {
+        let mut bridge = DockBridge::new();
+        let model = snapshot(11);
+        let now = Instant::now();
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        let binding = bridge.item_binding(WindowToken(7)).unwrap();
+        assert!(bridge.enter(binding));
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        for action in bridge.pending_actions(now) {
+            bridge.acknowledge(action, now);
+        }
+        assert_eq!(bridge.reporter.acknowledged_preview(), Some(binding.token));
+        assert!(bridge.leave(binding));
+        for action in bridge.pending_actions(now) {
+            bridge.acknowledge(action, now);
+        }
+        assert_eq!(bridge.reporter.acknowledged_preview(), None);
+        // The rendered hover token is unchanged, but the intervening leave
+        // retired its geometry and the new enter is waiting for a scene.
+        assert!(bridge.enter(binding));
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        assert!(bridge.pending_actions(now).iter().any(|action| matches!(
+            action,
+            UserAction::PreviewWindow { visible: true, geometry, .. } if !geometry.is_empty()
+        )));
+    }
+
+    #[test]
+    fn repeated_projection_tracks_padding_overflow_and_origin_changes() {
+        let mut bridge = DockBridge::new();
+        let mut model = snapshot(11);
+        bridge.synchronize(&model, 1, 1.0, 40.0, 6.0);
+        let previous = bridge.shelf_bounds().unwrap();
+        bridge.synchronize(&model, 1, 1.0, 40.0, 18.0);
+        assert_eq!(bridge.shelf_bounds().unwrap().x, previous.x - 12.0);
+        model.minimized_overflow = true;
+        bridge.synchronize(&model, 1, 1.0, 40.0, 18.0);
+        assert!(bridge.overflow_bounds().is_some());
+        assert_eq!(bridge.overflow_binding(), None);
+        let token = WindowToken(7);
+        let before = bridge.reporter.geometry_for(token);
+        model.geometry.as_mut().unwrap().x += 100;
+        bridge.synchronize(&model, 1, 1.0, 40.0, 18.0);
+        assert_eq!(bridge.reporter.geometry_for(token).x, before.x + 100);
     }
 
     #[test]

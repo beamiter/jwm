@@ -1,6 +1,13 @@
 use crate::preview_race::{self as race, Event, RequestCause, record};
 use crate::selection::PrimarySelectionExt;
+use crate::text_find::character_ranges as find_text_matches;
+#[cfg(all(test, target_os = "linux"))]
+mod find_acceptance;
+#[cfg(test)]
+mod format_tests;
+mod formats;
 mod images;
+pub(crate) use formats::{RenderedMarkdown, automatic_wrap, format_delimited_table, format_json};
 pub(crate) use images::format as image_format;
 
 use super::{Browser, Shared, row_model::FileRowModel, tabs::TabId, wake::Completion};
@@ -391,40 +398,6 @@ fn archive_listing_filtered(archive: &ArchivePreview, query: &str) -> (String, u
     (lines.join("\n"), matched)
 }
 
-fn find_text_matches(text: &str, query: &str) -> Vec<(i32, i32)> {
-    let needle: Vec<char> = query.to_lowercase().chars().collect();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let mut folded: Vec<(char, i32)> = Vec::with_capacity(text.len());
-    for (index, ch) in text.chars().enumerate() {
-        let offset = index as i32;
-        for lower in ch.to_lowercase() {
-            folded.push((lower, offset));
-        }
-    }
-    if folded.len() < needle.len() {
-        return Vec::new();
-    }
-    let mut matches = Vec::new();
-    let mut i = 0;
-    while i + needle.len() <= folded.len() {
-        if needle
-            .iter()
-            .enumerate()
-            .all(|(j, &want)| folded[i + j].0 == want)
-        {
-            let start = folded[i].1;
-            let end = folded[i + needle.len() - 1].1 + 1;
-            matches.push((start, end));
-            i += needle.len();
-        } else {
-            i += 1;
-        }
-    }
-    matches
-}
-
 fn rotate_rgba(width: u32, height: u32, src: &[u8], turns: u8) -> (u32, u32, Vec<u8>) {
     let turns = turns % 4;
     let w = width as usize;
@@ -473,112 +446,6 @@ fn wave_peaks(wave: &WavePreview) -> String {
         .collect()
 }
 
-fn parse_delimited_row(line: &str, delimiter: char) -> Vec<String> {
-    let mut cells = Vec::new();
-    let mut current = String::new();
-    let mut chars = line.chars().peekable();
-    let mut quoted = false;
-    while let Some(ch) = chars.next() {
-        if quoted {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    current.push('"');
-                } else {
-                    quoted = false;
-                }
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '"' && current.is_empty() {
-            quoted = true;
-        } else if ch == delimiter {
-            cells.push(std::mem::take(&mut current));
-        } else {
-            current.push(ch);
-        }
-    }
-    cells.push(current);
-    cells
-}
-
-pub(crate) fn format_delimited_table(text: &str, delimiter: char) -> Option<String> {
-    const MAX_ROWS: usize = 200;
-    const MAX_COLS: usize = 24;
-    const MAX_CELL_CHARS: usize = 32;
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .take(MAX_ROWS + 1)
-        .collect();
-    if lines.len() < 2 {
-        return None;
-    }
-    let truncated_rows = lines.len() > MAX_ROWS;
-    let rows: Vec<Vec<String>> = lines
-        .iter()
-        .take(MAX_ROWS)
-        .map(|line| {
-            parse_delimited_row(line, delimiter)
-                .into_iter()
-                .take(MAX_COLS)
-                .map(|cell| {
-                    let trimmed = cell.trim();
-                    if trimmed.chars().count() > MAX_CELL_CHARS {
-                        let mut short: String = trimmed.chars().take(MAX_CELL_CHARS - 1).collect();
-                        short.push('…');
-                        short
-                    } else {
-                        trimmed.to_string()
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if col_count < 2 {
-        return None;
-    }
-    let mut widths = vec![1usize; col_count];
-    for row in &rows {
-        for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count());
-        }
-    }
-    let mut out = String::new();
-    for (r_idx, row) in rows.iter().enumerate() {
-        for (c_idx, width) in widths.iter().enumerate() {
-            if c_idx > 0 {
-                out.push_str(" │ ");
-            }
-            let val = row.get(c_idx).map_or("", String::as_str);
-            out.push_str(val);
-            let pad = width.saturating_sub(val.chars().count());
-            for _ in 0..pad {
-                out.push(' ');
-            }
-        }
-        out.push('\n');
-        if r_idx == 0 {
-            for (c_idx, width) in widths.iter().enumerate() {
-                if c_idx > 0 {
-                    out.push_str("─┼─");
-                }
-                for _ in 0..*width {
-                    out.push('─');
-                }
-            }
-            out.push('\n');
-        }
-    }
-    if truncated_rows {
-        out.push_str(&format!(
-            "\n…（仅表格化展示前 {MAX_ROWS} 行，点击「查看源码」查看完整文本）\n"
-        ));
-    }
-    Some(out)
-}
-
 fn with_line_numbers(text: &str) -> String {
     use std::fmt::Write;
     let total = text.lines().count().max(1);
@@ -592,7 +459,7 @@ fn with_line_numbers(text: &str) -> String {
 
 struct PreviewBody {
     source: TextPreview,
-    rendered: Option<String>,
+    rendered: Option<RenderedMarkdown>,
     pretty_json: Option<String>,
     table_text: Option<String>,
     markdown: bool,
@@ -604,19 +471,13 @@ impl PreviewBody {
             ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
         });
         let rendered = markdown
-            .then(|| jwm_markdown::pango_markup(&source.text, jwm_file_core::TEXT_PREVIEW_LIMIT))
-            .flatten()
-            .filter(|markup| gtk::pango::parse_markup(markup, '\0').is_ok());
+            .then(|| RenderedMarkdown::prepare(&source.text, jwm_file_core::TEXT_PREVIEW_LIMIT))
+            .flatten();
         let is_json = name
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
         let pretty_json = (is_json && !source.truncated)
-            .then(|| {
-                serde_json::from_str::<serde_json::Value>(&source.text)
-                    .ok()
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                    .filter(|pretty| pretty != &source.text)
-            })
+            .then(|| format_json(&source.text))
             .flatten();
         let delimiter = name.extension().and_then(|ext| {
             if ext.eq_ignore_ascii_case("csv") {
@@ -627,7 +488,9 @@ impl PreviewBody {
                 None
             }
         });
-        let table_text = delimiter.and_then(|d| format_delimited_table(&source.text, d));
+        let table_text = delimiter.and_then(|d| {
+            format_delimited_table(&source.text, d, Some("，点击「查看源码」查看原始文本"))
+        });
         Self {
             source,
             rendered,
@@ -699,29 +562,45 @@ struct StoredRaster {
     bytes: glib::Bytes,
 }
 
-#[derive(Clone)]
 struct PreviewFind {
     revealer: glib::WeakRef<gtk::Revealer>,
     entry: glib::WeakRef<gtk::SearchEntry>,
     count: glib::WeakRef<gtk::Label>,
-    matches: Rc<RefCell<Vec<(i32, i32)>>>,
-    current: Rc<Cell<Option<usize>>>,
+    toggle: glib::WeakRef<gtk::Button>,
+    text: glib::WeakRef<gtk::TextView>,
+    matches: RefCell<Vec<(i32, i32)>>,
+    current: Cell<Option<usize>>,
+    pending: Cell<bool>,
+}
+
+/// A new query can retire a find result, but must not clear a selection the
+/// reader subsequently made for copying or for an excerpt.
+pub(crate) fn clear_match_selection(buffer: &gtk::TextBuffer, old: Option<(i32, i32)>) {
+    if let Some(old) = old
+        && let Some((start, end)) = buffer.selection_bounds()
+        && (start.offset(), end.offset()) == old
+    {
+        buffer.place_cursor(&start);
+    }
 }
 
 impl PreviewFind {
     fn reset(&self) {
-        self.matches.borrow_mut().clear();
-        self.current.set(None);
+        if let Some(revealer) = self.revealer.upgrade() {
+            revealer.set_reveal_child(false);
+        }
         if let Some(entry) = self.entry.upgrade()
             && !entry.text().is_empty()
         {
             entry.set_text("");
         }
-        if let Some(count) = self.count.upgrade() {
-            count.set_text("");
-        }
-        if let Some(revealer) = self.revealer.upgrade() {
-            revealer.set_reveal_child(false);
+        self.invalidate(false);
+    }
+
+    fn close(&self) {
+        self.reset();
+        if let Some(toggle) = self.toggle.upgrade() {
+            toggle.grab_focus();
         }
     }
 
@@ -729,10 +608,6 @@ impl PreviewFind {
         self.revealer
             .upgrade()
             .is_some_and(|revealer| revealer.reveals_child())
-    }
-
-    fn has_focus(&self) -> bool {
-        self.entry.upgrade().is_some_and(|entry| entry.has_focus())
     }
 
     fn open(&self) {
@@ -745,19 +620,37 @@ impl PreviewFind {
         }
     }
 
-    fn run(&self, text: &gtk::TextView, query: &str) {
+    // GtkSearchEntry delays search-changed. Retire the old answer on the
+    // immediate changed signal, leaving any manual selection untouched.
+    fn invalidate(&self, pending: bool) {
+        self.pending.set(pending);
+        let old = self
+            .current
+            .take()
+            .and_then(|i| self.matches.borrow().get(i).copied());
+        self.matches.borrow_mut().clear();
+        if let Some(count) = self.count.upgrade() {
+            count.set_text("");
+        }
+        if let Some(text) = self.text.upgrade() {
+            clear_match_selection(&text.buffer(), old);
+        }
+    }
+
+    fn run(&self, forward: bool) {
+        self.pending.set(false);
+        let Some(entry) = self.entry.upgrade().filter(|_| self.is_open()) else {
+            return;
+        };
+        let query = entry.text();
+        let Some(text) = self.text.upgrade().filter(|_| !query.is_empty()) else {
+            return;
+        };
         let buffer = text.buffer();
         let all = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-        let found = find_text_matches(all.as_str(), query);
+        let found = find_text_matches(all.as_str(), query.as_str());
         let total = found.len();
-        *self.matches.borrow_mut() = found;
-        if query.is_empty() {
-            self.current.set(None);
-            if let Some(count) = self.count.upgrade() {
-                count.set_text("");
-            }
-            return;
-        }
+        self.matches.replace(found);
         if total == 0 {
             self.current.set(None);
             if let Some(count) = self.count.upgrade() {
@@ -765,38 +658,45 @@ impl PreviewFind {
             }
             return;
         }
-        self.current.set(Some(0));
-        self.select_current(text);
+        self.select(if forward { 0 } else { total - 1 });
     }
 
-    fn step(&self, text: &gtk::TextView, forward: bool) {
+    fn step(&self, forward: bool) {
+        // Activation before the timeout starts at the nearest end of the
+        // new results. A later timeout must not jump back to the first hit.
+        if self.pending.get() {
+            self.run(forward);
+            return;
+        }
         let total = self.matches.borrow().len();
-        if total == 0 {
-            return;
+        if let Some(index) = self.current.get() {
+            self.select(if forward {
+                (index + 1) % total
+            } else {
+                (index + total - 1) % total
+            });
         }
-        let next = match self.current.get() {
-            Some(idx) if forward => (idx + 1) % total,
-            Some(idx) => (idx + total - 1) % total,
-            None => 0,
-        };
-        self.current.set(Some(next));
-        self.select_current(text);
     }
 
-    fn select_current(&self, text: &gtk::TextView) {
-        let matches = self.matches.borrow();
-        let Some(index) = self.current.get().filter(|&i| i < matches.len()) else {
+    fn select(&self, index: usize) {
+        let Some(text) = self.text.upgrade() else {
             return;
         };
-        let (start, end) = matches[index];
+        let (start, end) = self.matches.borrow()[index];
+        self.current.set(Some(index));
         let buffer = text.buffer();
-        let mut s = buffer.iter_at_offset(start);
-        let e = buffer.iter_at_offset(end);
-        buffer.select_range(&s, &e);
-        text.scroll_to_iter(&mut s, 0.15, false, 0.0, 0.5);
-        if let Some(count) = self.count.upgrade() {
-            count.set_text(&format!("{}/{}", index + 1, matches.len()));
+        buffer.select_range(&buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+        // Selection notifications can synchronously clear or change the query.
+        if self.current.get() != Some(index)
+            || self.matches.borrow().get(index) != Some(&(start, end))
+        {
+            return;
         }
+        if let Some(count) = self.count.upgrade() {
+            let total = self.matches.borrow().len();
+            count.set_text(&format!("{}/{}", index + 1, total));
+        }
+        text.scroll_to_iter(&mut buffer.iter_at_offset(start), 0.15, false, 0.0, 0.5);
     }
 }
 
@@ -813,10 +713,11 @@ struct View {
     wrap_toggle: glib::WeakRef<gtk::ToggleButton>,
     line_numbers_toggle: glib::WeakRef<gtk::ToggleButton>,
     find_toggle: glib::WeakRef<gtk::Button>,
-    find: PreviewFind,
+    find: Rc<PreviewFind>,
     archive_filter_bar: glib::WeakRef<gtk::Box>,
     archive_filter: glib::WeakRef<gtk::SearchEntry>,
     archive: Rc<RefCell<Option<ArchivePreview>>>,
+    content: glib::WeakRef<gtk::Box>,
     notice: glib::WeakRef<gtk::Label>,
     text: glib::WeakRef<gtk::TextView>,
     text_scroll: glib::WeakRef<gtk::ScrolledWindow>,
@@ -996,6 +897,12 @@ impl ImageView {
 }
 
 impl View {
+    fn set_busy(&self, busy: bool) {
+        if let Some(content) = self.content.upgrade() {
+            jwm_content_ui::accessibility::set_busy(&content, busy);
+        }
+    }
+
     fn paint_body(&self, show_source: bool) {
         let body = self.body.borrow();
         let (Some(body), Some(notice), Some(text)) =
@@ -1003,34 +910,46 @@ impl View {
         else {
             return;
         };
-        let markup = body.rendered.as_deref().filter(|_| !show_source);
+        let rendered = body.rendered.as_ref().filter(|_| !show_source);
+        let table = body.table_text.as_deref().filter(|_| !show_source);
+        let pretty = body.pretty_json.as_deref().filter(|_| !show_source);
+        let display = table.or(pretty).unwrap_or(&body.source.text);
         let buffer = text.buffer();
-        text.set_monospace(markup.is_none());
-        notice.set_text(body.label(show_source));
-        let show_lines = self
-            .line_numbers_toggle
+        text.set_monospace(rendered.is_none());
+        if self
+            .wrap_toggle
             .upgrade()
-            .is_some_and(|btn| btn.is_active());
-        if let Some(markup) = markup {
-            buffer.set_text("");
-            buffer.insert_markup(&mut buffer.start_iter(), markup);
-        } else if let Some(table) = body.table_text.as_deref().filter(|_| !show_source) {
-            buffer.set_text(table);
-        } else if let Some(pretty) = body.pretty_json.as_deref().filter(|_| !show_source) {
-            if show_lines {
-                buffer.set_text(&with_line_numbers(pretty));
-            } else {
-                buffer.set_text(pretty);
-            }
-        } else if show_lines {
-            buffer.set_text(&with_line_numbers(&body.source.text));
-        } else {
-            buffer.set_text(&body.source.text);
-        }
-        if self.find.is_open()
-            && let Some(entry) = self.find.entry.upgrade()
+            .is_some_and(|btn| btn.is_active())
         {
-            self.find.run(&text, entry.text().as_str());
+            text.set_wrap_mode(rendered.map_or_else(|| automatic_wrap(display), |doc| doc.wrap));
+        }
+        notice.set_text(body.label(show_source));
+        // Rendered Markdown and tables don't have a one-to-one relationship
+        // with source lines. Keep the user's choice for the source view.
+        let show_lines = self.line_numbers_toggle.upgrade().is_some_and(|btn| {
+            let available = rendered.is_none() && table.is_none();
+            let help = if !available {
+                "查看源码后可显示行号"
+            } else if pretty.is_some() {
+                "显示或隐藏格式化后的行号"
+            } else {
+                "显示或隐藏文本行号"
+            };
+            btn.set_sensitive(available);
+            btn.set_tooltip_text(Some(help));
+            crate::browser_chrome::accessible_text(&btn, "行号", Some(help));
+            available && btn.is_active()
+        });
+        if let Some(rendered) = rendered {
+            buffer.set_text("");
+            buffer.insert_markup(&mut buffer.start_iter(), &rendered.markup);
+        } else if show_lines {
+            buffer.set_text(&with_line_numbers(display));
+        } else {
+            buffer.set_text(display);
+        }
+        if self.find.is_open() {
+            self.find.run(true);
         }
     }
 
@@ -1117,7 +1036,7 @@ impl PreviewState {
             trace.mark("closed");
         }
         self.paint_trace.take();
-        self.current.take();
+        let previous = self.current.take();
         self.cursor.take();
         self.generation.clear();
         self.pending.take();
@@ -1128,6 +1047,9 @@ impl PreviewState {
         }
         if let Some(cancel) = self.running.borrow().as_ref() {
             cancel.cancel();
+        }
+        if let Some(view) = previous {
+            view.set_busy(false);
         }
     }
 
@@ -1322,6 +1244,10 @@ impl PreviewState {
             fit_wait_logged: Cell::new(false),
             fit_notice_logged: Cell::new(false),
         }));
+        let view = self.current.borrow().clone();
+        if let Some(view) = view {
+            view.set_busy(true);
+        }
         self.start_pending();
     }
 
@@ -1627,6 +1553,7 @@ impl PreviewState {
             return;
         };
         let Some(notice) = view.notice.upgrade() else {
+            view.set_busy(false);
             return;
         };
         match result {
@@ -1782,6 +1709,10 @@ impl PreviewState {
                 trace.mark("error");
             }
         }
+        // A widget callback may already have requested the next file.
+        if self.generation.accepts(trace.id) {
+            view.set_busy(false);
+        }
     }
 
     fn observe_paint(self: &Rc<Self>, view: &View, trace: Trace) {
@@ -1824,11 +1755,10 @@ impl PreviewState {
     fn build_view(self: &Rc<Self>, parent: &gtk::ApplicationWindow) -> (View, gtk::Window) {
         let window = gtk::Window::builder()
             .title("JWM Files · Preview")
-            .transient_for(parent)
-            .destroy_with_parent(true)
             .default_width(720)
             .default_height(480)
             .build();
+        jwm_content_ui::forms::bind_transient_window(&window, parent);
         crate::browser_chrome::style(&window);
         window.add_css_class("jwm-preview-window");
         window.set_application(parent.application().as_ref());
@@ -1890,7 +1820,6 @@ impl PreviewState {
         let line_numbers_toggle = gtk::ToggleButton::with_label("行号");
         line_numbers_toggle.set_widget_name("jwm-files-preview-lines");
         line_numbers_toggle.set_active(false);
-        line_numbers_toggle.set_tooltip_text(Some("显示或隐藏代码/文本行号"));
         line_numbers_toggle.set_visible(false);
         bar.append(&line_numbers_toggle);
         let find_toggle = gtk::Button::from_icon_name("edit-find-symbolic");
@@ -1978,21 +1907,34 @@ impl PreviewState {
         find_entry.set_widget_name("jwm-files-preview-find-entry");
         find_entry.set_placeholder_text(Some("在预览中查找…"));
         find_entry.set_hexpand(true);
-        let find_count = gtk::Label::new(None);
+        crate::browser_chrome::accessible_text(
+            &find_entry,
+            "在预览中查找",
+            Some("Enter 查找下一处，Shift+Enter 查找上一处，Esc 关闭查找"),
+        );
+        let find_count = gtk::Label::builder()
+            .accessible_role(gtk::AccessibleRole::Status)
+            .build();
         find_count.set_widget_name("jwm-files-preview-find-count");
         find_count.add_css_class("dim-label");
         find_count.add_css_class("jwm-numeric");
         let find_nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         find_nav.add_css_class("linked");
         let find_prev = gtk::Button::from_icon_name("go-up-symbolic");
+        find_prev.set_widget_name("jwm-files-preview-find-previous");
         find_prev.set_tooltip_text(Some("上一个匹配（Shift+Enter）"));
+        crate::browser_chrome::accessible_text(&find_prev, "上一个匹配", Some("Shift+Enter"));
         let find_next = gtk::Button::from_icon_name("go-down-symbolic");
+        find_next.set_widget_name("jwm-files-preview-find-next");
         find_next.set_tooltip_text(Some("下一个匹配（Enter）"));
+        crate::browser_chrome::accessible_text(&find_next, "下一个匹配", Some("Enter"));
         find_nav.append(&find_prev);
         find_nav.append(&find_next);
         let find_close = gtk::Button::from_icon_name("window-close-symbolic");
+        find_close.set_widget_name("jwm-files-preview-find-close");
         find_close.add_css_class("flat");
         find_close.set_tooltip_text(Some("关闭查找（Esc）"));
+        crate::browser_chrome::accessible_text(&find_close, "关闭查找", Some("Esc"));
         find_bar.append(&find_entry);
         find_bar.append(&find_count);
         find_bar.append(&find_nav);
@@ -2007,6 +1949,11 @@ impl PreviewState {
         archive_filter.set_widget_name("jwm-files-preview-archive-filter");
         archive_filter.set_placeholder_text(Some("筛选归档条目（按路径名）…"));
         archive_filter.set_hexpand(true);
+        crate::browser_chrome::accessible_text(
+            &archive_filter,
+            "筛选归档条目",
+            Some("按路径名筛选，Esc 清空筛选条件"),
+        );
         archive_filter_bar.append(&archive_filter);
         layout.append(&archive_filter_bar);
 
@@ -2024,6 +1971,7 @@ impl PreviewState {
             .child(&text)
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_widget_name("jwm-files-preview-content");
         content.append(&scroll);
         let image_fit = gtk::Picture::builder()
             .can_shrink(true)
@@ -2086,6 +2034,10 @@ impl PreviewState {
         layout.append(&overlay);
         window.set_child(Some(&layout));
         let cookie = race::window_cookie();
+        window.connect_unrealize({
+            let state = self.clone();
+            move |window| state.cancel_window(window)
+        });
         window.connect_destroy({
             let state = self.clone();
             move |window| {
@@ -2106,22 +2058,9 @@ impl PreviewState {
             }
         });
         let keys = gtk::EventControllerKey::new();
+        keys.set_name(Some("jwm-files-preview-shortcuts"));
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = window.downgrade();
-        let choices = [
-            source_toggle.upcast_ref::<gtk::Widget>().downgrade(),
-            wrap_toggle.upcast_ref::<gtk::Widget>().downgrade(),
-            line_numbers_toggle.upcast_ref::<gtk::Widget>().downgrade(),
-            find_toggle.upcast_ref::<gtk::Widget>().downgrade(),
-            copy_text.upcast_ref::<gtk::Widget>().downgrade(),
-            rotate_left.upcast_ref::<gtk::Widget>().downgrade(),
-            rotate_right.upcast_ref::<gtk::Widget>().downgrade(),
-            image_size.upcast_ref::<gtk::Widget>().downgrade(),
-            previous.upcast_ref::<gtk::Widget>().downgrade(),
-            next.upcast_ref::<gtk::Widget>().downgrade(),
-            extract.upcast_ref::<gtk::Widget>().downgrade(),
-            open_button.upcast_ref::<gtk::Widget>().downgrade(),
-        ];
         let view = View {
             window_cookie: cookie,
             window: window.downgrade(),
@@ -2134,16 +2073,20 @@ impl PreviewState {
             wrap_toggle: wrap_toggle.downgrade(),
             line_numbers_toggle: line_numbers_toggle.downgrade(),
             find_toggle: find_toggle.downgrade(),
-            find: PreviewFind {
+            find: Rc::new(PreviewFind {
                 revealer: find_revealer.downgrade(),
                 entry: find_entry.downgrade(),
                 count: find_count.downgrade(),
-                matches: Rc::default(),
-                current: Rc::default(),
-            },
+                toggle: find_toggle.downgrade(),
+                text: text.downgrade(),
+                matches: RefCell::default(),
+                current: Cell::default(),
+                pending: Cell::default(),
+            }),
             archive_filter_bar: archive_filter_bar.downgrade(),
             archive_filter: archive_filter.downgrade(),
             archive: Rc::default(),
+            content: content.downgrade(),
             notice: notice.downgrade(),
             text: text.downgrade(),
             text_scroll: scroll.downgrade(),
@@ -2168,7 +2111,12 @@ impl PreviewState {
             move |toggle| {
                 if let Some(text) = text.upgrade() {
                     text.set_wrap_mode(if toggle.is_active() {
-                        gtk::WrapMode::WordChar
+                        let buffer = text.buffer();
+                        automatic_wrap(&buffer.text(
+                            &buffer.start_iter(),
+                            &buffer.end_iter(),
+                            false,
+                        ))
                     } else {
                         gtk::WrapMode::None
                     });
@@ -2212,7 +2160,7 @@ impl PreviewState {
             let find = view.find.clone();
             move |_| {
                 if find.is_open() {
-                    find.reset();
+                    find.close();
                 } else {
                     find.open();
                 }
@@ -2220,34 +2168,42 @@ impl PreviewState {
         });
         find_close.connect_clicked({
             let find = view.find.clone();
-            move |_| find.reset()
+            move |_| find.close()
+        });
+        find_entry.connect_changed({
+            let find = view.find.clone();
+            move |entry| find.invalidate(!entry.text().is_empty() && find.is_open())
         });
         find_entry.connect_search_changed({
-            let (find, text) = (view.find.clone(), text.downgrade());
-            move |entry| {
-                if let Some(text) = text.upgrade() {
-                    find.run(&text, entry.text().as_str());
+            let find = view.find.clone();
+            move |_| {
+                if find.pending.get() {
+                    find.run(true);
                 }
             }
         });
         find_entry.connect_activate({
-            let (find, text) = (view.find.clone(), text.downgrade());
-            move |_| {
-                if let Some(text) = text.upgrade() {
-                    find.step(&text, true);
-                }
-            }
+            let find = view.find.clone();
+            move |_| find.step(true)
+        });
+        find_entry.connect_next_match({
+            let find = view.find.clone();
+            move |_| find.step(true)
+        });
+        find_entry.connect_previous_match({
+            let find = view.find.clone();
+            move |_| find.step(false)
         });
         {
             let find_keys = gtk::EventControllerKey::new();
-            let (find, text) = (view.find.clone(), text.downgrade());
+            find_keys.set_name(Some("jwm-files-preview-find-shortcuts"));
+            find_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let find = view.find.clone();
             find_keys.connect_key_pressed(move |_, key, _, modifiers| {
                 if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
                     && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK)
                 {
-                    if let Some(text) = text.upgrade() {
-                        find.step(&text, false);
-                    }
+                    find.step(false);
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -2255,12 +2211,8 @@ impl PreviewState {
             find_entry.add_controller(find_keys);
         }
         for (button, forward) in [(&find_prev, false), (&find_next, true)] {
-            let (find, text) = (view.find.clone(), text.downgrade());
-            button.connect_clicked(move |_| {
-                if let Some(text) = text.upgrade() {
-                    find.step(&text, forward);
-                }
-            });
+            let find = view.find.clone();
+            button.connect_clicked(move |_| find.step(forward));
         }
         archive_filter.connect_search_changed({
             let view = view.clone();
@@ -2269,7 +2221,6 @@ impl PreviewState {
 
         let zoomed = image_size.downgrade();
         let find_for_keys = view.find.clone();
-        let find_toggle_for_keys = find_toggle.downgrade();
         let archive_filter_for_keys = archive_filter.downgrade();
         let preview = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, code, modifiers| {
@@ -2286,7 +2237,8 @@ impl PreviewState {
                     gtk::gdk::ModifierType::ALT_MASK | gtk::gdk::ModifierType::SUPER_MASK,
                 )
             {
-                if find_toggle_for_keys
+                if find_for_keys
+                    .toggle
                     .upgrade()
                     .is_some_and(|button| button.is_visible())
                 {
@@ -2302,17 +2254,24 @@ impl PreviewState {
                     return glib::Propagation::Stop;
                 }
             }
-            let editing_search = find_for_keys.has_focus()
-                || archive_filter_for_keys
-                    .upgrade()
-                    .is_some_and(|entry| entry.has_focus());
+            // GtkSearchEntry delegates focus to an internal GtkText. Check the
+            // focused widget and its ancestors, including all find buttons.
+            let focus = weak
+                .upgrade()
+                .and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+            let focused = |kind| {
+                focus.as_ref().is_some_and(|widget| {
+                    widget.type_().is_a(kind) || widget.ancestor(kind).is_some()
+                })
+            };
+            let editing_search = focused(gtk::SearchEntry::static_type());
             if key == gtk::gdk::Key::Escape
                 && !modifiers.intersects(
                     gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK,
                 )
             {
                 if find_for_keys.is_open() {
-                    find_for_keys.reset();
+                    find_for_keys.close();
                     return glib::Propagation::Stop;
                 }
                 if let Some(filter) = archive_filter_for_keys
@@ -2344,11 +2303,7 @@ impl PreviewState {
                 }
                 return glib::Propagation::Stop;
             }
-            let focused_control = editing_search
-                || choices
-                    .iter()
-                    .filter_map(glib::WeakRef::upgrade)
-                    .any(|button| button.is_mapped() && button.has_focus());
+            let focused_control = editing_search || focused(gtk::Button::static_type());
             // Let GTK activate the focused control instead of closing the preview.
             let dismiss =
                 key == gtk::gdk::Key::Escape || (key == gtk::gdk::Key::space && !focused_control);
@@ -2378,7 +2333,9 @@ impl PreviewState {
                 view.paint_body(raw);
             }
         });
-        self.current.replace(Some(view.clone()));
+        if let Some(previous) = self.current.replace(Some(view.clone())) {
+            previous.set_busy(false);
+        }
         (view, window)
     }
 }
@@ -2493,6 +2450,7 @@ mod tests {
     #[test]
     #[ignore = "requires a private GTK display; run in its own process"]
     fn native_preview_cannot_publish_old_tab_after_switch() {
+        use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
         use std::{
             fs,
             time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -2517,7 +2475,8 @@ mod tests {
         let _cleanup = Cleanup(root.clone());
         let alpha = root.join("alpha");
         let beta = root.join("beta");
-        for (path, body) in [(&alpha, "ALPHA-ONLY"), (&beta, "BETA-ONLY")] {
+        let long = "ALPHA-ONLY".to_owned() + &"预览".repeat(21_840);
+        for (path, body) in [(&alpha, long.as_str()), (&beta, "BETA-ONLY")] {
             fs::create_dir(path).unwrap();
             fs::write(path.join("same.txt"), body).unwrap();
         }
@@ -2592,6 +2551,8 @@ mod tests {
         let alpha_view = preview.current.borrow().clone().unwrap();
         let popup = alpha_view.window.upgrade().unwrap();
         assert!(popup.is_visible());
+        let content = alpha_view.content.upgrade().unwrap();
+        assert_busy(&content, true);
         assert!(
             alpha_view.body.borrow().is_none(),
             "preview was not held at GTK boundary"
@@ -2625,6 +2586,7 @@ mod tests {
             "inactive tab kept its Quick Preview"
         );
         assert!(stale_body.is_none_or(|body| !body.contains("ALPHA-ONLY")));
+        assert_busy(&content, false);
 
         assert!(selection.select_item(0, true));
         action("win.quick-preview", None);
@@ -2639,6 +2601,15 @@ mod tests {
                     buffer.text(&buffer.start_iter(), &buffer.end_iter(), true) == "BETA-ONLY"
                 })
         });
+        let content = preview
+            .current
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .content
+            .upgrade()
+            .unwrap();
+        assert_busy(&content, false);
         println!("preview-tab-receipt reopened=beta-only");
         parent.close();
     }
@@ -2661,7 +2632,7 @@ mod tests {
             truncated: false,
         };
         let markdown = PreviewBody::from_text(source(), Path::new("README.MD"));
-        let markup = markdown.rendered.as_deref().unwrap();
+        let markup = &markdown.rendered.as_ref().unwrap().markup;
         assert!(markup.contains("<b>粗体</b>"));
         assert!(!markup.contains("https://"));
         assert_eq!(markdown.source.text, raw);
@@ -2785,6 +2756,7 @@ mod tests {
     #[test]
     #[ignore = "requires a private GTK display; run separately from other GTK tests"]
     fn native_preview_held_completions_cannot_paint_after_replace_or_reopen() {
+        use crate::find_selection_acceptance::assert_filter_busy as assert_busy;
         use std::{fs, os::unix::fs::MetadataExt, sync::mpsc, time::Duration};
 
         gtk::init().expect("private GTK display");
@@ -2861,6 +2833,7 @@ mod tests {
                 state.running.borrow().as_ref().unwrap().cancel();
             }
             let current = state.generation.next();
+            view.set_busy(true);
             view.notice
                 .upgrade()
                 .unwrap()
@@ -2871,6 +2844,7 @@ mod tests {
             state.running.take();
             state.finish(trace, size, Ok(result));
             assert!(state.generation.accepts(current));
+            assert_busy(&view.content.upgrade().unwrap(), true);
             assert!(view.image.fit.upgrade().unwrap().paintable().is_none());
             assert!(view.image.original.upgrade().unwrap().paintable().is_none());
             assert!(state.shown.get().is_none());
@@ -2881,6 +2855,7 @@ mod tests {
         // both Fit and Original paintables rather than leaving an old frame.
         for size in [size, PreviewSize::Original] {
             let trace = Trace::new(state.generation.next());
+            view.set_busy(true);
             let cancel = Cancellation::default();
             let cache = state.cache.borrow().clone();
             let loaded = images::Load {
@@ -2899,11 +2874,14 @@ mod tests {
                 size,
                 Ok(PreviewPayload::Image(loaded, PreviewFormat::Jpeg)),
             );
+            assert_busy(&view.content.upgrade().unwrap(), false);
         }
         assert!(view.image.fit.upgrade().unwrap().paintable().is_some());
         assert!(view.image.original.upgrade().unwrap().paintable().is_some());
         let trace = Trace::new(state.generation.next());
+        view.set_busy(true);
         state.finish(trace, size, Err(PreviewError::NotJpeg));
+        assert_busy(&view.content.upgrade().unwrap(), false);
         assert!(view.image.fit.upgrade().unwrap().paintable().is_none());
         assert!(view.image.original.upgrade().unwrap().paintable().is_none());
         assert!(state.shown.get().is_none());

@@ -700,20 +700,26 @@ fn control_center_chords_match_default_bindings_and_modal_navigation() {
         .split_once("fnedit_notification_search(")
         .expect("next search handler")
         .0;
+    let hub_dispatch = compact
+        .split_once("lethub=self.features.system_ui.shell_hub_uses_output_scale();")
+        .expect("Hub search dispatch guard")
+        .1;
     assert!(
-        hub_search.contains(concat!(
+        compact.contains(concat!(
+            "fnstarts_panel_search(key:u32,mods:Mods,text:Option<char>)->bool{",
+            "(key==keys::KEY_f&&mods==Mods::CONTROL)",
+            "||((mods.is_empty()||mods==Mods::SHIFT)&&text==Some('/'))}"
+        )) && hub_search.contains(concat!(
             "if!self.features.system_ui.searching_hub(){",
-            "if(key==keys::KEY_slash&&mods.is_empty())",
-            "||(key==keys::KEY_f&&mods==Mods::CONTROL){",
+            "ifstarts_panel_search(key,mods,text){",
             "self.features.system_ui.begin_hub_search();",
             "self.system_ui_query_replace=false;returntrue;}returnfalse;}"
-        )) && compact.contains(concat!(
-            "ifself.features.system_ui.shell_hub_uses_output_scale()",
-            "&&self.edit_hub_search(keysym,clean_state,repeat){",
+        )) && hub_dispatch.contains(concat!(
+            "ifhub&&self.edit_hub_search(keysym,clean_state,repeat,text()){",
             "self.control_slider_drag=None;self.cancel_pointer_scroll(backend);",
             "self.sync_system_ui(backend);returnOk(());}"
         )),
-        "Ctrl+F must enter Hub search and be consumed by modal dispatch"
+        "Ctrl+F and / must enter Hub search and be consumed by modal dispatch"
     );
     assert!(
         hub_search.contains(concat!(
@@ -732,7 +738,7 @@ fn control_center_chords_match_default_bindings_and_modal_navigation() {
             "self.features.system_ui.delete_search_word(&self.features.clipboard);}",
             "self.sync_system_ui(backend);}returnOk(());}"
         )),
-        "Ctrl+W/U must edit only an active query and consume even an empty field"
+        "Ctrl+Backspace/W/U must edit only an active query and consume even an empty field"
     );
     let wifi = compact
         .split_once("fnhandle_wifi_picker_key(")

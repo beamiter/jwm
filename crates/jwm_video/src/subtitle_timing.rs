@@ -150,24 +150,67 @@ fn is_subparse(element: &gst::Element) -> bool {
         .is_some_and(|factory| factory.name() == "subparse")
 }
 
+// GStreamer 1.20's subtitleoverlay can lose FLUSH_START while replacing
+// its renderer on a track switch. An unmatched FLUSH_STOP then resets the
+// downstream segment under queued video frames. Pair only this seek's first
+// unmatched stop. Deliver directly to the peer to avoid reentering the probe.
+fn guard_overlay_flush(pad: &gst::Pad, request: gst::Seqnum) -> Option<gst::PadProbeId> {
+    let started = AtomicBool::new(false);
+    pad.add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::EVENT_FLUSH,
+        move |pad, info| {
+            if let Some(event) = info.event()
+                && event.seqnum() == request
+            {
+                match event.view() {
+                    gst::EventView::FlushStart(_) => started.store(true, Ordering::Relaxed),
+                    gst::EventView::FlushStop(_) if !started.swap(true, Ordering::Relaxed) => {
+                        if let Some(peer) = pad.peer() {
+                            let start = gst::event::FlushStart::builder().seqnum(request).build();
+                            let _ = peer.send_event(start);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            gst::PadProbeReturn::Ok
+        },
+    )
+}
+
 // A flushing seek restarts the external subtitle source before subparse
 // finishes updating its time segment. Let events through, but hold the new
 // bytes until subparse can clip cues against the new segment.
-pub(super) fn send_seek(pipeline: &gst::Element, event: gst::Event, flushing: bool) -> bool {
-    let mut blocked = Vec::new();
-    if flushing
-        && pipeline
-            .property::<Option<String>>("current-suburi")
-            .is_some()
+pub(super) fn send_seek(engine: &Engine, event: gst::Event, flushing: bool) -> bool {
+    let pipeline = &engine.inner.pipeline;
+    if !flushing {
+        return pipeline.send_event(event);
+    }
+    let external = pipeline
+        .property::<Option<String>>("current-suburi")
+        .is_some();
+    let guard_overlay = pipeline.property::<i32>("n-text") > 0
+        && !engine.is_remote()
+        && gst::ElementFactory::find("subtitleoverlay")
+            .and_then(|factory| factory.plugin())
+            .is_some_and(|plugin| plugin.version().starts_with("1.20."));
+    let mut probes = Vec::new();
+    if (external || guard_overlay)
         && let Some(bin) = pipeline.downcast_ref::<gst::Bin>()
     {
-        for element in bin
-            .iterate_recurse()
-            .into_iter()
-            .flatten()
-            .filter(is_subparse)
-        {
-            if let Some(pad) = element.static_pad("sink")
+        for element in bin.iterate_recurse().into_iter().flatten() {
+            if guard_overlay
+                && element
+                    .factory()
+                    .is_some_and(|factory| factory.name() == "subtitleoverlay")
+                && let Some(pad) = element.static_pad("src")
+                && let Some(id) = guard_overlay_flush(&pad, event.seqnum())
+            {
+                probes.push((pad, id));
+            }
+            if external
+                && is_subparse(&element)
+                && let Some(pad) = element.static_pad("sink")
                 && let Some(id) = pad.add_probe(
                     gst::PadProbeType::BLOCK
                         | gst::PadProbeType::BUFFER
@@ -175,12 +218,13 @@ pub(super) fn send_seek(pipeline: &gst::Element, event: gst::Event, flushing: bo
                     |_, _| gst::PadProbeReturn::Ok,
                 )
             {
-                blocked.push((pad, id));
+                probes.push((pad, id));
             }
         }
     }
     let accepted = pipeline.send_event(event);
-    for (pad, id) in blocked {
+    // Both accepted and rejected seeks release all temporary probes.
+    for (pad, id) in probes {
         pad.remove_probe(id);
     }
     accepted
@@ -238,6 +282,62 @@ pub(super) fn install(pipeline: &gst::Element, delay: Arc<AtomicI64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_pairs_only_one_unmatched_stop_for_the_current_seek() {
+        use gst::EventType::{FlushStart, FlushStop};
+        gst::init().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = events.clone();
+        let sink = gst::Pad::builder(gst::PadDirection::Sink)
+            .event_function(move |_, _, event| {
+                received
+                    .lock()
+                    .unwrap()
+                    .push((event.seqnum(), event.type_()));
+                true
+            })
+            .build();
+        let src = gst::Pad::builder(gst::PadDirection::Src).build();
+        src.link(&sink).unwrap();
+        sink.set_active(true).unwrap();
+        src.set_active(true).unwrap();
+        let stop = |seq| {
+            assert!(src.push_event(gst::event::FlushStop::builder(true).seqnum(seq).build()));
+        };
+        let stale = gst::Seqnum::next();
+        let missing = gst::Seqnum::next();
+        let probe = guard_overlay_flush(&src, missing).unwrap();
+        stop(stale);
+        stop(missing);
+        stop(missing);
+        src.remove_probe(probe);
+
+        let paired = gst::Seqnum::next();
+        let probe = guard_overlay_flush(&src, paired).unwrap();
+        assert!(src.push_event(gst::event::FlushStart::builder().seqnum(paired).build()));
+        stop(paired);
+        src.remove_probe(probe);
+
+        let abandoned = gst::Seqnum::next();
+        src.remove_probe(guard_overlay_flush(&src, abandoned).unwrap());
+        stop(abandoned);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                (stale, FlushStop),
+                (missing, FlushStart),
+                (missing, FlushStop),
+                (missing, FlushStop),
+                (paired, FlushStart),
+                (paired, FlushStop),
+                (abandoned, FlushStop)
+            ]
+        );
+        src.set_active(false).unwrap();
+        sink.set_active(false).unwrap();
+    }
+
     #[test]
     fn media_delay_maps_to_running_time_at_every_supported_rate() {
         gst::init().unwrap();

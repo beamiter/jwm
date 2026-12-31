@@ -23,6 +23,7 @@ use std::{
 };
 
 mod content_check;
+mod filter;
 
 pub(super) const FOCUS_CLASS: &str = "jwm-files-readonly-comparison";
 
@@ -34,7 +35,7 @@ struct State {
     navigation: Navigation,
     entries: Arc<Vec<FileEntry>>,
     visible: Arc<Vec<FileEntry>>,
-    filter: String,
+    filter: filter::Query,
     unreadable: usize,
     parent: Option<Arc<DirectoryHandle>>,
     watched: Option<ScanId>,
@@ -43,28 +44,16 @@ struct State {
 }
 
 impl State {
-    fn recompute_visible(&mut self) -> Arc<Vec<FileEntry>> {
-        let visible = if self.filter.trim().is_empty() {
-            Arc::clone(&self.entries)
-        } else if let Some(query) = jwm_file_core::NameQuery::parse(&self.filter) {
-            Arc::new(
-                self.entries
-                    .iter()
-                    .filter(|entry| query.matches_name(&entry.name))
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            Arc::default()
-        };
-        self.visible = Arc::clone(&visible);
-        visible
-    }
-
     fn status_text(&self) -> String {
+        if self.filter.committed.trim().len() > jwm_file_core::NameQuery::MAX_BYTES {
+            return format!(
+                "筛选文字不能超过 {} 字节",
+                jwm_file_core::NameQuery::MAX_BYTES
+            );
+        }
         let total = self.entries.len();
         let shown = self.visible.len();
-        let filtered = !self.filter.trim().is_empty();
+        let filtered = !self.filter.committed.trim().is_empty();
         match (filtered, self.unreadable) {
             (false, 0) => format!("对照目录 · {total} 项"),
             (false, unreadable) => format!("对照目录 · {total} 项 · {unreadable} 项读取失败"),
@@ -79,6 +68,7 @@ impl State {
         if crate::device_release::is_preparing(destination.path()) {
             return false;
         }
+        self.filter.invalidate();
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
         self.check.invalidate();
         let options = ListOptions {
@@ -102,6 +92,7 @@ impl State {
 
 fn browse_widgets(
     initial: PathBuf,
+    home: &Path,
     source: &crate::Shared,
     left_selection: &gtk::MultiSelection,
     check: &Rc<content_check::Check>,
@@ -119,7 +110,7 @@ fn browse_widgets(
         navigation: Navigation::default(),
         entries: Arc::default(),
         visible: Arc::default(),
-        filter: String::new(),
+        filter: filter::Query::default(),
         unreadable: 0,
         parent: None,
         watched: None,
@@ -209,6 +200,11 @@ fn browse_widgets(
         .build();
     path_entry.set_widget_name("jwm-files-comparison-path-entry");
     path_entry.add_css_class("jwm-comparison-path-entry");
+    crate::browser_chrome::accessible_text(
+        &path_entry,
+        "对照栏目录路径",
+        Some("Tab 补全本地目录，Enter 打开，Esc 取消。"),
+    );
     path_stack.add_named(&path_entry, Some("entry"));
     path_stack.set_visible_child_name("label");
     path_row.append(&path_stack);
@@ -216,11 +212,12 @@ fn browse_widgets(
     let edit_path = gtk::Button::from_icon_name("document-edit-symbolic");
     edit_path.set_widget_name("jwm-files-comparison-edit-path");
     edit_path.add_css_class("flat");
-    edit_path.set_tooltip_text(Some("编辑对照栏路径"));
-    crate::browser_chrome::accessible_text(&edit_path, "编辑对照栏路径", None);
+    edit_path.set_tooltip_text(Some("编辑对照栏路径（Ctrl+L）"));
+    crate::browser_chrome::accessible_text(&edit_path, "编辑对照栏路径", Some("Ctrl+L"));
     path_row.append(&edit_path);
 
     let status = gtk::Label::new(Some("对照目录"));
+    status.set_widget_name("jwm-files-comparison-status");
     status.add_css_class("dim-label");
     status.set_xalign(1.0);
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -234,6 +231,11 @@ fn browse_widgets(
         .build();
     filter_entry.set_widget_name("jwm-files-comparison-filter");
     filter_entry.add_css_class("jwm-comparison-filter");
+    crate::browser_chrome::accessible_text(
+        &filter_entry,
+        "按名称筛选对照目录",
+        Some("Enter 聚焦匹配项，Esc 关闭筛选。"),
+    );
     header.append(&filter_entry);
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -465,9 +467,9 @@ fn browse_widgets(
             });
         }
     });
-    left_selection.connect_selection_changed({
+    left_selection.connect_selected_notify({
         let sync = sync_copy_from_main.clone();
-        move |_, _, _| sync()
+        move |_| sync()
     });
     selection.connect_selection_changed({
         let (epoch, check, state, copy_to_main) = (
@@ -718,65 +720,19 @@ fn browse_widgets(
     );
     pane.append(&overlay);
 
-    // Filter toggle, Ctrl+F, and live name filtering inside comparison pane.
+    let filter = filter::Filter::install(
+        &state,
+        &filter_entry,
+        &listing,
+        &status,
+        &model,
+        &selection,
+        &row_targets,
+    );
     {
-        let apply_filter = Rc::new({
-            let (state, model, selection, status) = (
-                state.clone(),
-                model.clone(),
-                selection.clone(),
-                status.clone(),
-            );
-            move |text: String| {
-                let (visible, summary) = {
-                    let mut st = state.borrow_mut();
-                    if st.filter == text {
-                        return;
-                    }
-                    st.filter = text;
-                    let visible = st.recompute_visible();
-                    (visible, st.status_text())
-                };
-                replace_visible(&model, &selection, visible, true);
-                status.set_text(&summary);
-            }
-        });
-        filter_entry.connect_search_changed({
-            let apply_filter = apply_filter.clone();
-            move |entry| apply_filter(entry.text().to_string())
-        });
-        filter_entry.connect_activate({
-            let apply_filter = apply_filter.clone();
-            let listing = listing.downgrade();
-            let selection = selection.clone();
-            let model = model.clone();
-            let row_targets = row_targets.clone();
-            move |entry| {
-                // SearchEntry delays search-changed, so commit the exact text
-                // before handing focus to the first visible match.
-                apply_filter(entry.text().to_string());
-                if selection.n_items() > 0
-                    && let Some(view) = listing.upgrade()
-                {
-                    if selection.selection().is_empty() {
-                        selection.select_item(0, true);
-                    }
-                    view.grab_focus();
-                    crate::type_ahead::focus_row(
-                        view.upcast_ref(),
-                        &row_targets,
-                        &model,
-                        selection.selection().minimum(),
-                    );
-                }
-            }
-        });
         filter_toggle.connect_toggled({
-            let (filter_entry, listing, apply_filter) = (
-                filter_entry.clone(),
-                listing.downgrade(),
-                apply_filter.clone(),
-            );
+            let (filter_entry, listing, filter) =
+                (filter_entry.clone(), listing.downgrade(), filter.clone());
             move |toggle| {
                 let active = toggle.is_active();
                 filter_entry.set_visible(active);
@@ -786,7 +742,7 @@ fn browse_widgets(
                     if !filter_entry.text().is_empty() {
                         filter_entry.set_text("");
                     }
-                    apply_filter(String::new());
+                    filter.apply(false);
                     if let Some(list) = listing.upgrade() {
                         list.grab_focus();
                     }
@@ -1513,6 +1469,18 @@ fn browse_widgets(
             );
         }
     });
+    let completion = crate::path_completion_ui::install_scoped(&path_entry, home, &status, {
+        let state = Rc::downgrade(&state);
+        move |_| {
+            let state = state.upgrade()?;
+            let state = state.try_borrow().ok()?;
+            Some(crate::path_completion_ui::Scope::comparison(
+                state.path.clone(),
+                state.pending.as_ref().map(|(id, _)| *id),
+                state.scan_epoch,
+            ))
+        }
+    });
     edit_path.connect_clicked({
         let (state, path_stack, path_entry) =
             (state.clone(), path_stack.clone(), path_entry.clone());
@@ -1520,7 +1488,7 @@ fn browse_widgets(
             if path_stack.visible_child_name().as_deref() == Some("entry") {
                 path_stack.set_visible_child_name("label");
             } else {
-                let current = jwm_file_core::display_native_name(state.borrow().path.as_os_str());
+                let (current, _) = crate::native_path::path_text(&state.borrow().path);
                 path_entry.set_text(&current);
                 path_stack.set_visible_child_name("entry");
                 path_entry.grab_focus();
@@ -1533,28 +1501,51 @@ fn browse_widgets(
             state.clone(),
             status.clone(),
             paste.clone(),
-            path_stack.clone(),
+            path_stack.downgrade(),
         );
+        let home = home.to_path_buf();
+        let listing = listing.downgrade();
         move |entry| {
-            let raw = entry.text();
-            let trimmed = raw.trim();
+            let Some(path_stack) = path_stack.upgrade() else {
+                return;
+            };
+            let input = entry.text();
+            if input.is_empty() {
+                return;
+            }
+            let current = state.borrow().path.clone();
+            // The single-line editor may represent native bytes as a file URI.
+            // Keep an unedited route exact even when GIO normalizes its text.
+            let path = if input.as_str() == crate::native_path::path_text(&current).0 {
+                current
+            } else {
+                match crate::native_path::resolve_local_address(&input, &current, &home) {
+                    Ok(path) => path,
+                    Err(message) => {
+                        completion.feedback(message.into());
+                        return;
+                    }
+                }
+            };
             path_stack.set_visible_child_name("label");
-            if !trimmed.is_empty() {
-                navigate(
-                    Destination::Visit(PathBuf::from(trimmed)),
-                    &state,
-                    &status,
-                    &paste,
-                );
+            navigate(Destination::Visit(path), &state, &status, &paste);
+            if let Some(listing) = listing.upgrade() {
+                listing.grab_focus();
             }
         }
     });
     let entry_keys = gtk::EventControllerKey::new();
     entry_keys.connect_key_pressed({
-        let path_stack = path_stack.clone();
+        let path_stack = path_stack.downgrade();
+        let listing = listing.downgrade();
         move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
+            if key == gtk::gdk::Key::Escape
+                && let Some(path_stack) = path_stack.upgrade()
+            {
                 path_stack.set_visible_child_name("label");
+                if let Some(listing) = listing.upgrade() {
+                    listing.grab_focus();
+                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -1616,7 +1607,7 @@ fn browse_widgets(
     let panel_state = state.clone();
     let worker = glib::MainContext::default().spawn_local(async move {
         while notifications.recv().await.is_ok() {
-            let update = {
+            let (reply, commit) = {
                 let mut state = state.borrow_mut();
                 let Some((reply, commit)) = state.scanner.take_reply_for_commit() else {
                     if state.pending.is_none()
@@ -1624,6 +1615,7 @@ fn browse_widgets(
                         && state.watched == Some(watch.id)
                     {
                         if watch.change == DirectoryChange::Invalidated {
+                            state.filter.invalidate();
                             state.parent = None;
                             state.watched = None;
                             state.check.invalidate();
@@ -1642,6 +1634,21 @@ fn browse_widgets(
                     }
                     continue;
                 };
+                (reply, commit)
+            };
+            let result = match reply.result {
+                Ok(mut snapshot) => {
+                    let entries = Arc::new(std::mem::take(&mut snapshot.entries));
+                    filter
+                        .for_scan(reply.id, &entries)
+                        .await
+                        .map(|(text, visible)| (snapshot, entries, text, visible))
+                        .map_err(str::to_owned)
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let update = {
+                let mut state = state.borrow_mut();
                 let Some((id, destination)) = state.pending.clone() else {
                     wake.signal();
                     continue;
@@ -1652,10 +1659,11 @@ fn browse_widgets(
                 }
                 state.pending = None;
                 let guarded_refresh = matches!(&destination, Destination::Refresh { .. });
-                match reply.result {
-                    Ok(snapshot) => {
+                match result {
+                    Ok((snapshot, entries, text, visible)) => {
                         let committed = destination.path().to_path_buf();
                         if !state.navigation.accept(destination) {
+                            state.filter.invalidate();
                             paste.set_sensitive(state.parent.is_some());
                             wake.signal();
                             continue;
@@ -1673,9 +1681,10 @@ fn browse_widgets(
                         state.watched = Some(id);
                         state.parent = snapshot.local_parent;
                         paste.set_sensitive(state.parent.is_some() && state.pending.is_none());
-                        state.entries = Arc::new(snapshot.entries);
+                        state.entries = entries;
+                        state.filter.committed = text;
+                        state.visible = visible.clone();
                         state.unreadable = snapshot.skipped_entries;
-                        let visible = state.recompute_visible();
                         let summary = state.status_text();
                         let can_back = state.navigation.back().is_some();
                         let can_forward = state.navigation.forward().is_some();
@@ -1689,6 +1698,7 @@ fn browse_widgets(
                         ))
                     }
                     Err(error) => {
+                        state.filter.invalidate();
                         if guarded_refresh {
                             state.parent = None;
                             state.watched = None;
@@ -1710,9 +1720,11 @@ fn browse_widgets(
                     path.set_tooltip_text(Some(&text));
                     replace_visible(&model, &selection, visible, same_directory);
                     status.set_text(&summary);
+                    filter.focus_result();
                     sync_copy_from_main();
                 }
                 Err((error, guarded_refresh)) => {
+                    filter.apply(false);
                     sync_copy_from_main();
                     if guarded_refresh {
                         selection.unselect_all();
@@ -1750,7 +1762,7 @@ fn replace_visible(
     if !model.represents(&previous) {
         return;
     }
-    model.replace_filtered(visible.clone());
+    model.replace(visible.clone());
     if model.represents(&visible) && selection.model().as_ref() == Some(model.upcast_ref()) {
         selection.set_selection(&restored, &gtk::Bitset::new_range(0, model.n_items()));
     }
@@ -1804,6 +1816,7 @@ impl Controller {
         let released = {
             let mut state = pane.state.borrow_mut();
             state.pending = None;
+            state.filter.invalidate();
             state.parent = None;
             state.entries = Arc::default();
             state.visible = Arc::default();
@@ -1888,6 +1901,22 @@ pub(super) fn focus_filter_if_active(window: &impl IsA<gtk::Window>) -> bool {
     true
 }
 
+pub(super) fn focus_path_if_active(window: &impl IsA<gtk::Window>) -> bool {
+    let Some(pane) = focused_pane(window) else {
+        return false;
+    };
+    if let Some(entry) = find_descendant_by_name(&pane, "jwm-files-comparison-path-entry")
+        .and_then(|widget| widget.downcast::<gtk::Entry>().ok())
+        && entry.is_mapped()
+    {
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    } else {
+        trigger_button_if_active(window, "jwm-files-comparison-edit-path");
+    }
+    true
+}
+
 pub(super) fn trigger_button_if_active(window: &impl IsA<gtk::Window>, button_name: &str) -> bool {
     let Some(pane) = focused_pane(window) else {
         return false;
@@ -1907,8 +1936,8 @@ pub(super) fn install(
     source: &crate::Shared,
     left_selection: &gtk::MultiSelection,
     status: &gtk::Label,
-    copy_buffer: &CopyBuffer,
-    copy_status: &gtk::Label,
+    home: &Path,
+    (copy_buffer, copy_status): (&CopyBuffer, &gtk::Label),
 ) -> Controller {
     let action = gio::SimpleAction::new_stateful("comparison-pane", None, &false.to_variant());
     let check = Rc::new(content_check::Check::default());
@@ -1926,6 +1955,7 @@ pub(super) fn install(
     let (split, status) = (split.downgrade(), status.downgrade());
     let source = source.clone();
     let (copy_buffer, copy_status) = (copy_buffer.clone(), copy_status.clone());
+    let home = home.to_path_buf();
     let pane_controller = controller.clone();
     let active_check = check.clone();
     action.connect_activate(move |action, _| {
@@ -1943,6 +1973,7 @@ pub(super) fn install(
         let path = source.borrow().path().clone();
         match browse_widgets(
             path,
+            &home,
             &source,
             &left_selection,
             &active_check,
