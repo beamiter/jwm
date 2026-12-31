@@ -1,0 +1,124 @@
+name: Shared image packed Original X11 acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/picture-packed-original-x11.yml'
+      - 'crates/jwm_files/tests/preview-packed-original.py'
+      - 'crates/jwm_files/tests/test-preview-packed-original.py'
+      - 'crates/jwm_content_image/src/lib.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    if: github.repository == 'beamiter/jwm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+      BASELINE: 6022cd781b6e6d11c9fadaa7459cd67466a4fa30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: '1.92.0'
+      - name: Install native test dependencies
+        timeout-minutes: 10
+        run: |
+          bash scripts/ci-install-deps.sh build-essential pkg-config libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth xdotool dbus-x11 python3-pil python3-gi gir1.2-atspi-2.0 at-spi2-core
+      - name: Check packed fixtures and reject invalid Original receipts
+        run: /usr/bin/python3 crates/jwm_files/tests/test-preview-packed-original.py -v
+      - name: Build separate exact before and after release binaries
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/packed-original"
+          mkdir -p "$root"
+          for variant in baseline candidate; do
+            if [[ "$variant" == baseline ]]; then sha=$BASELINE; else sha=$GITHUB_SHA; fi
+            git fetch --depth 1 origin "$sha"
+            checkout="$root/$variant-source"
+            git worktree add --detach "$checkout" "$sha"
+            test "$(git -C "$checkout" rev-parse HEAD)" = "$sha"
+            printf '%s %s\n' "$variant" "$sha" >> "$root/revisions.txt"
+            cargo build --locked --release --manifest-path "$checkout/crates/jwm_files/Cargo.toml" \
+              --target-dir "$root/$variant-target" --bin jwm-files
+            cp "$root/$variant-target/release/jwm-files" "$root/$variant"
+            sha256sum "$root/$variant" >> "$root/binary-sha256.txt"
+            rm -rf -- "$root/$variant-target"
+          done
+          if cmp -s "$root/baseline" "$root/candidate"; then
+            echo 'Identical before/after binaries' >&2
+            exit 1
+          fi
+          rustc --version > "$root/toolchain.txt"
+      - name: Exercise actual 4K Fit, Original, Fit, navigation and close
+        timeout-minutes: 10
+        working-directory: crates/jwm_files
+        run: |
+          set -euo pipefail
+          unset DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XDG_CACHE_HOME
+          root="$RUNNER_TEMP/packed-original"
+          for layout in gray gray-alpha rgb; do
+            index=0
+            for variant in baseline candidate candidate baseline; do
+              index=$((index+1))
+              runtime=$(mktemp -d)
+              chmod 700 "$runtime"
+              XDG_RUNTIME_DIR="$runtime" GSETTINGS_BACKEND=memory GIO_USE_VFS=local GTK_USE_PORTAL=0 \
+                timeout --kill-after=5s 55s dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' bash -c '
+                  export JWM_FILE_PREVIEW_PRIVATE_DISPLAY="$DISPLAY"
+                  exec /usr/bin/python3 tests/preview-packed-original.py "$@"
+                ' packed-original "$root/$variant" "$root/$layout-$index" "$layout"
+              rmdir "$runtime" 2>/dev/null || true
+            done
+          done
+      - name: Compare full-path receipts without claiming a timing benchmark
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import hashlib, json, math, os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"packed-original"
+          variants=("baseline","candidate","candidate","baseline")
+          hashes={v: hashlib.sha256((root/v).read_bytes()).hexdigest() for v in set(variants)}
+          assert len(set(hashes.values()))==2
+          summary={}
+          for layout in ("gray","gray-alpha","rgb"):
+              witness=None
+              summary[layout]=[]
+              for index,v in enumerate(variants,1):
+                  r=json.loads((root/f"{layout}-{index}/receipt.json").read_text())
+                  assert r["layout"]==layout and r["binary_sha256"]==hashes[v]
+                  assert r["source"]==r["output"]==[3840,2160] and r["source_unchanged"] is True
+                  assert 0 < r["fit_hwm_kib"] <= r["original_hwm_kib"]
+                  assert math.isfinite(r["original_ms"]) and r["original_ms"]>0
+                  assert r["decode_us"]>=0 and r["queued_to_after_paint_us"]>=0
+                  exact=[r[k] for k in ("fit_patch","original_patch","returned_fit_patch","next_patch")]
+                  assert all(len(p)==81 for p in exact)
+                  assert exact[0]==exact[2] and exact[0]!=exact[1] and exact[1]!=exact[3]
+                  paired=(r["source_sha256"],exact)
+                  if witness is None: witness=paired
+                  else: assert witness==paired
+                  summary[layout].append({k:r[k] for k in ("fit_hwm_kib","original_hwm_kib","original_ms","decode_us","request_id")} | {"variant":v})
+          (root/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          print("12 native full-path receipts, exact sampled pixels, unchanged sources")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: packed-original-x11-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/packed-original/*/receipt.json
+            ${{ runner.temp }}/packed-original/*/trace.log
+            ${{ runner.temp }}/packed-original/summary.json
+            ${{ runner.temp }}/packed-original/revisions.txt
+            ${{ runner.temp }}/packed-original/binary-sha256.txt
+            ${{ runner.temp }}/packed-original/toolchain.txt
+          if-no-files-found: ignore
+          retention-days: 7
