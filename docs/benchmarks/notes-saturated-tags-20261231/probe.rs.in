@@ -1,0 +1,48 @@
+#[path="baseline.rs"] mod baseline;
+#[path="candidate.rs"] mod candidate;
+use std::{hint::black_box, time::Instant};
+fn main() {
+    // Deterministic independent baseline comparison around the exact cap.
+    // Preserve comment/YAML priorities, inline Unicode and code boundaries.
+    for n in 58..=70 {
+        let prefix=(0..n).map(|i| format!("#t{i} ")).collect::<String>();
+        for head in ["", "<!-- jwm-tags: comment -->\n", "---\ntags: [yaml, İ]\n---\n", "~~~\n#hidden\n~~~\n", "`#hidden` "] {
+            for tail in [" #late", " #K #İ #中文", " #t0 #t1 #t0", "\n<!-- jwm-tags: Last -->", "\n~~~\n#hidden\n~~~\n#late", "\n`#fake` #visible"] {
+                for duplicates in [0,1,9,128] {
+                    let text=format!("{head}{}{prefix}{tail}", "#t0 ".repeat(duplicates));
+                    assert_eq!(baseline::tags(&text),candidate::tags(&text),"n={n}, head={head:?}, tail={tail:?}, duplicates={duplicates}");
+                }
+            }
+        }
+    }
+    let saturated = (0..64).map(|n| format!("#t{n} ")).collect::<String>();
+    let duplicate = "#t0 #late #中文 #İ #K #ignored ".repeat(8192);
+    let workloads = [
+        ("saturated", format!("{saturated}{duplicate}")),
+        ("comment", format!("<!-- jwm-tags: comment -->\n{saturated}{duplicate}")),
+        ("code", format!("{saturated}{}", "`#hidden` #late #中文\n".repeat(8192))),
+        ("unsaturated", "#repeat #same 中文 ordinary\n".repeat(8192)),
+        ("late-saturation", format!("{}{saturated}", "#t0 中文 repeat\n".repeat(8192))),
+        ("short", "#one #two #中文".into()),
+    ];
+    for (name,body) in workloads {
+        let expected=baseline::tags(&body);
+        assert_eq!(expected,candidate::tags(&body));
+        let count=if name=="short" {2000} else {30};
+        for pair in 0..24 {
+            let aa=pair%4>=2;
+            let reverse=pair%2!=0;
+            let mut times=[0u128;2];
+            for slot in if reverse {[1,0]} else {[0,1]} {
+                let use_candidate=slot==1 && !aa;
+                let start=Instant::now();
+                for _ in 0..count {
+                    let output=if use_candidate {candidate::tags(black_box(&body))} else {baseline::tags(black_box(&body))};
+                    assert_eq!(black_box(output),expected);
+                }
+                times[slot]=start.elapsed().as_nanos()/count;
+            }
+            println!("{name},{pair},{aa},{reverse},{},{},{}",times[0],times[1],expected.len());
+        }
+    }
+}

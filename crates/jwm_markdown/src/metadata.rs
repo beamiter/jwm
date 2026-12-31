@@ -283,6 +283,7 @@ fn extract_inline_tags(
     spans: &[std::ops::Range<usize>],
     out: &mut std::collections::BTreeSet<String>,
 ) {
+    debug_assert!(out.len() < 64);
     for span in spans {
         if span.end <= min_offset {
             continue;
@@ -312,9 +313,14 @@ fn extract_inline_tags(
                     && !candidate.starts_with('/')
                     && candidate.chars().count() <= 64
                     && valid_tag(candidate)
-                    && out.len() < 64
                 {
-                    out.insert(candidate.to_lowercase());
+                    // Inline tags are the last metadata source, and the
+                    // existing 64-distinct-tag limit ignores all remaining
+                    // inline tokens once full. No later token can replace
+                    // an entry or invalidate the set (unlike comments).
+                    if out.insert(candidate.to_lowercase()) && out.len() == 64 {
+                        return;
+                    }
                 }
                 i += 1 + len;
                 continue;
@@ -339,6 +345,34 @@ pub fn valid_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturated_inline_tags_preserve_first_distinct_names_and_metadata_precedence() {
+        let first = (0..64).map(|n| format!("#t{n} ")).collect::<String>();
+        let tail = "#t0 #late #中文 #İ #K #ignored ".repeat(8192);
+        let expected = (0..64)
+            .map(|n| format!("t{n}"))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(tags(&format!("{first}{tail}")), expected);
+        // Repetitions do not occupy slots, and comment metadata is
+        // processed before inline tags even if written later in the file.
+        let mixed = format!(
+            "{}{}\n<!-- jwm-tags: comment -->\n{tail}",
+            "#t0 ".repeat(100),
+            first
+        );
+        let mut with_comment = expected.clone();
+        with_comment.remove("t63");
+        with_comment.insert("comment".into());
+        assert_eq!(tags(&mixed), with_comment);
+        let overflow = (0..65)
+            .map(|n| format!("<!-- jwm-tags: m{n} -->\n"))
+            .collect::<String>();
+        assert!(tags(&format!("{first}\n{overflow}{tail}")).is_empty());
+        // A hidden fence cannot fill the set; late real names still count.
+        let hidden = format!("~~~\n{first}\n~~~\n#visible #visible");
+        assert_eq!(tags(&hidden), ["visible".into()].into_iter().collect());
+    }
 
     #[test]
     fn joined_tag_spans_and_comment_jumps_match_original() {
