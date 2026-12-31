@@ -6,6 +6,29 @@ pub const TAG_PREFIX: &str = "<!-- jwm-tags: ";
 
 /// Return original byte spans outside fenced or inline code.
 pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    outside_code_spans_impl::<false>(text)
+}
+
+// Tag extraction treats a line boundary as whitespace, so adjacent
+// ordinary-line spans can be joined without changing token admission.
+// Keep the public per-line representation for editor/render callers.
+fn push_span<const JOIN: bool>(
+    spans: &mut Vec<std::ops::Range<usize>>,
+    text: &str,
+    span: std::ops::Range<usize>,
+) {
+    if JOIN
+        && let Some(last) = spans.last_mut()
+        && last.end == span.start
+        && text.as_bytes().get(span.start.wrapping_sub(1)) == Some(&b'\n')
+    {
+        last.end = span.end;
+    } else {
+        spans.push(span);
+    }
+}
+
+fn outside_code_spans_impl<const JOIN: bool>(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut spans = Vec::new();
     let mut fence = None;
     let mut offset = 0;
@@ -77,7 +100,7 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
                         continue;
                     }
                     if start < index {
-                        spans.push(offset + start..offset + index);
+                        push_span::<JOIN>(&mut spans, text, offset + start..offset + index);
                     }
                     inline = count;
                 } else if count == inline {
@@ -87,7 +110,7 @@ pub fn outside_code_spans(text: &str) -> Vec<std::ops::Range<usize>> {
                 start = index;
             }
             if inline == 0 && start < line.len() {
-                spans.push(offset + start..offset + line.len());
+                push_span::<JOIN>(&mut spans, text, offset + start..offset + line.len());
             }
         }
         offset += line.len();
@@ -134,7 +157,11 @@ fn tags_with_span_policy<const FAST: bool>(text: &str) -> std::collections::BTre
     } else if FAST && can_join_tag_spans(text) {
         std::slice::from_ref(&whole)
     } else {
-        split_spans = outside_code_spans(text);
+        split_spans = if FAST && text.len() >= 1024 {
+            outside_code_spans_impl::<true>(text)
+        } else {
+            outside_code_spans(text)
+        };
         &split_spans
     };
     let mut result = std::collections::BTreeSet::new();
@@ -362,6 +389,39 @@ pub fn valid_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_code_fallback_keeps_public_spans_and_tag_boundaries() {
+        let ordinary = "ordinary line 中文, no metadata.\r\n".repeat(4096);
+        let text = format!(
+            "---\r\ntags: [seed]\r\n---\r\n`#hidden` #first\r\n{ordinary}\n<!-- jwm-tags: comment -->\r\n~~~\n#hidden\n~~~\n{ordinary}\n#last\n# Heading\nabc#not-a-tag"
+        );
+        let original = outside_code_spans(&text);
+        let joined = outside_code_spans_impl::<true>(&text);
+        assert!(original.len() > 8192);
+        assert!(joined.len() < 16);
+        let mut expanded = Vec::new();
+        for span in &joined {
+            let mut offset = span.start;
+            for line in text[span.clone()].split_inclusive('\n') {
+                expanded.push(offset..offset + line.len());
+                offset += line.len();
+            }
+        }
+        assert_eq!(original, expanded);
+        assert_eq!(tags(&text), tags_with_span_policy::<false>(&text));
+        assert_eq!(
+            tags(&text).into_iter().collect::<Vec<_>>(),
+            ["comment", "first", "last", "seed"]
+        );
+        // A backtick span crossing a line is not an ordinary boundary.
+        let mixed = format!("{ordinary}``#hidden\n#hidden`` #visible\n#start\n");
+        assert_eq!(tags(&mixed), tags_with_span_policy::<false>(&mixed));
+        assert_eq!(
+            tags(&mixed).into_iter().collect::<Vec<_>>(),
+            ["start", "visible"]
+        );
+    }
 
     #[test]
     fn repeated_inline_tags_keep_case_unicode_and_source_limits() {
