@@ -223,7 +223,46 @@ fn decoded_rgba(image: image::DynamicImage) -> DecodedImage {
     }
 }
 
+// For canonical 8-bit sRGB gray buffers, the reference image conversion
+// replicates luminance into RGB. Produce premultiplied native-endian Cairo
+// pixels directly, without the intermediate color cast and second pass.
+// Other color spaces and noncanonical backing storage keep the reference path.
+fn prepare_gray_surface(width: u32, height: u32, bytes: &[u8], alpha: bool) -> PreparedImage {
+    let mut pixels = vec![0; width as usize * height as usize * 4];
+    let out = pixels.as_chunks_mut::<4>().0;
+    if alpha {
+        for (&[l, a], pixel) in bytes.as_chunks::<2>().0.iter().zip(out) {
+            let l = (u32::from(l) * u32::from(a) / 255) as u8;
+            *pixel = u32::from_be_bytes([a, l, l, l]).to_ne_bytes();
+        }
+    } else {
+        for (&l, pixel) in bytes.iter().zip(out) {
+            *pixel = u32::from_be_bytes([255, l, l, l]).to_ne_bytes();
+        }
+    }
+    PreparedImage::from(DecodedImage {
+        pixels,
+        width,
+        height,
+    })
+}
+
 fn prepare_image(image: image::DynamicImage) -> PreparedImage {
+    let image = match image {
+        image::DynamicImage::ImageLuma8(gray)
+            if gray.color_space() == image::metadata::Cicp::SRGB
+                && gray.as_raw().len() == gray.width() as usize * gray.height() as usize =>
+        {
+            return prepare_gray_surface(gray.width(), gray.height(), gray.as_raw(), false);
+        }
+        image::DynamicImage::ImageLumaA8(gray)
+            if gray.color_space() == image::metadata::Cicp::SRGB
+                && gray.as_raw().len() == gray.width() as usize * gray.height() as usize * 2 =>
+        {
+            return prepare_gray_surface(gray.width(), gray.height(), gray.as_raw(), true);
+        }
+        image => image,
+    };
     let image::DynamicImage::ImageRgb8(rgb) = image else {
         return prepare_surface_pixels(decoded_rgba(image));
     };
@@ -2202,6 +2241,32 @@ mod tests {
         for source in [
             image::DynamicImage::ImageRgb8(rgb),
             image::DynamicImage::ImageRgba8(rgba),
+        ] {
+            let expected = prepare_surface_pixels(decoded_rgba(source.clone()));
+            let actual = prepare_image(source);
+            assert_eq!(
+                (actual.width, actual.height),
+                (expected.width, expected.height)
+            );
+            assert_eq!(actual.pixels.as_ref(), expected.pixels.as_ref());
+        }
+    }
+
+    #[test]
+    fn prepared_gray_and_alpha_match_reference_all_luminance_alpha_values() {
+        let gray = image::GrayImage::from_fn(256, 17, |x, y| image::Luma([(x ^ y) as u8]));
+        let alpha =
+            image::GrayAlphaImage::from_fn(256, 256, |x, y| image::LumaA([x as u8, y as u8]));
+        let mut linear = alpha.clone();
+        linear
+            .set_color_space(image::metadata::Cicp::SRGB_LINEAR)
+            .unwrap();
+        let overallocated = image::GrayImage::from_raw(2, 1, vec![13, 89, 211]).unwrap();
+        for source in [
+            image::DynamicImage::ImageLuma8(gray),
+            image::DynamicImage::ImageLumaA8(alpha),
+            image::DynamicImage::ImageLumaA8(linear),
+            image::DynamicImage::ImageLuma8(overallocated),
         ] {
             let expected = prepare_surface_pixels(decoded_rgba(source.clone()));
             let actual = prepare_image(source);
