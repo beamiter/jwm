@@ -99,6 +99,11 @@ pub(crate) struct Serve {
     /// Invited machine on the same relay. Repeat for more machines.
     #[arg(long, requires = "relay", value_name = "ID")]
     peer: Vec<String>,
+    /// View one invited machine on loopback only. Uses the default relay key,
+    /// without registering a public phone endpoint or sharing local terminals.
+    #[arg(long, value_name = "ID[@HOST[:PORT]]",
+        conflicts_with_all = ["apps", "peer", "relay", "allow_lan", "remember", "public_host"])]
+    view_peer: Option<relay_setup::RelayRoute>,
     /// Listen on one IPv4 address. Defaults to loopback port 48222.
     #[arg(long, conflicts_with = "relay", value_name = "IP:PORT")]
     listen: Option<SocketAddrV4>,
@@ -265,11 +270,20 @@ fn names(apps: &BTreeSet<App>) -> String {
         .join(",")
 }
 
+fn peer_key(dir: &Path, id: &str) -> RemoteResult<Zeroizing<Vec<u8>>> {
+    relay_setup::validate_id(id)?;
+    let path = relay_setup::peer_key_path(dir, id);
+    Ok(Zeroizing::new(load_key_file(&path).map_err(|e| {
+        format!("missing or invalid terminal key for {id}, run terminal invite first ({e})")
+    })?))
+}
+
 fn serve(args: Serve) -> RemoteResult<()> {
     let Serve {
         name,
         apps,
         peer,
+        view_peer,
         listen,
         allow_lan,
         relay,
@@ -282,8 +296,8 @@ fn serve(args: Serve) -> RemoteResult<()> {
         pair_file,
     } = args;
     let selected = apps.map(|selection| selection.0).unwrap_or_default();
-    if selected.is_empty() && peer.is_empty() {
-        return Err("select local --apps and/or one or more remote --peer machines".into());
+    if selected.is_empty() && peer.is_empty() && view_peer.is_none() {
+        return Err("select --apps, --peer or --view-peer".into());
     }
     if peer.len() > 16 {
         return Err("a gateway supports up to 16 remote machines".into());
@@ -323,12 +337,10 @@ fn serve(args: Serve) -> RemoteResult<()> {
             let mut ids = peer;
             ids.sort();
             for id in ids {
-                relay_setup::validate_id(&id)?;
                 if (!selected.is_empty() && id == name) || routes.contains_key(&id) {
                     return Err(format!("duplicate machine ID {id}").into());
                 }
-                let key = Zeroizing::new(load_key_file(&relay_setup::peer_key_path(&keys, &id))
-                    .map_err(|e| format!("missing or invalid terminal key for {id}, run terminal invite first ({e})"))?);
+                let key = peer_key(&keys, &id)?;
                 let machine = format!("{id}@{}", target.address()).parse::<RelayTarget>()?;
                 scope.push_str(&format!("\n{id}\n{}", device::digest(&*key)));
                 routes.insert(id, Route::new(&machine, &relay_key, &key)?);
@@ -354,6 +366,19 @@ fn serve(args: Serve) -> RemoteResult<()> {
         )
     } else {
         let addr = super::address(&args)?;
+        if let Some(peer) = view_peer {
+            if !addr.ip().is_loopback() {
+                return Err("--view-peer requires a loopback address".into());
+            }
+            let dir = relay_setup::current_remote_dir()?;
+            let target = peer.resolve(|| Ok(dir.clone()))?;
+            let relay_key = Zeroizing::new(load_key_file(&relay_setup::relay_key_path(&dir))?);
+            let key = peer_key(&terminal_dir()?, target.id())?;
+            routes.insert(
+                target.id().to_owned(),
+                Route::new(&target, &relay_key, &key)?,
+            );
+        }
         let host = addr.ip().to_string();
         let (config, fingerprint) = super::server_config(&args, &host, None)?;
         let listener = TcpListener::bind(addr)?;
@@ -470,6 +495,48 @@ pub(super) fn asset(path: &str) -> (u16, &'static str, &'static [u8]) {
 mod tests {
     use super::*;
     use crate::phone::http::{read_request, read_terminal_request};
+
+    #[test]
+    fn viewer_uses_loopback_without_a_phone_route_or_local_shares() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            crate::Cli::try_parse_from(
+                [
+                    "jwm-remote",
+                    "terminal",
+                    "serve",
+                    "--view-peer",
+                    "home@relay.example",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        let crate::Command::Terminal {
+            action: Action::Serve(args),
+        } = parse(&["--listen", "127.0.0.1:0"]).unwrap().command
+        else {
+            panic!()
+        };
+        assert!(!args.allow_input && !args.remember && args.apps.is_none());
+        assert!(args.relay.relay.is_none());
+        for extra in [
+            &["--allow-lan"][..],
+            &["--apps", "all"],
+            &["--relay", "mobile"],
+            &["--peer", "other"],
+            &["--remember"],
+            &["--view-peer", "other"],
+        ] {
+            assert!(parse(extra).is_err());
+        }
+        let crate::Command::Terminal { action } =
+            parse(&["--listen", "192.168.1.1:443"]).unwrap().command
+        else {
+            panic!()
+        };
+        assert!(run(action).unwrap_err().to_string().contains("loopback"));
+    }
 
     #[test]
     fn strict_app_selection_and_invitation_versions() {

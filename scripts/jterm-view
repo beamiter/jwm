@@ -1,0 +1,203 @@
+#!/usr/bin/python3
+"""One loopback-only JTerm viewer per peer. Uses the bundled JWM terminal page."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import ssl
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+try:
+    gi.require_version("WebKit2", "4.1")
+except ValueError:
+    gi.require_version("WebKit2", "4.0")
+from gi.repository import GLib, Gtk, WebKit2
+
+# Pair only this ephemeral view. Do not arm input or select a terminal.
+PAIR = """
+const form = document.getElementById("pair-form");
+if (form.hidden) {
+    await new Promise(resolve => {
+        const observer = new MutationObserver(() => {
+            if (form.hidden) return;
+            observer.disconnect();
+            resolve();
+        });
+        observer.observe(form, {attributes:true, attributeFilter:["hidden"]});
+    });
+}
+const field = document.getElementById("pin");
+field.value = code;
+field.dispatchEvent(new Event("input"));
+form.requestSubmit();
+"""
+
+
+def matches(cert, fingerprint):
+    if not cert:
+        return False
+    der = ssl.PEM_cert_to_DER_cert(cert.get_property("certificate-pem"))
+    return hashlib.sha256(der).hexdigest() == fingerprint
+
+
+class Viewer:
+    def __init__(self, app, args):
+        self.args = args
+        self.process = None
+        self.trusted = False
+        self.pin = None
+        self.window = Gtk.ApplicationWindow(application=app)
+        title = "五终端 · " + args.peer.split("@")[0]
+        self.window.set_title(title if args.allow_input else title + " · 只读")
+        self.window.set_default_size(1140, 760)
+        self.window.set_icon_name("utilities-terminal")
+        self.window.connect("destroy", self.stop)
+        app.connect("shutdown", self.stop)
+        try:
+            self.open()
+        except (OSError, RuntimeError, ValueError, KeyError, GLib.Error) as error:
+            self.stop()
+            dialog = Gtk.MessageDialog(
+                transient_for=self.window,
+                modal=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.CLOSE,
+                text="无法打开五终端",
+            )
+            dialog.format_secondary_text(str(error))
+            dialog.run()
+            dialog.destroy()
+            self.window.destroy()
+
+    def open(self):
+        with tempfile.TemporaryDirectory(
+            prefix="jterm-view-", dir=GLib.get_user_runtime_dir()
+        ) as tmp:
+            path = Path(tmp) / "pair.json"
+            cmd = [
+                self.args.binary,
+                "terminal",
+                "serve",
+                "--view-peer",
+                self.args.peer,
+                "--listen",
+                "127.0.0.1:0",
+                "--pair-file",
+                str(path),
+            ]
+            if self.args.allow_input:
+                cmd.append("--allow-input")
+            self.process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+            deadline = time.monotonic() + 8
+            while not path.exists():
+                if self.process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("请检查 jwm-remote 版本、中继配置和终端邀请。")
+                time.sleep(0.04)
+            pair = json.loads(path.read_text())
+        self.url = pair["url"]
+        addr = urlsplit(self.url)
+        if (
+            addr.hostname != "127.0.0.1"
+            or not addr.port
+            or self.url != f"https://127.0.0.1:{addr.port}/connect"
+            or not re.fullmatch("[0-9]{8}", pair["pin"])
+        ):
+            raise ValueError("本地配对信息无效")
+        self.pin = pair["pin"]
+        self.fingerprint = pair["fingerprint"]
+        context = WebKit2.WebContext.new_ephemeral()
+        self.page = WebKit2.WebView.new_with_context(context)
+        self.page.connect("load-failed-with-tls-errors", self.verify)
+        self.page.connect("load-changed", self.loaded)
+        self.page.connect("decide-policy", self.restrict)
+        self.window.add(self.page)
+        self.window.show_all()
+        self.page.load_uri(self.url)
+        GLib.timeout_add(500, self.check)
+
+    def verify(self, view, uri, cert, _errors):
+        if self.trusted or uri != self.url or not matches(cert, self.fingerprint):
+            return False
+        self.trusted = True
+        view.get_context().allow_tls_certificate_for_host(cert, "127.0.0.1")
+        view.load_uri(self.url)
+        return True
+
+    def restrict(self, _view, decision, kind):
+        if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            if decision.get_navigation_action().get_request().get_uri() == self.url:
+                return False
+        elif kind != WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+            return False
+        decision.ignore()
+        return True
+
+    def loaded(self, view, event):
+        if (
+            event != WebKit2.LoadEvent.FINISHED
+            or not self.pin
+            or view.get_uri() != self.url
+        ):
+            return
+        secure, cert, _errors = view.get_tls_info()
+        if secure and matches(cert, self.fingerprint):
+            values = GLib.Variant("a{sv}", {"code": GLib.Variant("s", self.pin)})
+            self.pin = None
+            view.call_async_javascript_function(
+                PAIR, -1, values, None, None, None, None
+            )
+
+    def check(self):
+        if self.process and self.process.poll() is None:
+            return True
+        self.window.destroy()
+        return False
+
+    def stop(self, *_):
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.process = None
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("peer", help="ID or ID@RELAY:PORT")
+    parser.add_argument("--binary", default="jwm-remote")
+    parser.add_argument(
+        "--allow-input", action="store_true", help="allow per-tab input confirmation"
+    )
+    args = parser.parse_args()
+    key = hashlib.sha256(f"{args.peer}/{args.allow_input}".encode()).hexdigest()[:24]
+    app = Gtk.Application(application_id="org.jwm.JTermRemote.p" + key)
+
+    def activate(application):
+        windows = application.get_windows()
+        if windows:
+            windows[0].present()
+        else:
+            Viewer(application, args)
+
+    app.connect("activate", activate)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, app.quit)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,6 +12,33 @@
 
 > **允许输入相当于允许手机用该终端的账户执行命令。** 先选需要共享的应用。默认只读。不要共享正在处理重要凭据的会话。启动共享的控制台也可能在共享范围内，建议从范围外的控制台启动，或使用下面的图形配对窗口。
 
+## 两台电脑互控
+
+桌面窗口直接使用已有的 JWM 中继。每个方向用一份独立的终端邀请。两端都要有中继准入密钥 `~/.config/jwm/remote/relay.key`，并使用支持 `terminal serve --view-peer` 的新版程序。窗口需要 Python 3、PyGObject、GTK 3 和 WebKit2GTK 4.1 或 4.0。以下命令在 JWM 源码目录执行，将示例中继地址换成实际地址。
+
+1. 在控制端生成被控端的邀请，保存到用户私有目录。只通过已验证的安全通道把邀请交给被控端。邀请含长期密钥，交付后删除控制端的临时邀请，保留自动生成的 `terminals/hosts/` 下的密钥。
+
+   ```bash
+   jwm-remote terminal invite --relay home@relay.example.org:48221 --output "$XDG_RUNTIME_DIR/home.jterm"
+   ```
+
+2. 在被控端将收到的文件保存为 `~/.config/jwm/remote/home.jterm`，以桌面登录用户运行共享。只允许查看时去掉 `--allow-input`。
+
+   ```bash
+   chmod 600 ~/.config/jwm/remote/home.jterm
+   jwm-remote terminal host --invite ~/.config/jwm/remote/home.jterm --apps all --allow-input
+   ```
+
+3. 在控制端打开窗口。也可通过 `--binary /path/to/jwm-remote` 指定程序。选中标签时先只读，操作前点击 **启用输入** 并确认。窗口只列出被控端已打开的兼容标签。
+
+   ```bash
+   ./scripts/jterm-view home@relay.example.org:48221 --allow-input
+   ```
+
+4. 交换两台电脑的角色，换用另一个机器 ID（例如 `office`）重复上述步骤。两个方向可以同时使用。关闭窗口只断开当前查看连接。要停止本机共享，在本机结束 `terminal host`。
+
+窗口为每次会话在 `127.0.0.1` 申请一个临时 HTTPS 端口，核对本次证书指纹后自动配对。无需配置手机端口或信任系统级证书。临时会话过期后重新打开窗口即可。只使用命令行时，可以运行 `jwm-remote terminal serve --view-peer home@relay.example.org:48221`，在本机浏览器打开程序输出的地址并核对指纹、输入配对码。
+
 ## 中文启动向导
 
 在离线包目录运行 `./bin/jterm-phone`。从源码构建时可将新版 `jwm-remote` 加入 `PATH` 后运行 `./scripts/jterm-phone`。向导只收集本次运行参数，密钥一栏填写文件路径。需要同一网络试用时选 **1**。已经有公网中继时，在网关选 **3** 分别生成邀请，在目标机选 **4** 加入，最后回网关选 **2**，输入要汇集的机器 ID。选择 **5** 可以撤销已配对的浏览器。
