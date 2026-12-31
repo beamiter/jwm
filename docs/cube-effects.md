@@ -88,6 +88,19 @@ animations, setting `speed = "instant"` or using a zero duration switches
 directly between faces. The sky and reflections follow the rotation. A
 stationary drag and a settled selection need no animation frames.
 
+The opening monitor owns the switcher across output boundaries. If the
+monitor disappears the switcher closes and releases its grabs. Withdrawing
+the selected window ends the gesture immediately. The next face is a preview.
+A pending release followed by Enter cannot promote it. Navigate again or
+double-click to choose it. Closing another face keeps the current window
+selected by identity.
+
+The X11 compositor keeps thumbnail attachments on the GPU and flips their
+sampling coordinates on the face. A live window fallback keeps its original
+orientation. Both renderers create captions on selection. See the
+[overview acceptance and measurement record](benchmarks/overview-20261231/README.md)
+for the input paths, renderer coverage and hardware procedure.
+
 On Wayland DRM/KMS the prism samples the live textures of windows on
 the overview monitor. For windows visible only on that monitor, JWM skips
 the ordinary window pass, including shadows and blur. Tab bars and hover
