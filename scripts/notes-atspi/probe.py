@@ -1393,9 +1393,12 @@ def main():
     special.add_argument("--tag-literal-broad", action="store_true")
     special.add_argument("--tag-letter-broad", action="store_true")
     special.add_argument("--saturated-tags", action="store_true")
+    args.add_argument("--receipt-json", type=Path)
     args.add_argument("--ascii-prefix", action="store_true")
     args.add_argument("--code-dense", action="store_true")
     opt = args.parse_args()
+    if opt.saturated_tags != (opt.receipt_json is not None):
+        args.error("--saturated-tags and --receipt-json must be used together")
     if opt.code_dense and not opt.tagged_broad:
         args.error("--code-dense requires --tagged-broad")
     if opt.ascii_prefix and not opt.special_fold_broad:
@@ -1499,6 +1502,8 @@ def main():
         expected = TAG_LITERAL_SUCCESS
     elif opt.single_letter_broad:
         expected = "notes-single-letter-actionable-order-and-replacement-observed"
+    if opt.saturated_tags and outcome == expected:
+        saturated_tags.write_receipt(opt.receipt_json, result)
     return 0 if outcome == expected else 1
 
 

@@ -64,7 +64,8 @@ jobs:
               dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -noreset' \
                 /usr/bin/python3 scripts/notes-atspi/probe.py --notes "$RUNNER_TEMP/notes-saturated-tags-paired/$variant" \
                 --expect broad-filter --saturated-tags --benchmark-label "$variant" \
-                | tee "$RUNNER_TEMP/notes-saturated-tags-paired/session-$index.jsonl"
+                --receipt-json "$RUNNER_TEMP/notes-saturated-tags-paired/session-$index.jsonl" \
+                2>&1 | tee "$RUNNER_TEMP/notes-saturated-tags-paired/session-$index.log"
             rmdir "$runtime" 2>/dev/null || true
           done
           /usr/bin/python3 scripts/notes-atspi/saturated_tags.py \
@@ -76,6 +77,7 @@ jobs:
           name: notes-saturated-tags-paired-${{ env.CANDIDATE }}
           path: |
             ${{ runner.temp }}/notes-saturated-tags-paired/session-*.jsonl
+            ${{ runner.temp }}/notes-saturated-tags-paired/session-*.log
             ${{ runner.temp }}/notes-saturated-tags-paired/summary.json
             ${{ runner.temp }}/notes-saturated-tags-paired/binary-sha256.txt
             ${{ runner.temp }}/notes-saturated-tags-paired/toolchain.txt

@@ -4,6 +4,8 @@ from enum import Enum
 import json
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 
@@ -52,6 +54,48 @@ class SaturatedTagTests(unittest.TestCase):
             corrupt[0][field] = bad
             with self.assertRaises(ValueError):
                 sat.summarize(corrupt, "a"*40, "b"*40)
+
+    def test_receipt_is_exclusive_and_single_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"session.jsonl"
+            result = dict(outcome=sat.SUCCESS, variant="baseline")
+            with self.assertRaises(ValueError):
+                sat.write_receipt(path, dict(outcome="failure"))
+            self.assertFalse(path.exists())
+            sat.write_receipt(path, result)
+            self.assertEqual(json.loads(path.read_text()), result)
+            self.assertEqual(len(path.read_text().splitlines()), 1)
+            with self.assertRaises(FileExistsError):
+                sat.write_receipt(path, dict(outcome=sat.SUCCESS, variant="candidate"))
+            self.assertEqual(json.loads(path.read_text()), result)
+
+    def test_summary_cli_rejects_missing_truncated_and_duplicate_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = [root/f"session-{i}.jsonl" for i in range(4)]
+            for path, variant in zip(paths, sat.ORDER):
+                sample = {q: dict(matches=n, visible_to_actionable_ms=8., worker_ms=3.)
+                          for q, n in sat.COUNTS.items()}
+                sat.write_receipt(path, dict(variant=variant, outcome=sat.SUCCESS,
+                    backend="x11", notes=128, gtk_positive_control="action-observed",
+                    warm_index=True, saturated_tags_fixture=True, samples=[sample]*3))
+                path.with_suffix(".log").write_text("SpiRegistry daemon is running\n")
+            output = root/"summary.json"
+            argv = [sys.executable, sat.__file__, *map(str, paths), "--baseline-sha", "a"*40,
+                    "--candidate-sha", "b"*40, "--output", str(output)]
+            run = lambda: subprocess.run(argv, capture_output=True, timeout=5)
+            self.assertEqual(run().returncode, 0)
+            self.assertEqual(json.loads(output.read_text())["order"], list(sat.ORDER))
+            valid = paths[0].read_text()
+            for invalid in (None, valid[:20], valid + valid):
+                output.unlink(missing_ok=True)
+                paths[0].unlink(missing_ok=True)
+                if invalid is not None:
+                    paths[0].write_text(invalid)
+                self.assertNotEqual(run().returncode, 0)
+                self.assertFalse(output.exists())
+            paths[0].write_text(valid)
+            self.assertEqual(run().returncode, 0)
 
     def test_trace_strict_count(self):
         with tempfile.TemporaryDirectory() as directory:

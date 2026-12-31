@@ -197,6 +197,14 @@ def check(p, atspi, current, window, send, transport_error, notebook,
     return SUCCESS
 
 
+def write_receipt(path, result):
+    """Separate successful probe data from D-Bus/Xvfb and AT-SPI messages."""
+    if result.get("outcome") != SUCCESS:
+        raise ValueError("only successful saturated-tag probes produce a receipt")
+    with path.open("x", encoding="utf8") as stream:
+        stream.write(json.dumps(result, allow_nan=False) + "\n")
+
+
 def summarize(receipts, baseline, candidate):
     if len(receipts) != 4 or baseline == candidate or any(
             len(s) != 40 or any(c not in "0123456789abcdef" for c in s)
