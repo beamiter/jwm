@@ -133,6 +133,7 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
                 check=True, timeout=5,
             )
             wait(exact_text)
+        return original
     except (AssertionError, subprocess.SubprocessError, OSError) as error:
         try:
             raw_focus = subprocess.run(
@@ -146,3 +147,34 @@ def paste_exact_fixture(wait, location, target, dialog, window_coords):
             f"raw_focus={raw_focus!r}, click_point={click_point}, "
             f"atspi_chars={last_length}, returned_chars={last_read_length}, expected_chars={len(target)}"
         ) from error
+
+
+def submission_witness(location, original, target, dialog):
+    """Bounded observation; never expose the fixture path or editable text."""
+    entry = location()
+    same_entry = original is not None and entry is not None and entry == original
+    count = exact = None
+    if same_entry:
+        text = entry.queryText()
+        count = text.characterCount
+        exact = count == len(target) and text.getText(0, count) == target
+    # Observe X11 focus last, immediately before the sole native key event.
+    focus = subprocess.run(
+        ["xdotool", "getwindowfocus", "-f"], capture_output=True, text=True,
+        timeout=3, check=False,
+    )
+    raw_focus = focus.stdout.strip() if focus.returncode == 0 else None
+    return {
+        "dialog": dialog, "raw_focus": raw_focus,
+        "same_entry": same_entry, "chars": count, "target_chars": len(target),
+        "exact": exact,
+    }
+
+
+def submit_exact_fixture(location, original, target, dialog):
+    """One native Return only after the post-paste receiver is still exact."""
+    witness = submission_witness(location, original, target, dialog)
+    if not (witness["raw_focus"] == dialog and witness["same_entry"] and witness["exact"]):
+        raise AssertionError(f"Chooser submit receiver not confirmed: {witness}")
+    subprocess.run(["xdotool", "key", "Return"], check=True, timeout=5)
+    return witness

@@ -1338,7 +1338,7 @@ mod tests {
                                     (line.start_index() + line.length()).min(range.end as i32);
                                 if start < end {
                                     let rect = layout.index_to_pos(line.start_index());
-                                    for x in line.x_ranges(start, end).chunks_exact(2) {
+                                    for x in line.x_ranges(start, end).as_chunks::<2>().0 {
                                         cr.rectangle(
                                             f64::from(x[0]) / units,
                                             f64::from(rect.y()) / units,

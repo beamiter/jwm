@@ -131,7 +131,7 @@ class ChooserPasteTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "stage=confirm-focus"):
                     chooser_entry.paste_exact_fixture(wait, location, target, "123", 1)
             elif clipboard_matches and actual == target and retain_focus:
-                chooser_entry.paste_exact_fixture(wait, location, target, "123", 1)
+                self.assertIs(chooser_entry.paste_exact_fixture(wait, location, target, "123", 1), entry)
             else:
                 stage = ("confirm-focus" if not retain_focus else
                          "paste" if clipboard_matches else "clipboard")
@@ -164,6 +164,55 @@ class ChooserPasteTest(unittest.TestCase):
 
     def test_stale_clipboard_never_pastes(self):
         self.assertEqual(self.exercise("", clipboard_matches=False), ["click", "owned", "readback", "released"])
+
+
+class ChooserSubmitTest(unittest.TestCase):
+    def exercise(self, *, focus="123", focus_ok=True, actual="/fixture/中文.srt",
+                 same=True, missing=False):
+        target="/fixture/中文.srt"
+        original=SimpleNamespace(queryText=lambda: SimpleNamespace(
+            characterCount=len(actual), getText=lambda start,end:actual[start:end]))
+        current=None if missing else original if same else object()
+        events=[]
+
+        def run(argv, **kwargs):
+            events.append(argv)
+            if argv==["xdotool","getwindowfocus","-f"]:
+                return SimpleNamespace(returncode=0 if focus_ok else 1, stdout=focus+"\n")
+            self.assertEqual(argv, ["xdotool","key","Return"])
+            self.assertTrue(kwargs["check"])
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(chooser_entry.subprocess,"run",run):
+            if focus=="123" and focus_ok and same and not missing and actual==target:
+                witness=chooser_entry.submit_exact_fixture(lambda:current,original,target,"123")
+                self.assertTrue(witness["exact"])
+                self.assertEqual(witness["chars"],len(target))
+                self.assertNotIn(target,repr(witness))
+            else:
+                with self.assertRaisesRegex(AssertionError,"Chooser submit receiver not confirmed") as error:
+                    chooser_entry.submit_exact_fixture(lambda:current,original,target,"123")
+                self.assertNotIn(target,str(error.exception))
+        return events
+
+    def test_only_one_return_after_exact_entry_and_dialog(self):
+        self.assertEqual(self.exercise(),[
+            ["xdotool","getwindowfocus","-f"],["xdotool","key","Return"]])
+
+    def test_witness_refuses_misdirected_or_unavailable_focus(self):
+        for kwargs in (dict(focus="321"),dict(focus_ok=False)):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.exercise(**kwargs),[["xdotool","getwindowfocus","-f"]])
+
+    def test_witness_refuses_replaced_or_missing_entry(self):
+        for kwargs in (dict(same=False),dict(missing=True)):
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(self.exercise(**kwargs),[["xdotool","getwindowfocus","-f"]])
+
+    def test_witness_refuses_changed_or_extra_text(self):
+        for actual in ("/fixture/另文.srt","/fixture/中文.srt extra",""):
+            with self.subTest(actual=actual):
+                self.assertEqual(self.exercise(actual=actual),[["xdotool","getwindowfocus","-f"]])
 
 
 if __name__ == "__main__":

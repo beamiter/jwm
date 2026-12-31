@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Exercise native Video subtitle timing on a private D-Bus and X11 session."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,7 +10,8 @@ import shutil
 import tempfile
 import time
 
-from chooser_entry import focused_location, paste_exact_fixture
+from chooser_entry import (focused_location, paste_exact_fixture,
+                           submission_witness, submit_exact_fixture)
 from subtitle_pixel_region import fixture_filter, screenshot_clock, subtitle_pixels
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -91,8 +93,11 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
             if parent.name==title:return True
             parent=parent.parent
         return False
-    def file_dialog(title,file):
-        dialog=wait(lambda:windows(title))[0]
+    def file_dialog(title,file,stage):
+        dialogs=wait(lambda:windows(title))
+        assert len(dialogs)==1, ("ambiguous subtitle chooser",dialogs)
+        dialog=dialogs[0]
+        assert int(subprocess.check_output(["xdotool","getwindowpid",dialog],timeout=3))==process.pid
         subprocess.run(["xdotool","windowfocus","--sync",dialog,"key","ctrl+l"],check=True,timeout=5)
         def location():
             for node in nodes():
@@ -103,11 +108,43 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
                 except (GLib.Error,NotImplementedError):
                     continue
             return None
-        paste_exact_fixture(wait, location, str(file.resolve(strict=True)), dialog, pyatspi.WINDOW_COORDS)
-        print("NATIVE_SUBTITLE_CHOOSER exact_fixture_path=True",flush=True)
-        # Do not send a second input while the chooser is resolving the path.
-        subprocess.run(["xdotool","key","Return"],check=True,timeout=5)
-        wait(lambda:not windows(title))
+        target=str(file.resolve(strict=True))
+        original=None
+        before=None
+        try:
+            original=paste_exact_fixture(wait,location,target,dialog,pyatspi.WINDOW_COORDS)
+            print("NATIVE_SUBTITLE_CHOOSER exact_fixture_path=True",flush=True)
+            # The clipboard owner's teardown or asynchronous chooser completion
+            # must not redirect Return. Never refocus/retry or send a second key.
+            before=submit_exact_fixture(location,original,target,dialog)
+            print("NATIVE_SUBTITLE_SUBMIT "+json.dumps({"stage":stage,**before}),flush=True)
+            wait(lambda:not windows(title))
+        except Exception:
+            # No input, window activation or retry after a failed submit.
+            # Retain only bounded fixture state and a screenshot of our own
+            # dialog, before the separate playback-information diagnostic.
+            try:
+                mapped=dialog in windows(title)
+                owner=mapped and int(subprocess.check_output(
+                    ["xdotool","getwindowpid",dialog],timeout=3))==process.pid
+                print("NATIVE_SUBTITLE_SUBMIT_FAILURE "+json.dumps({
+                    "stage":stage,"before":before,
+                    "original_dialog_mapped":mapped,"owner_matches":owner,
+                }),flush=True)
+                if owner and args.evidence_dir is not None:
+                    subprocess.run(["import","-window",dialog,
+                        str(root/("chooser-"+stage+"-failure.png"))],
+                        check=True,timeout=5)
+            except Exception as error:
+                print(f"NATIVE_SUBTITLE_SUBMIT_FAILURE window witness unavailable: {type(error).__name__}",flush=True)
+            try:
+                after=submission_witness(location,original,target,dialog)
+                print("NATIVE_SUBTITLE_SUBMIT_FAILURE_ENTRY "+json.dumps({
+                    "stage":stage,"after":after,
+                }),flush=True)
+            except Exception as error:
+                print(f"NATIVE_SUBTITLE_SUBMIT_FAILURE entry witness unavailable: {type(error).__name__}",flush=True)
+            raise
     def playback_failure_witness():
         # Collect only after failure so this window cannot alter cue timing.
         button=next((n for n in nodes() if n.name=="Playback information"
@@ -173,7 +210,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         call(interface,"Pause")
         wait(lambda:value("PlaybackStatus").unpack()=="Paused" and value("CanSeek").unpack())
         assert windows("^Load subtitles$")==[dialog]
-        file_dialog("^Load subtitles$",cue)
+        file_dialog("^Load subtitles$",cue,"stale")
         wait(lambda:value("CanSeek").unpack() and value("PlaybackStatus").unpack()=="Paused")
         time.sleep(.2)
         seek(2.4)
@@ -181,7 +218,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         assert track_id()==second and abs(stale-plain)<=10,(first,second,plain,stale)
         wait(lambda:any(n.name=="Video changed. Choose subtitles for the current video." for n in nodes()))
         print("PASS previous subtitle chooser cannot affect the next occurrence of the same file")
-        click("Load subtitles…");file_dialog("^Load subtitles$",cue)
+        click("Load subtitles…");file_dialog("^Load subtitles$",cue,"current")
         delay=wait(lambda:next((n for n in nodes() if n.getRoleName()=="spin button" and n.queryValue().minimumValue==-60. and n.getState().contains(pyatspi.STATE_SENSITIVE)),None))
         wait(lambda:value("CanSeek").unpack() and value("PlaybackStatus").unpack()=="Paused")
         time.sleep(.2)
@@ -244,7 +281,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     finally:
         if args.evidence_dir is not None:
             args.evidence_dir.mkdir(parents=True,exist_ok=True)
-            for stage in ("plain","stale","base","later","reset","reset-followup","before-earlier","earlier"):
+            for stage in ("plain","stale","base","later","reset","reset-followup","before-earlier","earlier","chooser-stale-failure","chooser-current-failure"):
                 image=root/(stage+".png")
                 if image.is_file():
                     shutil.copyfile(image,args.evidence_dir/image.name)
