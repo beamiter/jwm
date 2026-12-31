@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import shutil
 import sqlite3
 import struct
@@ -142,7 +143,22 @@ def process_children(pid):
     return children
 
 
-def sample(pid, root, probe):
+def exited(pid):
+    # During exit procfs can deny fd/0 or exe access before the process
+    # disappears. Never count an unreadable child as a verified probe.
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    try:
+        events = select.poll()
+        events.register(fd, select.POLLIN)
+        return any(mask & (select.POLLIN | select.POLLHUP) for _, mask in events.poll(10))
+    finally:
+        os.close(fd)
+
+
+def sample(pid, root, probe, counters=None):
     """One best-effort process tree sample. Count shared RSS in each process."""
     children = process_children(pid)
     pending, rss, pinned = [pid], {}, {}
@@ -171,8 +187,24 @@ def sample(pid, root, probe):
         except (FileNotFoundError, ProcessLookupError):
             if child == pid:
                 raise
-    # Exclude workers that exited during the sample from concurrency checks.
-    active = {p: name for p, name in pinned.items() if Path(f"/proc/{p}/fd/0").exists()}
+        except PermissionError:
+            if child == pid or not exited(child):
+                raise
+            if counters is not None:
+                counters["denied_during_exit"] += 1
+    # A process can exit between reading the first and last child.
+    active = {}
+    for child, name in pinned.items():
+        try:
+            assert Path(f"/proc/{child}/fd/0").samefile(root / name), name
+            active[child] = name
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            if not exited(child):
+                raise
+            if counters is not None:
+                counters["denied_during_exit"] += 1
     return rss, active
 
 
@@ -190,7 +222,7 @@ def record_tree(pid, root, output, ready, stop, playing, ceiling):
         while not stop.is_set():
             start = time.monotonic_ns()
             phase = int(playing.is_set())
-            rss, active = sample(pid, root, probe)
+            rss, active = sample(pid, root, probe, peaks)
             end = time.monotonic_ns()
             total, probes = sum(rss.values()), sum(rss[p] for p in active)
             writer.writerow([start, end-start, phase, rss[pid], total, probes, len(rss),
