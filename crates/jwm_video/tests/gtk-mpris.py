@@ -108,6 +108,15 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         subprocess.run(["xdotool","windowfocus","--sync",window],timeout=4,check=True)
     def current_track():
         return value("Metadata").lookup_value("mpris:trackid",None).unpack()
+    def stable_identity(expected_track, path):
+        # Read the real D-Bus property repeatedly while this window owns
+        # the service. Source identity is stable, not the clock position.
+        for _ in range(8):
+            metadata=value("Metadata")
+            track=metadata.lookup_value("mpris:trackid",None)
+            assert track.get_type_string()=="o" and track.unpack()==expected_track
+            assert metadata.lookup_value("xesam:url",None).unpack()==path.as_uri()
+            assert metadata.lookup_value("xesam:title",None).unpack()==path.name
     try:
         wait(lambda: value("PlaybackStatus").unpack()=="Playing")
         wait(lambda: value("Position").unpack()>150_000)
@@ -118,6 +127,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         assert metadata.lookup_value("mpris:length",None).unpack()>=9_000_000
         pause=wait(lambda: button("Pause"));assert pause.queryAction().doAction(0)
         wait(lambda: value("PlaybackStatus").unpack()=="Paused")
+        stable_identity(track.unpack(),video)
         slider=wait(timeline)
         # The system may send a burst before even the first flush has
         # finished. Each relative jump must continue the previous one.
@@ -237,6 +247,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         assert value("Rate").unpack()==1.5,"normal GUI restart must restore saved speed"
         restored=value("Metadata").lookup_value("mpris:trackid",None).unpack()
         assert restored!=track.unpack(),"new process owns a new track identity"
+        stable_identity(restored,video)
         call(interface,"Stop");wait(lambda:value("PlaybackStatus").unpack()=="Stopped")
         assert read_positions()==(0,0)
         for second_command in ("Pause", "PlayPause"):
@@ -264,6 +275,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         second_window,=windows()-{first_window}
         second_track=current_track()
         call(interface,"Pause");wait(lambda:value("PlaybackStatus").unpack()=="Paused")
+        stable_identity(second_track,explicit)
         start=len(signals)
         call(interface,"SetPosition",GLib.Variant("(ox)",(second_track,4_000_000)))
         wait(lambda:abs(value("Position").unpack()-4_000_000)<150_000
@@ -279,6 +291,7 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         assert not any(n=="Seeked" for n,_ in signals[start:]),signals[start:]
         focus(first_window)
         wait(lambda:current_track()==restored and abs(value("Position").unpack()-4_000_000)<150_000)
+        stable_identity(restored,video)
         start=len(signals)
         call(interface,"SetPosition",GLib.Variant("(ox)",(restored,0)))
         wait(lambda:read_positions()==(0,0) and first_slider.currentValue==0
@@ -305,7 +318,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-gtk-") as temporary:
         wait(lambda:abs(value("Position").unpack()-1_500_000)<150_000)
         focus(second_window)
         wait(lambda:current_track()==second_track and abs(value("Position").unpack()-4_000_000)<150_000)
+        stable_identity(second_track,explicit)
         print("PASS the selected player's last confirmed time survives a focus round trip")
+        print("PASS repeated MPRIS metadata preserves exact per-source URI, title and generation across reopen and focus")
         # Exercise the GTK EOS handler, which pauses before a later Play.
         call(interface,"SetPosition",GLib.Variant("(ox)",(second_track,9_500_000)))
         wait(lambda:abs(value("Position").unpack()-9_500_000)<100_000)

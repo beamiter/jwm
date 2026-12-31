@@ -151,12 +151,18 @@ impl Controls for MediaControls {
             return Snapshot::default();
         };
         let engine = &player.engine;
-        let (source_id, uri, title) = {
+        let (source_id, track_id, uri, title) = {
             let source = engine.inner.source.lock().ok();
             let Some(source) = source.as_deref().and_then(Option::as_ref) else {
                 return Snapshot::default();
             };
-            (source.id, source.uri(), source.title())
+            let identity = source.mpris_identity();
+            (
+                source.id,
+                identity.track_id.clone(),
+                identity.uri.clone(),
+                identity.title.clone(),
+            )
         };
         let can_play = !engine.knowledge_media_pending();
         let mut seek = gstreamer::query::Seeking::new(gstreamer::Format::Time);
@@ -173,11 +179,7 @@ impl Controls for MediaControls {
             } else {
                 "Stopped"
             },
-            track_id: Some(format!(
-                "/org/jwm/Video/process_{}/track_{}",
-                std::process::id(),
-                source_id
-            )),
+            track_id: Some(track_id),
             uri,
             title,
             length_us: (duration > 0.).then_some((duration * 1_000_000.) as i64),

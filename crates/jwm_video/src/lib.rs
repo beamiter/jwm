@@ -231,10 +231,16 @@ enum MediaSource {
     Local(LocalSource),
     Remote(String),
 }
+struct MprisIdentity {
+    track_id: String,
+    uri: String,
+    title: String,
+}
 struct Source {
     id: u64,
     media: MediaSource,
     recent_recorded: bool,
+    mpris: OnceLock<MprisIdentity>,
 }
 impl Source {
     fn local(&self) -> Option<&LocalSource> {
@@ -242,6 +248,22 @@ impl Source {
             MediaSource::Local(local) => Some(local),
             _ => None,
         }
+    }
+    // A Source's media and generation are immutable until replacement.
+    // GIO URI escaping and object-path construction need not be repeated
+    // on each 33 ms publication or live D-Bus property read. Keep this
+    // cache on the Source itself, never across a reopen or a new window;
+    // position, capabilities and volume remain live observations.
+    fn mpris_identity(&self) -> &MprisIdentity {
+        self.mpris.get_or_init(|| MprisIdentity {
+            track_id: format!(
+                "/org/jwm/Video/process_{}/track_{}",
+                std::process::id(),
+                self.id
+            ),
+            uri: self.uri(),
+            title: self.title(),
+        })
     }
     fn uri(&self) -> String {
         match &self.media {
@@ -939,6 +961,7 @@ impl Engine {
             id,
             media,
             recent_recorded: false,
+            mpris: OnceLock::new(),
         });
         let (saved, anchor, verified) = match start {
             SourceStart::Normal(saved) => (saved, None, false),
@@ -2423,6 +2446,70 @@ fn write_track_label(
 #[cfg(test)]
 mod tests {
     use super::{gst, native_memory_caps, short_srt};
+
+    #[test]
+    fn mpris_identity_is_scoped_to_source_and_preserves_uri_policy() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let metadata = file.metadata().unwrap();
+        let make_local = |id, path, display_path_only| super::Source {
+            id,
+            media: super::MediaSource::Local(super::LocalSource {
+                file: file.try_clone().unwrap(),
+                path,
+                version: super::FileVersion::from(&metadata),
+                stamp: super::resume::stamp(&metadata),
+                display_path_only,
+            }),
+            recent_recorded: false,
+            mpris: std::sync::OnceLock::new(),
+        };
+        let paths = [
+            PathBuf::from("/tmp/中文 #? video.mp4"),
+            PathBuf::from(std::ffi::OsString::from_vec(
+                b"/tmp/raw-\xff video.mp4".to_vec(),
+            )),
+        ];
+        for path in paths {
+            let local = make_local(7, path.clone(), false);
+            let verified = make_local(8, path.clone(), true);
+            let reopened = make_local(9, path, false);
+            for source in [&local, &verified, &reopened] {
+                let identity = source.mpris_identity();
+                assert!(std::ptr::eq(identity, source.mpris_identity()));
+                assert_eq!(identity.uri, source.uri());
+                assert_eq!(identity.title, source.title());
+                assert_eq!(
+                    identity.track_id,
+                    format!(
+                        "/org/jwm/Video/process_{}/track_{}",
+                        std::process::id(),
+                        source.id
+                    )
+                );
+            }
+            assert!(verified.mpris_identity().uri.is_empty());
+            assert_ne!(
+                local.mpris_identity().track_id,
+                reopened.mpris_identity().track_id
+            );
+            assert_eq!(local.mpris_identity().uri, reopened.mpris_identity().uri);
+        }
+        let remote_uri = "https://example.invalid/video%20name?x=a%23b";
+        let remote = super::Source {
+            id: 10,
+            media: super::MediaSource::Remote(remote_uri.into()),
+            recent_recorded: false,
+            mpris: std::sync::OnceLock::new(),
+        };
+        assert_eq!(remote.mpris_identity().uri, remote_uri);
+        assert_eq!(remote.mpris_identity().title, remote_uri);
+        assert_eq!(
+            remote.mpris_identity().track_id,
+            format!("/org/jwm/Video/process_{}/track_10", std::process::id())
+        );
+    }
 
     #[test]
     fn timeline_checks_the_live_plugin_version_and_direct_parent() {
