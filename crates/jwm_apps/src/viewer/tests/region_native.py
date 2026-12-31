@@ -146,6 +146,10 @@ with tempfile.TemporaryDirectory(
     )
     for key in ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]:
         env.pop(key, None)
+    # The opt-in debug host trace travels only to the owned fixture log.
+    # It cannot admit a frame or change the existing input/timeout gates.
+    if a.two_windows:
+        env["JWM_PICTURE_ZOOM_TRACE"] = "1"
 
     def cmd(*args):
         return (

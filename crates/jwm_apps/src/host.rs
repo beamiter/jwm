@@ -61,6 +61,65 @@ struct NativeWindow {
     mods: ModifiersState,
     canvas: Option<cairo::ImageSurface>,
     last_click: Option<Instant>,
+    #[cfg(debug_assertions)]
+    last_zoom_present: Option<PictureZoomState>,
+}
+// Opt-in, private-fixture-only diagnostics. Release builds contain no
+// trace path. Record only the exact 1:1 key class and boolean view state;
+// never record typed text, paths, titles or unrelated keys.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PictureZoomState {
+    fit: bool,
+    actual: bool,
+    focused: bool,
+}
+#[cfg(debug_assertions)]
+fn picture_zoom_state(app: &App) -> Option<PictureZoomState> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("JWM_PICTURE_ZOOM_TRACE").as_deref() == Some(OsStr::new("1"))
+    }) {
+        return None;
+    }
+    let crate::app::Document::Image(viewer) = &app.document else {
+        return None;
+    };
+    Some(PictureZoomState {
+        fit: viewer.fit,
+        actual: viewer.actual_pixels(),
+        focused: app.focused,
+    })
+}
+#[cfg(debug_assertions)]
+fn picture_zoom_trace(
+    id: WindowId,
+    stage: &str,
+    state: PictureZoomState,
+    flags: Option<(bool, bool, bool, bool, bool)>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    // All data is bounded, and no trace changes event routing or redraw.
+    if COUNT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 64).then_some(n + 1)
+        })
+        .is_ok()
+    {
+        let elapsed = START.get_or_init(Instant::now).elapsed().as_micros();
+        let key = flags.map(|(logical_one, physical_one, synthetic, pressed, mods_empty)|
+            format!("logical_one={logical_one} physical_one={physical_one} synthetic={synthetic} pressed={pressed} mods_empty={mods_empty}"));
+        eprintln!(
+            "JWM_PICTURE_ZOOM window={} stage={stage} us={elapsed} fit={} actual={} focused={} key={}",
+            u64::from(id),
+            state.fit,
+            state.actual,
+            state.focused,
+            key.as_deref().unwrap_or("none")
+        );
+    }
 }
 struct Host {
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
@@ -547,6 +606,8 @@ impl Host {
                 mods: ModifiersState::empty(),
                 canvas: None,
                 last_click: None,
+                #[cfg(debug_assertions)]
+                last_zoom_present: None,
             },
         );
         Ok(())
@@ -725,6 +786,37 @@ impl ApplicationHandler<UserEvent> for Host {
             adapter.process_event(&native.window, &event);
         }
         let ime_target = native.app.ime_target();
+        #[cfg(debug_assertions)]
+        let zoom_key = if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } = &event
+        {
+            use winit::keyboard::{Key, KeyCode, PhysicalKey};
+            let logical = matches!(&event.logical_key, Key::Character(key) if key == "1");
+            let physical = matches!(
+                event.physical_key,
+                PhysicalKey::Code(KeyCode::Digit1 | KeyCode::Numpad1)
+            );
+            if (logical || physical)
+                && let Some(state) = picture_zoom_state(&native.app)
+            {
+                let flags = (
+                    logical,
+                    physical,
+                    *is_synthetic,
+                    event.state == ElementState::Pressed,
+                    native.mods.is_empty(),
+                );
+                picture_zoom_trace(id, "key-before", state, Some(flags));
+                Some(flags)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         match event {
             WindowEvent::CloseRequested => native.app.close(),
             WindowEvent::ModifiersChanged(mods) => native.mods = mods.state(),
@@ -804,7 +896,13 @@ impl ApplicationHandler<UserEvent> for Host {
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
-                native.app.key(&event, native.mods, &mut self.clipboard)
+                native.app.key(&event, native.mods, &mut self.clipboard);
+                #[cfg(debug_assertions)]
+                if let Some(flags) = zoom_key
+                    && let Some(state) = picture_zoom_state(&native.app)
+                {
+                    picture_zoom_trace(id, "key-after", state, Some(flags));
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => native.app.ime(text, true),
             WindowEvent::Ime(Ime::Preedit(text, _)) => native.app.ime(text, false),
@@ -912,12 +1010,21 @@ impl NativeWindow {
         // Register before polling to cover completion during this tick.
         self.app.install_preview_wake(&self.preview_wake);
         let ime_target = self.app.ime_target();
+        #[cfg(debug_assertions)]
+        let before_zoom_tick = picture_zoom_state(&self.app);
         if self.app.tick() {
             // The timer may consume a copy result before its wake event.
             // Publish the staged link on either polling path.
             self.app.apply_knowledge_clipboard(clipboard);
             self.sync_ime_target(ime_target);
             self.refresh_title_and_redraw();
+        }
+        #[cfg(debug_assertions)]
+        if let Some(state) = picture_zoom_state(&self.app)
+            && before_zoom_tick
+                .is_some_and(|before| before.fit != state.fit || before.actual != state.actual)
+        {
+            picture_zoom_trace(self.window.id(), "tick-changed", state, None);
         }
     }
 
@@ -1003,6 +1110,13 @@ impl NativeWindow {
         }
         self.window.pre_present_notify();
         buffer.present()?;
+        #[cfg(debug_assertions)]
+        if let Some(state) = picture_zoom_state(&self.app)
+            && self.last_zoom_present != Some(state)
+        {
+            self.last_zoom_present = Some(state);
+            picture_zoom_trace(self.window.id(), "presented", state, None);
+        }
         #[cfg(feature = "accessibility")]
         {
             drop(data);
