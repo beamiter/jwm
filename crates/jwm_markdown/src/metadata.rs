@@ -224,9 +224,13 @@ fn tags_with_span_policy<const FAST: bool>(text: &str) -> std::collections::BTre
         // notes on the direct insertion path, avoiding an extra lookup for
         // their typically small number of distinct tags.
         if text.len() >= 1024 {
-            extract_inline_tags::<true>(text, frontmatter_end, spans, &mut result);
+            if has_repeated_cased_tag_prefix(text) {
+                extract_inline_tags::<true, true>(text, frontmatter_end, spans, &mut result);
+            } else {
+                extract_inline_tags::<true, false>(text, frontmatter_end, spans, &mut result);
+            }
         } else {
-            extract_inline_tags::<false>(text, frontmatter_end, spans, &mut result);
+            extract_inline_tags::<false, false>(text, frontmatter_end, spans, &mut result);
         }
     }
     if result.len() > 64 {
@@ -311,7 +315,35 @@ fn push_yaml_tag(raw: &str, out: &mut std::collections::BTreeSet<String>) {
     }
 }
 
-fn extract_inline_tags<const REUSE: bool>(
+// This is an admission hint only: it neither adds nor removes tags.
+// Sample no more than the first 256 bytes and eight possible tokens.
+// The ordinary parser stays unchanged unless an identical cased token
+// repeats in the sample. The actual parser still checks all code bounds,
+// source token limits, and the distinct-tag quota.
+fn has_repeated_cased_tag_prefix(text: &str) -> bool {
+    let prefix = &text[..text.floor_char_boundary(text.len().min(256))];
+    let mut seen = [""; 8];
+    let mut count = 0;
+    for (pos, _) in prefix.match_indices('#').take(8) {
+        let rest = &prefix[pos + 1..];
+        let Some(end) = rest.find(|ch: char| {
+            !(ch.is_alphanumeric() || matches!(ch, '\u{0300}'..='\u{036f}' | '-' | '_' | '/'))
+        }) else {
+            continue;
+        };
+        let token = &rest[..end];
+        if token.chars().any(char::is_uppercase) {
+            if seen[..count].contains(&token) {
+                return true;
+            }
+            seen[count] = token;
+            count += 1;
+        }
+    }
+    false
+}
+
+fn extract_inline_tags<const REUSE: bool, const CACHE: bool>(
     text: &str,
     min_offset: usize,
     spans: &[std::ops::Range<usize>],
@@ -321,6 +353,8 @@ fn extract_inline_tags<const REUSE: bool>(
     // Directly insert the first 64 valid candidates. If the set still
     // has room after that, repetitions are proven to have occurred.
     let mut direct = 64;
+    let mut recently_folded: [&str; 4] = [""; 4];
+    let mut next_folded = 0;
     for span in spans {
         if span.end <= min_offset {
             continue;
@@ -349,7 +383,10 @@ fn extract_inline_tags<const REUSE: bool>(
                 // token scan above already admits only a subset of valid_tag's
                 // characters; the remaining letter and length checks imply
                 // nonempty and the stricter 64-character source bound.
-                if (!REUSE || direct != 0 || !out.contains(candidate))
+                if (!REUSE
+                    || direct != 0
+                    || (!out.contains(candidate)
+                        && (!CACHE || !recently_folded.contains(&candidate))))
                     && candidate.chars().any(char::is_alphabetic)
                     && !candidate.starts_with('-')
                     && !candidate.starts_with('/')
@@ -362,8 +399,14 @@ fn extract_inline_tags<const REUSE: bool>(
                     // existing 64-distinct-tag limit ignores all remaining
                     // inline tokens once full. No later token can replace
                     // an entry or invalidate the set (unlike comments).
-                    if out.insert(candidate.to_lowercase()) && out.len() == 64 {
+                    let normalized = candidate.to_lowercase();
+                    let remember = CACHE && direct == 0 && normalized != candidate;
+                    if out.insert(normalized) && out.len() == 64 {
                         return;
+                    }
+                    if remember {
+                        recently_folded[next_folded] = candidate;
+                        next_folded = (next_folded + 1) % recently_folded.len();
                     }
                 }
                 i += 1 + len;
@@ -389,6 +432,46 @@ pub fn valid_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_cased_hint_preserves_ordinary_and_cased_tags() {
+        assert!(has_repeated_cased_tag_prefix("#Rust #NOTES #Rust #NOTES "));
+        assert!(has_repeated_cased_tag_prefix("#İ #ΣΟΣ #İ #ΣΟΣ "));
+        assert!(!has_repeated_cased_tag_prefix("#rust #notes #rust #notes "));
+        assert!(!has_repeated_cased_tag_prefix(
+            "#One #Two #Three #Four #Five "
+        ));
+        assert!(!has_repeated_cased_tag_prefix(""));
+        for fixture in [
+            "#Rust #NOTES #开发 #İ #K #rust ".repeat(4000),
+            "#Rust #NOTES #Rust #NOTES ".repeat(4000),
+            "#İ #ΣΟΣ #Kelvin #TÄG ".repeat(4000),
+            format!("#Rust #Rust {}", " #other #lower ".repeat(4096)),
+            format!("#Rust #Rust {}", " #x".repeat(64) + &"q".repeat(130)),
+            format!("#Rust #Rust {}", "中文".repeat(1024)),
+            format!(
+                "#Rust #Rust {}
+<!-- jwm-tags: comment -->
+`#hidden` #Visible",
+                " #Rust #NOTES".repeat(2000)
+            ),
+        ] {
+            assert_eq!(tags(&fixture), tags_with_span_policy::<false>(&fixture));
+        }
+        // Cut the sample across a multibyte scalar and leave the remainder
+        // untouched; only the hint may change, never the parser's output.
+        let fixture = format!(
+            "{}中 #Rust #Rust {}",
+            "a".repeat(255),
+            " #Rust".repeat(1000)
+        );
+        assert_eq!(tags(&fixture), tags_with_span_policy::<false>(&fixture));
+        let saturated = format!(
+            "#Rust #Rust {}",
+            (0..100).map(|i| format!("#Tag{i} ")).collect::<String>()
+        );
+        assert_eq!(tags(&saturated), tags_with_span_policy::<false>(&saturated));
+    }
 
     #[test]
     fn joined_code_fallback_keeps_public_spans_and_tag_boundaries() {
