@@ -13,6 +13,7 @@ import time
 from chooser_entry import (focused_location, paste_exact_fixture,
                            submission_witness, submit_exact_fixture)
 from subtitle_pixel_region import fixture_filter, screenshot_clock, subtitle_pixels
+from subtitle_frame_evidence import observe_late_frames
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, required=True)
@@ -52,6 +53,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
     root=Path(temporary);runtime=root/"runtime";runtime.mkdir(mode=0o700)
     env={**os.environ,"XDG_RUNTIME_DIR":str(runtime),"XDG_STATE_HOME":str(root/"state"),"XDG_CONFIG_HOME":str(root/"config"),"XDG_DATA_HOME":str(root/"data"),"XDG_CACHE_HOME":str(root/"cache"),"GIO_USE_VFS":"local","GTK_USE_PORTAL":"0","GTK_A11Y":"atspi","NO_AT_BRIDGE":"0","GDK_BACKEND":"x11","GST_PLUGIN_FEATURE_RANK":"nvh264sldec:NONE,nvh264dec:NONE"}
     for name in ("PULSE_SERVER","WAYLAND_DISPLAY","WAYLAND_SOCKET"):env.pop(name,None)
+    # This owned fixture runs a debug build; opt in to bounded numeric
+    # sink/after-paint evidence without enabling a release trace.
+    env["JWM_VIDEO_FRAME_TRACE"]="1"
     video=root/"fixture.mp4";cue=root/"cue.srt";cue.write_text("1\n00:00:02,000 --> 00:00:03,000\nTIMING MARKER\n\n")
     subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i",fixture_filter(),"-t","8","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",str(video)],check=True)
     # Queue the same path twice so a pathname lookup cannot pass the
@@ -168,13 +172,20 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
         print(f"NATIVE_SUBTITLE_FAILURE {selected}; negotiated={output}",flush=True)
     def track_id():return value("Metadata").lookup_value("mpris:trackid",None).unpack()
     def seek(seconds):
+        sent=time.monotonic_ns()
         call(interface,"SetPosition",GLib.Variant("(ox)",(track_id(),int(seconds*1_000_000))))
-        wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused");time.sleep(.12)
+        returned=time.monotonic_ns()
+        wait(lambda:abs(value("Position").unpack()/1e6-seconds)<.06 and value("PlaybackStatus").unpack()=="Paused")
+        observed=time.monotonic_ns()
+        time.sleep(.12)
+        print(f"NATIVE_SUBTITLE_SEEK target_us={int(seconds*1_000_000)} sent_ns={sent} returned_ns={returned} observed_ns={observed}",flush=True)
     def capture(name, expected_frame="in-cue", *, since=None):
         main=wait(lambda:windows("^JWM Video$"))[0]
         file=root/(name+".png")
         started=time.monotonic()
+        begin_ns=time.monotonic_ns()
         subprocess.run(["import","-window",main,str(file)],check=True,timeout=5)
+        end_ns=time.monotonic_ns()
         captured=time.monotonic()
         image=GdkPixbuf.Pixbuf.new_from_file(str(file))
         try:
@@ -187,7 +198,25 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
               f"{image.get_width()}x{image.get_height()} white_video={count} "
               f"position_us={pos} frame_band={frame} "
               f"capture_ms={round((captured-started)*1000)} "
+              f"capture_begin_ns={begin_ns} capture_end_ns={end_ns} "
               f"since_action_ms={None if since is None else round((captured-since)*1000)}",flush=True)
+        if frame != expected_frame:
+            # The first exact pixel gate still fails. These two read-only
+            # follow-ups cannot make it pass and precede any info dialog.
+            try:
+                original_track=track_id()
+                def classify(path):
+                    follow=GdkPixbuf.Pixbuf.new_from_file(str(path))
+                    white, region=subtitle_pixels(follow)
+                    return screenshot_clock(follow,region),white
+                receipt=observe_late_frames(window=main,expected_pid=process.pid,directory=root,name=name,
+                    owner=lambda wid:int(subprocess.check_output(["xdotool","getwindowpid",wid],timeout=3)),
+                    screenshot=lambda wid,path:subprocess.run(["import","-window",wid,str(path)],check=True,timeout=5),
+                    classify=classify,state=lambda:dict(position_us=value("Position").unpack(),
+                        paused=value("PlaybackStatus").unpack()=="Paused",same_track=track_id()==original_track))
+                print("NATIVE_SUBTITLE_FRAME_FOLLOWUP "+json.dumps(dict(stage=name,expected=expected_frame,first=frame,samples=receipt)),flush=True)
+            except Exception as error:
+                print(f"NATIVE_SUBTITLE_FRAME_FOLLOWUP unavailable: {type(error).__name__}",flush=True)
         assert frame == expected_frame, (name, "screenshot did not present requested frame band", frame, expected_frame)
         return count
     try:
@@ -285,5 +314,14 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
                 image=root/(stage+".png")
                 if image.is_file():
                     shutil.copyfile(image,args.evidence_dir/image.name)
+                for index in (1,2):
+                    extra=root/f"{stage}-frame-followup-{index}.png"
+                    if extra.is_file():
+                        shutil.copyfile(extra,args.evidence_dir/extra.name)
+            log.flush()
+            log.seek(0)
+            trace=[line for line in log if line.startswith("JWM_VIDEO_FRAME_TRACE ") and len(line)<=512][:256]
+            if trace:
+                (args.evidence_dir/"video-frame-trace.log").write_text("".join(trace))
         if process.poll() is None:process.terminate();process.wait(timeout=5)
         log.close()

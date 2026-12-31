@@ -1,4 +1,6 @@
 mod citation_tracks;
+#[cfg(debug_assertions)]
+mod frame_trace;
 mod knowledge_launch;
 mod palette;
 mod seek_dispatch;
@@ -37,6 +39,10 @@ struct PictureClock {
     tick: Option<gtk::TickCallbackId>,
     frames: u64,
     changed_at: Option<std::time::Instant>,
+    #[cfg(debug_assertions)]
+    diagnostic_transport: frame_trace::Changed,
+    #[cfg(debug_assertions)]
+    diagnostic_after_paint: bool,
 }
 
 impl PictureClock {
@@ -52,6 +58,38 @@ impl PictureClock {
     }
 
     fn update(&mut self, picture: &gtk::Picture, engine: &Engine, waiting_for_paint: bool) {
+        #[cfg(debug_assertions)]
+        if frame_trace::enabled() {
+            self.diagnostic_transport.record(
+                "transport",
+                trace_monotonic_ns(),
+                frame_observation(picture, engine),
+            );
+            if !self.diagnostic_after_paint
+                && let Some(clock) = picture.frame_clock()
+            {
+                self.diagnostic_after_paint = true;
+                let engine = engine.clone();
+                let weak = picture.downgrade();
+                let changed = RefCell::new(frame_trace::Changed::default());
+                // Connect a passive observer to the existing frame clock;
+                // do not request a phase, redraw, or keep a tick alive.
+                after_paint(&clock, move || {
+                    if !frame_trace::enabled() {
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    let Some(picture) = weak.upgrade() else {
+                        return gtk::glib::ControlFlow::Break;
+                    };
+                    changed.borrow_mut().record(
+                        "after-paint",
+                        trace_monotonic_ns(),
+                        frame_observation(&picture, &engine),
+                    );
+                    gtk::glib::ControlFlow::Continue
+                });
+            }
+        }
         let recent = self.recent_frame(engine.decoded_frames(), std::time::Instant::now());
         let continuous = waiting_for_paint
             || engine.playback_requested()
@@ -87,6 +125,40 @@ impl PictureClock {
 impl Drop for PictureClock {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(debug_assertions)]
+fn trace_monotonic_ns() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // Same Linux monotonic clock as the fixture's time.monotonic_ns().
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
+}
+
+#[cfg(debug_assertions)]
+fn frame_observation(picture: &gtk::Picture, engine: &Engine) -> frame_trace::Observation {
+    let sample = engine.last_sink_frame();
+    let native = engine.paintable();
+    let attached = picture.paintable();
+    frame_trace::Observation {
+        source: engine.source_generation(),
+        decoded: engine.decoded_frames(),
+        pts_ns: sample.as_ref().map(|frame| frame.pts_ns),
+        stream_ns: sample.as_ref().map(|frame| frame.stream_time_ns),
+        paused: engine.is_paused(),
+        native: native.is_some(),
+        attached: native
+            .as_ref()
+            .is_some_and(|native| attached.as_ref() == Some(native)),
     }
 }
 
