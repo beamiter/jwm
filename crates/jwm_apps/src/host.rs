@@ -102,24 +102,29 @@ fn picture_zoom_trace(
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     // All data is bounded, and no trace changes event routing or redraw.
-    if COUNT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < 64).then_some(n + 1)
-        })
-        .is_ok()
-    {
-        let elapsed = START.get_or_init(Instant::now).elapsed().as_micros();
-        let key = flags.map(|(logical_one, physical_one, synthetic, pressed, mods_empty)|
-            format!("logical_one={logical_one} physical_one={physical_one} synthetic={synthetic} pressed={pressed} mods_empty={mods_empty}"));
-        eprintln!(
-            "JWM_PICTURE_ZOOM window={} stage={stage} us={elapsed} fit={} actual={} focused={} key={}",
-            u64::from(id),
-            state.fit,
-            state.actual,
-            state.focused,
-            key.as_deref().unwrap_or("none")
-        );
+    // Use the CAS primitives common to the minimum and current Rust
+    // versions, rather than the renamed fetch_update/try_update API.
+    let mut count = COUNT.load(Ordering::Relaxed);
+    loop {
+        if count >= 64 {
+            return;
+        }
+        match COUNT.compare_exchange_weak(count, count + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => count = observed,
+        }
     }
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_micros();
+    let key = flags.map(|(logical_one, physical_one, synthetic, pressed, mods_empty)|
+        format!("logical_one={logical_one} physical_one={physical_one} synthetic={synthetic} pressed={pressed} mods_empty={mods_empty}"));
+    eprintln!(
+        "JWM_PICTURE_ZOOM window={} stage={stage} us={elapsed} fit={} actual={} focused={} key={}",
+        u64::from(id),
+        state.fit,
+        state.actual,
+        state.focused,
+        key.as_deref().unwrap_or("none")
+    );
 }
 struct Host {
     proxy: winit::event_loop::EventLoopProxy<UserEvent>,
