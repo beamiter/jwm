@@ -49,3 +49,23 @@ source is not a native acceptance result. XTEST in a private Xvfb is
 not physical input. This scenario is cancellation during metadata
 extraction and queued-job admission, not the SQLite commit interruption
 benchmark or a physical user latency measurement.
+
+## Independent two-child acceptance
+
+On a runner with at least four available CPUs, the product selects its
+bounded parallel extractor. `--dual-metadata-scan --tracks 10000` requires
+9,998 seeded catalog identities and two distinct new WAV files. The driver
+requires both exact descriptor/argv/PID witnesses simultaneously before
+the additional queue input, accepted second scan and real Cancel click.
+Both must disappear before the **earliest** original 2.5s gate deadline.
+The canceled catalog and FTS remain unchanged; fresh retry must release
+both distinct real ffprobe processes, index exactly two identities with
+their exact metadata and FTS results, retain the prior catalog and paused
+queue, then pass the third no-op barrier. The single-child and removal
+scenarios remain enabled. No production code or deadlines change.
+
+The independent local Python tests use actual child processes and real
+ffprobe bytes, including wrong input, duplicate claims, both-child expiry,
+cancel/rearm and release. They do not verify the GTK integration: the
+new Xvfb/AT-SPI/XTEST CI step is required, and physical input is outside
+its scope. Held shim lifetimes do not measure actual ffprobe peak RSS.

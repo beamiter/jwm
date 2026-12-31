@@ -15,12 +15,17 @@ from gi.repository import Gio, GLib
 
 from gtk_controls import activate_button
 from unchanged_scan_pressure import catalog_digest, identity, seed
-from metadata_scan_gate import PROBE_ARGUMENTS, install_metadata_gate, read_metadata_gate
+from metadata_scan_gate import (PROBE_ARGUMENTS, install_metadata_gate,
+                                install_parallel_metadata_gate, read_metadata_gate)
 from sparse_removal_receipt import retained_digest, verify_removal, removal_trace_lines, verify_removal_trace
 
 
 def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=False,
-        pair_fixture=None, pair_variant=None, pair_receipt=None, permuted_prior=False, removal_count=16):
+        pair_fixture=None, pair_variant=None, pair_receipt=None, permuted_prior=False, removal_count=16,
+        dual_metadata_scan=False):
+    assert not dual_metadata_scan or (metadata_scan and cancel_scan)
+    if dual_metadata_scan:
+        assert len(os.sched_getaffinity(0)) >= 4, "parallel metadata gate needs four available CPUs"
     assert removal_count in (16, 256, 257) and (sparse_removal or removal_count == 16)
     if pair_fixture is not None:
         assert not (metadata_scan or cancel_scan or sparse_removal or permuted_prior)
@@ -44,7 +49,7 @@ def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=
         assert metadata.st_uid == os.geteuid() and metadata.st_mode & 0o777 == 0o700
         # The product caps a complete scan at 100,000 entries. In the
         # metadata case one entry is new: do not exceed that unchanged gate.
-        existing_count = count - 1 if metadata_scan else count
+        existing_count = count - (2 if dual_metadata_scan else 1) if metadata_scan else count
         if pair_fixture is None:
             root, fixture_db, target = seed(binaries / "jwm-music-library", work, existing_count)
             if permuted_prior:
@@ -80,13 +85,23 @@ def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=
                             "-metadata", "title=New Metadata Pressure", str(new_track)],
                            check=True, timeout=10)
             expected_new_identity = identity(new_track)
+            new_tracks = [(new_track, expected_new_identity, "New Metadata Pressure")]
+            if dual_metadata_scan:
+                second = root / "second-metadata-pressure.wav"
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+                                "-i", "anullsrc=r=8000:cl=mono", "-t", "1",
+                                "-metadata", "title=Second Metadata Pressure", str(second)],
+                               check=True, timeout=10)
+                new_tracks.append((second, identity(second), "Second Metadata Pressure"))
         ready, release = work / "probe-entered", work / "probe-release"
         real_probe = shutil.which("ffprobe")
         assert real_probe
         shims = work / "shims"
         shims.mkdir()
         shim = shims / "ffprobe"
-        if metadata_scan:
+        if dual_metadata_scan:
+            install_parallel_metadata_gate(shim)
+        elif metadata_scan:
             install_metadata_gate(shim, count_preflights=cancel_scan)
         else:
             shim.write_text(r"""#!/usr/bin/python3
@@ -122,6 +137,8 @@ os.execv(real, [real, *sys.argv[1:]])
             "JWM_TEST_METADATA_TARGET": str(new_track),
             "JWM_TEST_PREFLIGHT_LOG": str(work / "preflights"),
         }
+        if dual_metadata_scan:
+            environment["JWM_TEST_METADATA_SECOND_TARGET"] = str(second)
         if sparse_removal:
             environment["JWM_MUSIC_TRACE_SPARSE_REMOVAL"] = "1"
             environment["JWM_MUSIC_TRACE_BROAD_REMOVAL"] = "1"
@@ -274,31 +291,43 @@ os.execv(real, [real, *sys.argv[1:]])
                     original_checkpoint = wait(original_pause)
                     assert not preflights()
                 button("Scan folder")
-                wait(ready.is_file)
-                if metadata_scan:
-                    probe_pid, started = read_metadata_gate(ready)
-                else:
-                    probe_pid = int(ready.read_text())
+                markers = ([Path(str(ready) + "-0"), Path(str(ready) + "-1")]
+                           if dual_metadata_scan else [ready])
+
+                def read_probes():
+                    wait(lambda: all(marker.is_file() for marker in markers))
+                    if metadata_scan:
+                        probes = [read_metadata_gate(marker) for marker in markers]
+                        assert len({pid for pid, _ in probes}) == len(markers)
+                        return probes
+                    return [(int(ready.read_text()), None)]
+
+                probes = read_probes()
                 # Keep the preflight and real metadata observations separate.
                 def assert_parked():
                     assert not release.exists()
-                    proc = Path(f"/proc/{probe_pid}")
-                    assert proc.joinpath("stat").read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X", "x")
-                    command = proc.joinpath("cmdline").read_bytes().split(b"\0")
-                    assert str(shim).encode() in command
-                    if metadata_scan:
-                        elapsed = time.monotonic_ns() - started
-                        assert 0 <= elapsed < 2_500_000_000, f"metadata hold expired: {elapsed/1e6:.1f} ms"
-                        assert command[-len(PROBE_ARGUMENTS)-1:-1] == [s.encode() for s in PROBE_ARGUMENTS]
-                        assert os.path.samestat(new_track.stat(), proc.joinpath("fd/0").stat())
-                        with sqlite3.connect(database, timeout=.05) as observe:
-                            assert observe.execute("SELECT count(*) FROM tracks WHERE path=?",
-                                                   (str(new_track),)).fetchone() == (0,)
+                    for index, (probe_pid, started) in enumerate(probes):
+                        proc = Path(f"/proc/{probe_pid}")
+                        assert proc.joinpath("stat").read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X", "x")
+                        command = proc.joinpath("cmdline").read_bytes().split(b"\0")
+                        assert str(shim).encode() in command
+                        if metadata_scan:
+                            elapsed = time.monotonic_ns() - started
+                            assert 0 <= elapsed < 2_500_000_000, f"metadata hold expired: {elapsed/1e6:.1f} ms"
+                            assert command[-len(PROBE_ARGUMENTS)-1:-1] == [s.encode() for s in PROBE_ARGUMENTS]
+                            source = new_tracks[index][0]
+                            assert os.path.samestat(source.stat(), proc.joinpath("fd/0").stat())
+                            with sqlite3.connect(database, timeout=.05) as observe:
+                                assert observe.execute("SELECT count(*) FROM tracks WHERE path=?",
+                                                       (str(source),)).fetchone() == (0,)
 
                 assert_parked()
                 if cancel_scan:
                     assert len(preflights()) == 1
-                    old_started, old_pid = started, probe_pid
+                    old_probes = probes
+                    old_started = min(stamp for _, stamp in old_probes)
+                    if dual_metadata_scan:
+                        print("PASS two distinct pinned child identities simultaneously parked", flush=True)
                     queue_input()
                     def extra_queue():
                         rows, cursor, checkpoint = state()
@@ -334,33 +363,46 @@ os.execv(real, [real, *sys.argv[1:]])
                     remaining = (old_started + 2_500_000_000 - time.monotonic_ns()) / 1e9
                     assert remaining > 0, "cancel input missed the metadata gate"
                     wait(lambda: named_status("Music scan cancelled")
-                         and not Path(f"/proc/{old_pid}").exists(), seconds=remaining)
+                         and all(not Path(f"/proc/{pid}").exists() for pid, _ in old_probes), seconds=remaining)
                     assert time.monotonic_ns() - old_started < 2_500_000_000
                     assert not release.exists()
                     assert len(preflights()) == 1
-                    print(f"PASS native Cancel input reaped pinned metadata child {(time.monotonic_ns()-cancel_at)/1e6:.1f}ms", flush=True)
+                    if dual_metadata_scan:
+                        print(f"PASS native Cancel input reaped both pinned metadata children {(time.monotonic_ns()-cancel_at)/1e6:.1f}ms", flush=True)
+                    else:
+                        print(f"PASS native Cancel input reaped pinned metadata child {(time.monotonic_ns()-cancel_at)/1e6:.1f}ms", flush=True)
                     assert catalog_digest(database) == before
                     unchanged_pause()
+                    if dual_metadata_scan:
+                        with sqlite3.connect(database, timeout=1) as observe:
+                            assert observe.execute("SELECT rowid FROM search WHERE search MATCH 'metadata pressure'").fetchall() == []
 
                     # Re-arm only the private test fixture after its first
                     # actual child has exited; do not edit production state.
-                    ready.unlink()
+                    for marker in markers:
+                        marker.unlink()
                     pointer_button("Scan folder")
-                    wait(ready.is_file)
-                    probe_pid, started = read_metadata_gate(ready)
-                    assert started > old_started
+                    probes = read_probes()
+                    assert min(stamp for _, stamp in probes) > max(stamp for _, stamp in old_probes)
                     assert len(preflights()) == 2
                     assert_parked()
                     assert catalog_digest(database) == before
                     release.touch()
-                    expected = f"Indexed 1, unchanged {existing_count}, removed 0, rejected 0"
+                    expected = f"Indexed {len(new_tracks)}, unchanged {existing_count}, removed 0, rejected 0"
                     wait(lambda: named_status(expected), seconds=30)
                     with sqlite3.connect(database, timeout=1) as observe:
-                        assert observe.execute(
-                            "SELECT identity,title,artist,album,duration FROM tracks WHERE path=?",
-                            (str(new_track),)).fetchone() == (
-                                expected_new_identity, "New Metadata Pressure", "", "", 1.)
-                    assert catalog_digest(database, exclude=new_track) == before
+                        for source, exact_identity, title in new_tracks:
+                            assert observe.execute(
+                                "SELECT identity,title,artist,album,duration FROM tracks WHERE path=?",
+                                (str(source),)).fetchall() == [(exact_identity, title, "", "", 1.)]
+                    assert catalog_digest(database, exclude_paths=[source for source, _, _ in new_tracks]) == before
+                    if dual_metadata_scan:
+                        assert all(not Path(f"/proc/{pid}").exists() for pid, _ in probes)
+                        with sqlite3.connect(database, timeout=1) as observe:
+                            assert observe.execute(
+                                "SELECT t.path,t.title FROM search JOIN tracks t ON t.id=search.rowid "
+                                "WHERE search MATCH 'metadata pressure' ORDER BY t.path"
+                            ).fetchall() == sorted((str(source), title) for source, _, title in new_tracks)
                     unchanged_pause()
                     # A final real no-op scan is an ordered worker barrier.
                     # Exactly three preflights prove the earlier queued scan
@@ -375,7 +417,10 @@ os.execv(real, [real, *sys.argv[1:]])
                     wait(library_target)
                     call("org.mpris.MediaPlayer2", "Quit")
                     assert process.wait(timeout=8) == 0
-                    print(f"PASS {count} native Cancel queued scan skipped; fresh retry indexed exactly once; queue IDs, epoch, paused checkpoint and no-op barrier preserved", flush=True)
+                    if dual_metadata_scan:
+                        print(f"PASS {count} native dual Cancel queued scan skipped; fresh retry indexed both exactly once; queue IDs, epoch, paused checkpoint and no-op barrier preserved", flush=True)
+                    else:
+                        print(f"PASS {count} native Cancel queued scan skipped; fresh retry indexed exactly once; queue IDs, epoch, paused checkpoint and no-op barrier preserved", flush=True)
                     return
 
                 start = time.monotonic_ns()
@@ -469,8 +514,7 @@ os.execv(real, [real, *sys.argv[1:]])
                     ready.unlink()
                     release.unlink()
                     pointer_button("Scan folder")
-                    wait(ready.is_file)
-                    probe_pid = int(ready.read_text())
+                    probes = read_probes()
                     assert_parked()
                     queue_input()
                     def second_queue():
@@ -578,6 +622,7 @@ if __name__ == "__main__":
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--metadata-scan", action="store_true", help="park actual new-file metadata, not preflight")
     parser.add_argument("--cancel-metadata-scan", action="store_true", help="native pointer cancellation, queued scan and fresh retry")
+    parser.add_argument("--dual-metadata-scan", action="store_true", help="require two real pinned metadata children during native Cancel and retry")
     parser.add_argument("--permuted-prior", action="store_true", help="private instrumented 100K sparse fixture with permuted catalog IDs")
     parser.add_argument("--sparse-removal", action="store_true", help="cancel sparse removal under held writer, retry with active queue")
     parser.add_argument("--removal-count", type=int, choices=(16, 256, 257), default=16,
@@ -585,6 +630,8 @@ if __name__ == "__main__":
     parser.add_argument("--tracks", type=int, choices=(10_000, 100_000), nargs="+",
                         default=(10_000, 100_000))
     args = parser.parse_args()
+    if args.dual_metadata_scan and (args.metadata_scan or args.cancel_metadata_scan or args.sparse_removal or args.permuted_prior):
+        parser.error("dual metadata is an independent fixture mode")
     if args.sparse_removal and (args.metadata_scan or args.cancel_metadata_scan):
         parser.error("sparse removal is independent of metadata modes")
     if args.removal_count != 16 and (not args.sparse_removal or args.tracks != [100000]):
@@ -592,4 +639,4 @@ if __name__ == "__main__":
     if args.permuted_prior and (not args.sparse_removal or args.tracks != [100000] or args.removal_count != 16):
         parser.error("permuted prior requires a single 100K sparse removal fixture")
     for count in args.tracks:
-        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan, args.cancel_metadata_scan, args.sparse_removal, permuted_prior=args.permuted_prior, removal_count=args.removal_count)
+        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan or args.dual_metadata_scan, args.cancel_metadata_scan or args.dual_metadata_scan, args.sparse_removal, permuted_prior=args.permuted_prior, removal_count=args.removal_count, dual_metadata_scan=args.dual_metadata_scan)

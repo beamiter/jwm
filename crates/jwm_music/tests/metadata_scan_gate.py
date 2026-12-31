@@ -58,3 +58,50 @@ def read_metadata_gate(marker):
     if pid <= 0 or not 0 <= time.monotonic_ns() - started < 2_500_000_000:
         raise ValueError("stale or invalid metadata gate")
     return pid, started
+
+def install_parallel_metadata_gate(shim):
+    """Exactly two distinct owned metadata inputs, independent one-use markers.
+
+    Keep the production deadline and real fd/argv checks. A shared release
+    permits both original probes to exec real ffprobe, never fake metadata.
+    """
+    source = """#!/usr/bin/python3
+import os
+from pathlib import Path
+import sys
+import time
+"""
+    source += "expected = " + repr(PROBE_ARGUMENTS) + "\n"
+    source += r"""real = os.environ["JWM_TEST_REAL_PROBE"]
+if sys.argv[1:] == ["-version"]:
+    with Path(os.environ["JWM_TEST_PREFLIGHT_LOG"]).open("a") as receipt:
+        receipt.write(f"{os.getpid()} {time.monotonic_ns()}\n")
+    os.execv(real, [real, *sys.argv[1:]])
+targets = [Path(os.environ["JWM_TEST_METADATA_TARGET"]),
+           Path(os.environ["JWM_TEST_METADATA_SECOND_TARGET"])]
+matches = [i for i, target in enumerate(targets)
+           if os.path.samestat(target.stat(), os.fstat(0))]
+if sys.argv[1:] != expected or len(matches) != 1:
+    raise SystemExit("unexpected parallel metadata fixture or arguments")
+entered = Path(os.environ["JWM_TEST_PROBE_READY"] + f"-{matches[0]}")
+release = Path(os.environ["JWM_TEST_PROBE_RELEASE"])
+if entered.exists() or release.exists():
+    raise SystemExit("parallel metadata gate already used")
+started = time.monotonic_ns()
+marker = entered.with_suffix(f".{os.getpid()}.tmp")
+with marker.open("x") as f:
+    f.write(f"{os.getpid()} {started}")
+try:
+    os.link(marker, entered)
+finally:
+    marker.unlink()
+while not release.exists():
+    if time.monotonic_ns() - started >= 2_500_000_000:
+        raise SystemExit("parallel metadata test gate expired")
+    time.sleep(.01)
+if time.monotonic_ns() - started >= 2_500_000_000:
+    raise SystemExit("parallel metadata test gate expired")
+os.execv(real, [real, *sys.argv[1:]])
+"""
+    shim.write_text(source)
+    shim.chmod(0o700)

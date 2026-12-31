@@ -31,13 +31,16 @@ def identity(path):
     )))
 
 
-def catalog_digest(database, exclude=None):
+def catalog_digest(database, exclude=None, *, exclude_paths=()):
+    excluded = {str(path) for path in exclude_paths}
+    if exclude is not None:
+        excluded.add(str(exclude))
     digest = hashlib.sha256()
     with sqlite3.connect(database) as connection:
         for row in connection.execute(
             "SELECT id,root_id,path,identity,title,artist,album,duration FROM tracks ORDER BY id"
         ):
-            if exclude is not None and row[2] == str(exclude):
+            if row[2] in excluded:
                 continue
             digest.update(json.dumps(row, ensure_ascii=False).encode() + b"\n")
     return digest.hexdigest()
