@@ -459,6 +459,19 @@ with tempfile.TemporaryDirectory(
                         i = (ty*marker_tiles+dy)*across+tx*marker_tiles+dx
                         stream.seek(data+i*block)
                         stream.write(bytes(rgb)*(tile*tile))
+            # Exercise the last partial tile with distinguishable valid
+            # samples and horizontal padding. The dense fixture has no
+            # partial right tile and retains its previous gates.
+            tail = w % tile
+            edge_marker = None
+            if tail:
+                edge_row = 5
+                edge_rgb = (83, 193, 47)
+                padding_rgb = (238, 23, 211)
+                edge_marker = (w - tail / 2, (edge_row + .5) * tile, edge_rgb)
+                i = edge_row * across + across - 1
+                stream.seek(data + i * block)
+                stream.write((bytes(edge_rgb) * tail + bytes(padding_rgb) * (tile-tail)) * tile)
             for cx in (8000, 8600):
                 for y in range(2250-24,2250+24):
                     for x in range(cx-24,cx+24):
@@ -496,8 +509,15 @@ with tempfile.TemporaryDirectory(
                 if any(frame.getpixel((x+dx,y+dy))[:3] != rgb
                        for dx in range(-2,3) for dy in range(-2,3)):
                     return False
+            if edge_marker is not None:
+                gx, gy, rgb = edge_marker
+                x = round(left + gx * scale)
+                y = round(origin_y + gy * scale)
+                if any(frame.getpixel((x+dx, y+dy))[:3] != rgb
+                       for dx in range(-1, 2) for dy in range(-1, 2)):
+                    return False
             return True
-        wait(fit_exact, "TIFF full sampled fit distant exact tile interiors")
+        wait(fit_exact, "TIFF full sampled fit distant exact tile interiors and partial edge")
         shot(wid,"tiff-fit")
         keys("1")
         wait(lambda: exact(wid,8000,2250), "TIFF exact 1:1 return after fit")
@@ -553,6 +573,7 @@ with tempfile.TemporaryDirectory(
             "exact_pixels_per_patch":48*48,"same_window_pan":True,"fit_exact_distant_tiles":True,"actual_size_return_exact":True,
             "source_version_unchanged_before_replacement":True,"replacement_refused":True,
             "tile_dimensions":[tile,tile],"directory_entries":n,
+            "fit_partial_right_tile_exact": True if edge_marker is not None else None,
             "scope":"native X11 synthetic input; sparse TIFF fit tile interiors and exact center/pan patches, not all-fit-pixel or physical acceptance"}
 
     children = []
