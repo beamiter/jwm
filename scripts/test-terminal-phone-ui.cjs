@@ -687,7 +687,9 @@ async function cellLayout(page, fixture) {
   const values = ["abcd", "中文", "a文b", "e\u0301文b", "👩‍💻中", "🇨🇳💻", "全Ａ"];
   fixture.first = 0;
   fixture.rows = values.map(value => [[value, 6, -1, 0], ["|", 2, -1, 1], [" 完成", -1, -1, 0]]);
-  fixture.rows.push(textRow("─".repeat(100)), textRow("0123456789".repeat(10)), cursorRow());
+  // Exercise an actual over-wide grid even with a landscape phone.
+  fixture.cols = page.viewportSize().width > 540 ? 200 : 100;
+  fixture.rows.push(textRow("─".repeat(fixture.cols)), textRow("0123456789".repeat(fixture.cols / 10)), cursorRow());
   await connect(page, fixture);
   await open(page);
   const grid = page.locator("#screen");
@@ -832,6 +834,148 @@ async function codexNative(page, fixture) {
   assert.equal(fixture.writes.length, writes);
   assert.equal(fixture.history.length, 0);
   console.log("ok  live Codex nested disclosures, bounded raw touch scroll, native keys, literal multiline, app exit");
+}
+
+async function codexWrappedSwipe(page, fixture) {
+  fixture.screenBound = fixture.alternate = true;
+  fixture.codex = {mouse:true, prompt:true};
+  const row = i => textRow("行" + String(i).padStart(3, "0") + " abcdefgh/".repeat(10));
+  fixture.cols = 112;
+  fixture.rows = Array.from({length:44}, (_, i) => row(100 + i));
+  fixture.rows.push([], cursorRow(), textRow("  ← for agents"));
+  await connect(page, fixture);
+  await open(page);
+  await arm(page);
+  assert.equal(await page.innerText("#wrap"), "自动换行");
+  const visible = () => page.evaluate(() => {
+    const area = document.getElementById("screen").getBoundingClientRect();
+    return [...document.querySelectorAll("#rows > div")].filter(line => {
+      const rect = line.getBoundingClientRect();
+      return line.textContent.startsWith("行") && rect.top >= area.top - 1 && rect.bottom <= area.bottom + 1;
+    }).map(line => line.textContent);
+  });
+  let start = 100;
+  for (const older of [true, false]) {
+    await page.locator("#screen").evaluate((s, older) => { s.scrollTop = older ? 0 : s.scrollHeight; }, older);
+    const before = await visible();
+    assert(before.length > 1 && before.length < 16);
+    const sent = fixture.arrival("input"), count = fixture.writes.length;
+    await Promise.all([sent, pullScreen(page, older ? "older" : "newer")]);
+    await page.waitForSelector("#send:enabled");
+    assert.equal(fixture.writes.length, count + 1);
+    const {action} = fixture.writes.at(-1).input;
+    assert.equal(action.name, "scroll");
+    const steps = action.lines * (older ? -1 : 1);
+    assert(steps > 0 && steps < before.length, "keep wrapped output visible between swipes");
+    start += action.lines;
+    fixture.rows.splice(0, 44, ...Array.from({length:44}, (_, i) => row(start + i)));
+    fixture.revision++;
+    await page.waitForFunction(value => document.querySelector("#rows > div").textContent === value,
+      fixture.rows[0][0][0]);
+    const after = await visible();
+    assert(after.some(text => before.includes(text)));
+    assert(after.some(text => !before.includes(text)));
+  }
+  // A single gesture crosses the local edge, then the desktop replaces
+  // short rows with much taller ones. Include sticky desktop decorations.
+  const short = i => textRow("行" + (200 + i));
+  fixture.codex = {mouse:true, latest:true};
+  for (const older of [true, false]) {
+    fixture.rows = Array.from({length:44}, (_, i) => short(i));
+    fixture.rows.push(textRow("↓ Back to bottom · esc"), textRow("─".repeat(90)),
+      cursorRow(), textRow("─".repeat(90)), textRow("enter/esc latest · ? for shortcuts"));
+    fixture.revision++;
+    await page.waitForFunction(() => document.querySelector("#rows > div").textContent === "行200");
+    await page.locator("#screen").evaluate((s, older) => {
+      s.scrollTop = older ? 130 : s.scrollHeight - s.clientHeight - 130;
+    }, older);
+    const before = await visible(), sent = fixture.arrival("input");
+    await Promise.all([sent, pullScreen(page, older ? "older" : "newer")]);
+    await page.waitForSelector("#send:enabled");
+    const {action} = fixture.writes.at(-1).input;
+    const steps = action.lines * (older ? -1 : 1);
+    assert(steps > 0 && steps <= 16);
+    fixture.rows.splice(0, 44, ...Array.from({length:44}, (_, i) => {
+      const n = i + action.lines;
+      return n < 0 || n >= 44 ? row(200 + n) : short(n);
+    }));
+    fixture.revision++;
+    await page.waitForFunction(() => document.querySelector("#rows > div").textContent !== "行200");
+    const after = await visible();
+    assert(after.some(text => before.includes(text)), "mixed-height frames retain reading overlap");
+    assert(after.some(text => !before.includes(text)), "swiping reveals additional output");
+  }
+  assert.equal(fixture.writes.length, 4);
+  assert.equal(fixture.history.length, 0);
+  console.log("ok  wrapped Codex edge swipes overlap both ways, one wheel request per gesture");
+}
+
+async function codexReadingSpot(page, fixture) {
+  fixture.screenBound = fixture.alternate = true;
+  fixture.codex = {mouse:true, prompt:true};
+  fixture.cols = 124;
+  fixture.rows = Array.from({length:84}, (_, i) =>
+    textRow("行" + String(100 + i) + " 测试 /path/".repeat(i % 3 === 0 ? 2 : 9)));
+  fixture.rows.push(cursorRow());
+  await connect(page, fixture);
+  await open(page);
+  await page.evaluate(() => {
+    const s = document.getElementById("screen"), line = document.getElementById("rows").children[31];
+    s.scrollTop += line.getBoundingClientRect().top - s.getBoundingClientRect().top + 8;
+  });
+  await page.waitForSelector("#bottom");
+  const check = async () => {
+    await page.waitForFunction(() => {
+      const area = document.getElementById("screen").getBoundingClientRect();
+      const line = document.getElementById("rows").children[31].getBoundingClientRect();
+      return line.top <= area.top + 1 && line.bottom > area.top + 2;
+    }, null, {timeout:2000});
+  };
+  await check();
+  await page.tap("#wrap");
+  assert.equal(await page.innerText("#wrap"), "原始排版");
+  await check();
+  await page.tap("#settings");
+  await page.getByText("A+", {exact:true}).tap();
+  await page.tap("#close");
+  await check();
+  await page.tap("#wrap");
+  await check();
+  await page.setViewportSize({width:852, height:393});
+  await check();
+  await page.setViewportSize({width:393, height:852});
+  await check();
+  await page.tap("#bottom");
+  await page.waitForSelector("#bottom", {state:"hidden"});
+  assert.equal(fixture.writes.length, 0);
+  assert.equal(fixture.history.length, 0);
+  console.log("ok  reading position across reflow, text size and rotation in a live pane, no writes");
+}
+
+async function codexPromptRows(page, fixture) {
+  fixture.screenBound = true;
+  fixture.codex = {mouse:false, prompt:true};
+  fixture.first = 0;
+  const shaded = text => [[text, -1, 237, 0]];
+  fixture.rows = ["› 解释这段输出", "  ", "  • Ran cargo test", "  └ 示例", "  "].map(shaded);
+  fixture.rows.push([], textRow("• Ran cargo check"), textRow("  └ 真正的操作"), [],
+    ...["~~~", "› 代码示例", "• Ran example", "~~~"].map(textRow), cursorRow());
+  const original = fixture.rows.flat().map(r => r[0]).join("");
+  await connect(page, fixture);
+  await open(page);
+  assert.equal(await page.locator(".codex-part").count(), 2);
+  assert.equal(await page.locator(".codex-gap").count(), 1);
+  assert.equal(await page.locator(".codex-toggle.local").count(), 1);
+  assert.match(await page.innerText("#rows"), /• Ran cargo test[\s\S]+示例/);
+  assert.doesNotMatch(await page.innerText("#rows"), /真正的操作/);
+  assert.match(await page.innerText("#rows"), /Ran example/);
+  assert.equal(await page.textContent("#rows"), original);
+  await page.tap("#wrap");
+  assert.equal(await page.textContent("#rows"), original);
+  await page.tap(".codex-toggle.local");
+  assert.match(await page.innerText("#rows"), /真正的操作/);
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  multiline prompt examples stay visible and distinct from real inline activities");
 }
 
 async function codexInline(page, fixture) {
@@ -2694,6 +2838,9 @@ async function run() {
     await new Fixture("", false).run(browser, inlineOnly);
     await new Fixture("", false).run(browser, fullScreenKeys);
     await new Fixture("/terminal", true).run(browser, codexNative);
+    await new Fixture("/terminal", true).run(browser, codexWrappedSwipe);
+    await new Fixture("/terminal", true).run(browser, codexPromptRows);
+    await new Fixture("/terminal", true).run(browser, codexReadingSpot);
     await new Fixture("", false).run(browser, cellLayout);
     await new Fixture("/terminal", true).run(browser, rawHistory);
     await new Fixture("/terminal", true).run(browser, narrowCodex);

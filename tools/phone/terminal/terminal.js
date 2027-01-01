@@ -786,10 +786,37 @@
     if (/^(?:Edited|Added|Deleted|Created|Modified|Moved|已编辑|已添加|已删除|已创建|已修改|已移动)[\s:：]/.test(text)) return "编辑";
     return null;
   }
-  function activityGroups(lines, rows) {
+  // A submitted multiline prompt is painted as a single block in the
+  // desktop grid. Its examples (including tool-looking bullets) are user
+  // text. Only join indented rows with the same uninterrupted background.
+  function promptStyles(lines, rows) {
+    const styles = new Map();
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^[›❯] /.test(lines[i]) || /^[›❯] [/@\d]/.test(lines[i])) continue;
+      const cursor = rows[i].some(run => run[3] & 16);
+      styles.set(i, cursor ? "codex-compose" : "codex-question");
+      const bg = rows[i][0][2];
+      if (cursor || bg < 0) continue;
+      let end = i;
+      for (let j = i + 1; j < lines.length && /^  /.test(lines[j]); j++) {
+        if (rows[j].some(run => run[2] !== bg || (run[3] & (4 | 16)))) break;
+        if (lines[j].trim()) end = j;
+      }
+      while (i < end) {
+        i++;
+        styles.set(i, lines[i].trim() ? "codex-part" : "codex-gap");
+      }
+    }
+    return styles;
+  }
+  function activityGroups(lines, rows, prompts) {
     const groups = [];
     let fence = "", group = null, branch = false, kind;
     for (const [i, line] of lines.entries()) {
+      if (prompts.has(i)) {
+        group = null;
+        continue;
+      }
       const bullet = /^\s*[•◦●]\s+/.exec(line);
       const text = line.slice(bullet?.[0].length || 0).trim();
       const marker = /^(~{3,}|\x60{3,})/.exec(text)?.[0];
@@ -854,6 +881,7 @@
       follow = !pinned;
       followTop = screen.scrollTop;
       rememberSize();
+      rememberScreenRead(t);
       bottomState();
     }
   }
@@ -905,6 +933,7 @@
     const items = new Map(), styles = new Map();
     if (enabled) {
       const lines = rows.map(rowText);
+      const prompts = t.fullOutput ? new Map() : promptStyles(lines, rows);
       if (frame.alternate) {
         // Compress only the unused space in a full-screen viewport. Never
         // change the row indexes used by the owner, or remove a cursor.
@@ -922,7 +951,7 @@
             items.set(row, {owner:t, row, id, label:label.slice(2), open:label[0] === "▾"});
         }
       } else if (!t.fullOutput) {
-        for (const {start, end, kinds} of activityGroups(lines, rows)) {
+        for (const {start, end, kinds} of activityGroups(lines, rows, prompts)) {
           const open = openGroups.has(box.children[start]);
           const summary = Array.from(kinds, ([kind, count]) => kind + " " + count).join(" · ");
           const label = summary + "　" + activityCaption(lines, start, end, frame.cols);
@@ -932,10 +961,8 @@
       }
       if (!t.fullOutput) {
         for (const [i, text] of lines.entries()) {
-          if (styles.has(i)) continue;
-          if (/^[›❯] /.test(text) && !/^[›❯] [/@\d]/.test(text)) {
-            styles.set(i, rows[i].some(run => run[3] & 16) ? "codex-compose" : "codex-question");
-          } else if (!text.trim() && !rows[i].some(run => run[3] & 16) &&
+          if (prompts.has(i)) styles.set(i, prompts.get(i));
+          else if (!styles.has(i) && !text.trim() && !rows[i].some(run => run[3] & 16) &&
                      rows[i].some(run => run[2] >= 0)) {
             // The desktop draws the top and bottom padding of a question
             // as entire colored rows. In wrap mode there is already padding.
@@ -999,7 +1026,7 @@
       const spot = readingSpot();
       t.fullOutput = !t.fullOutput;
       decorateCodex(t, frozenRows(t));
-      if (t.browse) restoreSpot(t.browse, spot);
+      if (t.browse || t.screenRead) restoreSpot(t.browse || t.screenRead, spot);
       else if (follow) scrollEnd();
     }));
     if (codexReady(t)) {
@@ -1056,7 +1083,7 @@
   function scrollEnd() {
     if (target?.browse || !$("find-bar").hidden) return;
     follow = true;
-    if (target) target.localAnchor = null;
+    if (target) target.localAnchor = target.screenRead = target.wheelPin = null;
     // Keep an editor's actual insertion point in view on a narrow phone.
     // Never resize the desktop PTY, and respect deliberate manual scrolling.
     const alternate = target?.frame?.alternate;
@@ -1158,7 +1185,7 @@
     if (!t || !$("find-bar").hidden) return;
     // Closing a soft keyboard or rotating can clamp scrollTop before the
     // ResizeObserver fires. That movement is not a swipe into history.
-    if ((follow || t.browse) && (screenWidth !== screen.clientWidth || screenHeight !== screen.clientHeight))
+    if ((follow || t.browse || t.screenRead) && (screenWidth !== screen.clientWidth || screenHeight !== screen.clientHeight))
       return followResize();
     if (t.browse) {
       const direction = screen.scrollTop - t.browse.top;
@@ -1173,6 +1200,7 @@
     follow = onCursor || (!t.localAnchor && !t.frame?.alternate && wrap &&
       screen.scrollHeight - screen.clientHeight - screen.scrollTop < 28);
     bottomState();
+    rememberScreenRead(t);
     if (viewingEarlier(t)) {
       if (writing && t.moves.length) {
         t.moves.length = 0;
@@ -1216,6 +1244,16 @@
     rememberSize();
     book.top = screen.scrollTop;
     book.spot = readingSpot();
+  }
+  // Reading inside a live grid doesn't open a history book. Keep a
+  // separate position so a font, orientation or wrap change can reflow
+  // the same line without choosing a different desktop screen coordinate.
+  function rememberScreenRead(t) {
+    if (follow || t.browse || (!t.frame?.alternate && !t.localAnchor)) t.screenRead = null;
+    else {
+      if (!t.screenRead) t.screenRead = {};
+      rememberSpot(t.screenRead);
+    }
   }
   function restoreSpot(book, spot) {
     if (spot?.line.isConnected && spot.height) {
@@ -1437,6 +1475,7 @@
   screen.addEventListener("touchstart", event => {
     pull = null;
     const t = target;
+    if (t) t.wheelPin = null;
     if (!t?.frame || event.touches.length !== 1 || event.target.closest?.(".history-edge") ||
         window.visualViewport?.scale > 1.02 || hasSelection() || !$("find-bar").hidden) return;
     const touch = event.touches[0];
@@ -1473,6 +1512,58 @@
     }
   }, {passive:true});
   screen.addEventListener("touchcancel", () => { pull = null; }, {passive:true});
+  // Wheel ticks move desktop grid rows. On a phone a grid row can fill
+  // several lines, and the composer and footer stay fixed in Codex. Only
+  // count output that actually fits at this edge and keep an overlap.
+  function wheelRows(t, older, distance) {
+    const capacity = Math.max(1, t.frame.rows.length - 8);
+    const visible = Math.max(1, Math.floor(screen.clientHeight / (font * 1.52)) - 7);
+    const limit = Math.min(16, capacity, visible);
+    if (!wrap) return Math.max(1, Math.min(limit, Math.round(distance / (font * 1.65))));
+    const area = screen.getBoundingClientRect(), rows = $("rows").children;
+    let count = 0, height = 0, steps = 0;
+    for (let i = 0; i < rows.length && count < limit + 2; i++) {
+      const index = older ? i : rows.length - 1 - i, row = rows[index];
+      const rect = row.getBoundingClientRect();
+      if (older ? rect.bottom > area.bottom + 1 : rect.top < area.top - 1) break;
+      if (!rect.height || row.matches(".codex-question, .codex-part, .codex-compose, .codex-footer, .grid-rule")) continue;
+      const text = row.textContent.trim();
+      if (!text || /^↓ Back to bottom/.test(text)) continue;
+      // A repeated continuation or separator can be recycled in another
+      // place by syncRows. Pin only a recognizable line near this edge.
+      const key = previousRows[index];
+      if (count < 3 && !t.wheelPin && previousRows.indexOf(key) === previousRows.lastIndexOf(key)) {
+        // The finger may already have crossed part of the local viewport.
+        // Consume only the remaining travel when changing desktop frames.
+        const margin = Math.min(72, area.height * .15);
+        const edge = older ? Math.min(rect.bottom + distance, area.bottom - margin) :
+          Math.max(rect.top - distance, area.top + margin);
+        t.wheelPin = {row, older, edge, width:area.width, height:area.height, until:performance.now() + 1800};
+      }
+      count++;
+      height += rect.height;
+      if (height <= distance) steps++;
+      if (count >= steps + 2) break;
+    }
+    return Math.max(1, count - 2);
+  }
+  // The next rows might wrap much more than the ones we measured. Keep
+  // the last passage in sight even across a partial Codex repaint. This
+  // corrects only the local viewport and never emits a second wheel event.
+  function keepWheelOverlap(t) {
+    const p = t.wheelPin;
+    if (!p) return;
+    const area = screen.getBoundingClientRect();
+    if (follow || !wrap || !t.frame?.codex?.mouse || !t.frame.alternate ||
+        t.pivot || !p.row.isConnected || performance.now() > p.until ||
+        area.width !== p.width || area.height !== p.height) {
+      t.wheelPin = null;
+      return;
+    }
+    const rect = p.row.getBoundingClientRect();
+    const change = (p.older ? rect.bottom : rect.top) - p.edge;
+    if (p.older ? change > 0 : change < 0) screen.scrollTop += change;
+  }
   screen.addEventListener("touchend", event => {
     const p = pull, t = target;
     pull = null;
@@ -1482,11 +1573,7 @@
     const touch = event.changedTouches[0], dy = touch.clientY - p.y;
     const extra = Math.abs(dy) - (dy > 0 ? p.older : p.newer);
     if (p.id !== touch.identifier || extra < 42 || Math.abs(dy) < Math.abs(touch.clientX - p.x) * 1.6) return;
-    // Tiny split panes can have only a handful of transcript rows above
-    // the composer. Retain overlap on both axes of the two viewports.
-    const capacity = Math.max(1, t.frame.rows.length - 8);
-    const visible = Math.max(1, Math.floor(screen.clientHeight / (font * 1.52)) - 7);
-    const lines = Math.max(1, Math.min(16, capacity, visible, Math.round(extra / (font * 1.65))));
+    const lines = wheelRows(t, dy > 0, extra);
     follow = false;
     $("bottom").hidden = false;
     send({kind:"codex", action:{name:"scroll", lines:dy > 0 ? -lines : lines}});
@@ -1556,9 +1643,12 @@
       (frame.alternate ? " · TUI" : "");
     if ($("dimensions").textContent !== dimensions) $("dimensions").textContent = dimensions;
     $("clip").hidden = !frame.clipped;
-    if (placeActivity(target)) return;
-    if (follow) scrollEnd();
-    else if (anchor?.isConnected) screen.scrollTop += anchor.getBoundingClientRect().top - top;
+    if (!placeActivity(target)) {
+      keepWheelOverlap(target);
+      if (follow) scrollEnd();
+      else if (anchor?.isConnected) screen.scrollTop += anchor.getBoundingClientRect().top - top;
+    }
+    rememberScreenRead(target);
   }
   // Freeze the bounded, already-redacted screen. Only decorate the active
   // hit, even if a single character matches every cell in the frame.
@@ -1831,7 +1921,7 @@
     stopPages();
     if (target) {
       target.armed = false;
-      target.pivot = pull = null;
+      target.wheelPin = target.pivot = pull = null;
       target.draft = null;
       target.moves.length = 0;
       if (target.browse) target.browse.draft = null;
@@ -2120,7 +2210,7 @@
         if (t.frame?.codex?.prompt !== f.codex?.prompt && sheet.querySelector(".codex-actions")) closeSheet();
         if (t.frame?.codex?.latest && !f.codex?.latest && f.codex?.prompt) follow = true;
         if (appChanged) {
-          t.pivot = pull = null;
+          t.wheelPin = t.pivot = pull = null;
           t.fullOutput = false;
           if (sheet.querySelector(".codex-actions")) closeSheet();
           if (!f.codex && t.armed && !switched) {
@@ -2973,8 +3063,11 @@
       if (hit >= 0) $("rows").querySelector("mark")?.scrollIntoView({block:"center", inline:"nearest"});
       return;
     }
-    if (target.browse) restoreSpot(target.browse, target.browse.spot);
-    else if (follow) scrollEnd();
+    const book = target.browse || (!follow && target.screenRead);
+    if (book) {
+      target.wheelPin = null;
+      restoreSpot(book, book.spot);
+    } else if (follow) scrollEnd();
   }
   // The input bar can also change height without a window resize. Follow
   // the actual screen after layout, not every visual-viewport scroll event.

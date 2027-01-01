@@ -16,6 +16,8 @@ Use --codex PATH --jwm PATH to tap through an offline Codex reply. Choose
 --codex-view inline for touch history, or legacy-frost for a pre-upgrade
 Frost in the test bin directory. The default tests full-screen pagination.
 Add --codex-hold to hold down the pinned page keys on the touch screen.
+Use --codex-swipe for raw touch scrolling, or --codex-swipe wrap to
+exercise automatic reflow with alternating short and long output.
 Use --rounds 2 --browser-away 100 to close and reopen a fresh Chromium
 profile after real idle time. Only the loopback test certificate is pinned.
 """
@@ -585,8 +587,8 @@ def main():
     parser.add_argument('--codex-view', choices=('fullscreen', 'inline', 'legacy-frost'))
     parser.add_argument('--codex-hold', action='store_true',
                         help='touch and hold the page keys in a full-screen Codex session')
-    parser.add_argument('--codex-swipe', action='store_true',
-                        help='swipe actual full-screen Codex history both ways in the original layout')
+    parser.add_argument('--codex-swipe', nargs='?', const='raw', choices=('raw', 'wrap'),
+                        help='swipe full-screen Codex both ways in the original grid or mixed-height wrapped output')
     parser.add_argument('--codex-activity', action='store_true',
                         help='tap native or inline activity groups, submit a multiline prompt and open /')
     parser.add_argument('--codex-lines', type=int, help='numbered response lines, 180 to 512')
