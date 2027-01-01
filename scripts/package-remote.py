@@ -17,6 +17,7 @@ GUIDES = (
     'docs/terminal-remote.zh-CN.md',
     'docs/images/terminal-remote-machines.png', 'docs/images/terminal-remote-input.png',
     'docs/images/terminal-remote-keys.png',
+    'docs/images/terminal-remote-open-window.png', 'docs/images/terminal-remote-open-tab.png',
     'docs/remote-relay-server.zh-CN.md', 'docs/remote-control.md',
     'docs/images/remote-onboarding-menu.png', 'docs/images/remote-onboarding-joined.png',
     'docs/images/remote-phone-details.png', 'docs/images/remote-phone-hub.png',

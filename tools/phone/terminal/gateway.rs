@@ -52,11 +52,25 @@ struct Write {
     input: wire::Input,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Open {
+    machine: String,
+    revision: u32,
+    seq: u32,
+    target: wire::OpenTarget,
+    start: wire::Start,
+}
+
 #[derive(Serialize)]
 struct Machine<'a> {
     id: &'a str,
     online: bool,
     panes: Vec<wire::Pane>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    windows: Vec<wire::App>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tabs: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -433,14 +447,15 @@ impl Gateway {
             "/list" => self.list(request.catalog),
             "/frame" => self.frame(parse(&request.body)?),
             "/history" => self.history(parse(&request.body)?),
+            "/open" => self.open(parse(&request.body)?),
             "/input" => self.input(parse(&request.body)?, now),
             _ => Err(404),
         }
     }
 
     fn list(&mut self, known: Option<u32>) -> Result<Reply, u16> {
-        // Never use these stamps to authorize an operation. Each read and
-        // write still checks the current lease, independent of this cache.
+        // The stamp can reject a stale choice. It never grants access:
+        // the owner and permissions are checked again at dispatch.
         let cursor = &mut self.catalog;
         if known == Some(cursor.revision)
             && cursor.revision != 0
@@ -457,14 +472,26 @@ impl Gateway {
         let mut stamps = Vec::with_capacity(self.machines.len());
         for (id, machine) in &self.machines {
             // The revision must describe exactly the snapshot being sent.
-            let (stamp, online, mut panes) = machine.snapshot();
+            let (stamp, online, workspace) = machine.workspace();
+            let mut panes = workspace.panes;
             stamps.push(stamp);
             if !self.allow_input {
                 for pane in &mut panes {
                     pane.writable = false;
                 }
             }
-            machines.push(Machine { id, online, panes });
+            let mut entry = Machine {
+                id,
+                online,
+                panes,
+                windows: vec![],
+                tabs: vec![],
+            };
+            if self.allow_input && known.is_some() && online {
+                entry.windows.extend(workspace.windows);
+                entry.tabs.extend(workspace.tabs);
+            }
+            machines.push(entry);
         }
         let revision = if known.is_some() {
             if cursor.revision == 0 || cursor.stamps != stamps {
@@ -642,7 +669,7 @@ impl Gateway {
         json(reply)
     }
 
-    fn input(&mut self, write: Write, now: Instant) -> Result<Reply, u16> {
+    fn check_control(&mut self) -> Result<(), u16> {
         if !self.allow_input {
             return Err(403);
         }
@@ -658,6 +685,38 @@ impl Gateway {
             self.grant = Grant::Closed;
             return Err(401);
         }
+        Ok(())
+    }
+
+    fn open(&mut self, open: Open) -> Result<Reply, u16> {
+        if let wire::OpenTarget::Tab { pane } = &open.target
+            && !wire::valid_pane(pane)
+        {
+            return Err(400);
+        }
+        self.check_control()?;
+        if open.seq <= self.last_seq || open.revision == 0 || open.revision != self.catalog.revision
+        {
+            return Err(409);
+        }
+        let (index, (_, dir)) = self
+            .machines
+            .iter()
+            .enumerate()
+            .find(|(_, (id, _))| **id == open.machine)
+            .ok_or(404u16)?;
+        let stamp = *self.catalog.stamps.get(index).ok_or(409u16)?;
+        // Do not share a write receipt or a frame grant with the new PTY.
+        // Consume before dispatch even when the response may be lost.
+        self.last_seq = open.seq;
+        if let Some(view) = &mut self.view {
+            view.frame = None;
+        }
+        json(dir.open(open.target, open.start, Some(stamp)))
+    }
+
+    fn input(&mut self, write: Write, now: Instant) -> Result<Reply, u16> {
+        self.check_control()?;
         if !write.input.valid() {
             return Err(400);
         }

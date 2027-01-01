@@ -288,7 +288,11 @@ pub(super) fn status(message: &str) {
             Some(name) => SocketAddr::from_abstract_name(name),
             None => SocketAddr::from_pathname(path),
         };
-        if let Ok(address) = address {
+        // Status is informational. A slow or full notification queue must
+        // never stall the phone service or a pending terminal operation.
+        if let Ok(address) = address
+            && socket.set_nonblocking(true).is_ok()
+        {
             let _ = socket.send_to_addr(format!("STATUS={message}").as_bytes(), &address);
         }
     }

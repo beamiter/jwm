@@ -3,6 +3,7 @@
 mod access;
 mod broker;
 mod gateway;
+mod opening;
 
 use super::{Incoming, PhoneArgs, device, shared, transport};
 use crate::RelayArgs;
@@ -63,6 +64,9 @@ pub(crate) enum Action {
         /// Permit writes if the app and gateway also allow them.
         #[arg(long)]
         allow_input: bool,
+        /// Allow native windows and tabs for the selected apps, also requires gateway opt-in.
+        #[arg(long, requires = "allow_input")]
+        allow_open: bool,
     },
     /// Revoke the saved terminal browser for this route, including live access.
     Forget {
@@ -94,7 +98,7 @@ fn apps(value: &str) -> Result<Selection, String> {
 #[derive(Debug, Args)]
 #[command(
     group(clap::ArgGroup::new("remote_phone").args(["relay", "via_phone"])),
-    after_help = "On Wi-Fi: jwm-remote terminal serve --apps all --allow-lan --allow-input\nVia JWM: jwm-remote terminal serve --relay phone@relay.example.org:48221 --peer office --apps all --remember --allow-input\nOnly the chosen live PTYs are shared. Input can run commands as their owner. Ctrl+C stops sharing."
+    after_help = "On Wi-Fi: jwm-remote terminal serve --apps all --allow-lan --allow-input\nVia JWM: jwm-remote terminal serve --relay phone@relay.example.org:48221 --peer office --apps all --remember --allow-input\nOnly the chosen live PTYs are shared unless --allow-open is set. Input can run commands as their owner. Ctrl+C stops sharing."
 )]
 pub(crate) struct Serve {
     /// Local machine label, using JWM ID syntax.
@@ -138,6 +142,9 @@ pub(crate) struct Serve {
     /// Permit PTY input. Read-only unless every participant opts in.
     #[arg(long)]
     allow_input: bool,
+    /// Allow native windows and tabs. A remote host must also opt in.
+    #[arg(long, requires = "allow_input")]
+    allow_open: bool,
     /// PEM certificate chain trusted by the phone.
     #[arg(long, requires = "tls_key", value_name = "PATH")]
     cert: Option<PathBuf>,
@@ -310,6 +317,7 @@ pub(crate) fn run(action: Action) -> RemoteResult<()> {
             invite,
             apps,
             allow_input,
+            allow_open,
         } => {
             let invitation: Invitation =
                 device::read(&invite)?.ok_or("missing terminal invitation")?;
@@ -319,11 +327,12 @@ pub(crate) fn run(action: Action) -> RemoteResult<()> {
                 flag::register(signal, stop.clone())?;
             }
             let local = Local::serve(&apps.0, allow_input, stop.clone())?;
+            local.directory.allow_open(allow_open, &apps.0, false);
             eprintln!(
                 "JTerm • {} • {} • {} • Ctrl+C to stop",
                 invitation.target.id(),
                 names(&apps.0),
-                mode(allow_input)
+                mode(allow_input, allow_open)
             );
             let result = route.serve(&stop, |request| local.directory.handle(request));
             stop.store(true, Ordering::Release);
@@ -332,8 +341,10 @@ pub(crate) fn run(action: Action) -> RemoteResult<()> {
     }
 }
 
-fn mode(input: bool) -> &'static str {
-    if input {
+fn mode(input: bool, opening: bool) -> &'static str {
+    if input && opening {
+        "PTY input and native windows/tabs enabled"
+    } else if input {
         "PTY input enabled"
     } else {
         "read only"
@@ -374,6 +385,7 @@ fn serve(args: Serve) -> RemoteResult<()> {
         public_host,
         remember,
         allow_input,
+        allow_open,
         cert,
         tls_key,
         gui,
@@ -429,6 +441,9 @@ fn serve(args: Serve) -> RemoteResult<()> {
         let dir = remember.then(|| phone_dir(&target)).transpose()?;
         let (config, fingerprint) = super::server_config(&args, &host, dir.as_deref())?;
         let mut scope = format!("jterm-v1\n{name}\n{}\n{allow_input}", names(&selected));
+        if allow_open {
+            scope.push_str("\nallow-open");
+        }
         if !peer.is_empty() {
             let keys = terminal_dir()?;
             let relay_key = Zeroizing::new(load_key_file(&key_file)?);
@@ -504,12 +519,14 @@ fn serve(args: Serve) -> RemoteResult<()> {
     };
     let stop = Arc::new(AtomicBool::new(false));
     let local = Local::serve(&selected, allow_input, stop.clone())?;
+    local.directory.allow_open(allow_open, &selected, false);
     let mut machines = BTreeMap::new();
     if !selected.is_empty() {
         machines.insert(name, local.directory.clone());
     }
     for (id, route) in routes {
         let remote = Directory::new(allow_input, true);
+        remote.allow_open(allow_open, &BTreeSet::new(), false);
         remote.follow(route, stop.clone())?;
         machines.insert(id, remote);
     }
@@ -522,7 +539,7 @@ fn serve(args: Serve) -> RemoteResult<()> {
     eprintln!(
         "JTerm • {} • {} • Ctrl+C to stop",
         machines.keys().cloned().collect::<Vec<_>>().join(", "),
-        mode(allow_input)
+        mode(allow_input, allow_open)
     );
     let mut window = None;
     if !gui {
@@ -600,6 +617,9 @@ fn serve(args: Serve) -> RemoteResult<()> {
                     .into(),
             );
         }
+    }
+    if allow_open && let Some(dialog) = &mut window {
+        dialog.show_terminal_open_permission();
     }
     let mut gateway = Gateway::new(pin, device, machines, allow_input);
     gateway.window = window;
@@ -687,6 +707,36 @@ mod tests {
     }
 
     #[test]
+    fn new_windows_are_an_explicit_addition_to_input_at_each_hop() {
+        use clap::Parser;
+        for args in [
+            &["serve", "--apps", "all"][..],
+            &["host", "--invite", "test.jterm", "--apps", "all"],
+        ] {
+            let parse = |extra: &[&str]| {
+                crate::Cli::try_parse_from(
+                    ["jwm-remote", "terminal"]
+                        .into_iter()
+                        .chain(args.iter().copied())
+                        .chain(extra.iter().copied()),
+                )
+            };
+            assert!(parse(&["--allow-open"]).is_err());
+            let allows = |cmd: crate::Cli| match cmd.command {
+                crate::Command::Terminal {
+                    action: Action::Serve(s),
+                } => s.allow_open,
+                crate::Command::Terminal {
+                    action: Action::Host { allow_open, .. },
+                } => allow_open,
+                _ => panic!(),
+            };
+            assert!(!allows(parse(&["--allow-input"]).unwrap()));
+            assert!(allows(parse(&["--allow-input", "--allow-open"]).unwrap()));
+        }
+    }
+
+    #[test]
     fn strict_app_selection_and_invitation_versions() {
         for choice in [
             "",
@@ -769,7 +819,7 @@ mod tests {
         let lock_keys = packet("lock-keys", 1, "phone");
         assert!(read_request(&mut lock_keys.as_bytes(), "phone").is_ok());
         assert!(read_terminal_request(&mut lock_keys.as_bytes(), "phone").is_err());
-        for (path, len) in [("frame", 10), ("input", 8000), ("list", 0)] {
+        for (path, len) in [("frame", 10), ("input", 8000), ("list", 0), ("open", 380)] {
             let p = packet(path, len, "phone");
             assert!(read_terminal_request(&mut p.as_bytes(), "phone").is_ok());
             assert!(read_request(&mut p.as_bytes(), "phone").is_err());
@@ -780,6 +830,8 @@ mod tests {
         for (path, len) in [
             ("frame", 0),
             ("input", 16385),
+            ("open", 0),
+            ("open", 1025),
             ("challenge", 1),
             ("list", 1),
         ] {

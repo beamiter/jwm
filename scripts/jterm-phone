@@ -16,6 +16,7 @@ if (( $# )); then
     case "$1" in
         manage) shift; exec "$remote" terminal access manage "$@" ;;
         check) shift; exec "$remote" terminal access check --zh "$@" ;;
+        open) shift; exec "$remote" terminal access open "$@" ;;
         pause) shift; exec "$remote" terminal access disable "$@" ;;
         resume) shift; exec "$remote" terminal access resume "$@" ;;
         status)
@@ -31,6 +32,7 @@ if (( $# )); then
                 '  jterm-phone manage    选择权限、扫码配对、暂停或撤销' \
                 '  jterm-phone status    查看连接状态和固定地址' \
                 '  jterm-phone check     出门前检查公网书签能否打开' \
+                '  jterm-phone open on|off   允许或禁止已配对手机新建终端窗口和标签' \
                 '  jterm-phone pause     暂停远控并保留配对' \
                 '  jterm-phone resume    按原来的应用和权限恢复' \
                 '  jterm-phone status --json    输出可供程序读取的状态' ''
@@ -65,6 +67,9 @@ choose_input() {
     echo "默认只读。允许输入后，手机可以按当前终端用户的权限执行命令。" >&2
     if yes_answer "是否允许输入？"; then
         args+=(--allow-input)
+        if yes_answer "是否还允许手机在授权应用中新开窗口和标签？"; then
+            args+=(--allow-open)
+        fi
     fi
 }
 choose_entry() {

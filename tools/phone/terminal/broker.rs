@@ -1,7 +1,8 @@
 //! Private Linux runtime sockets. Only applications explicitly selected by the
-//! local user get a listener. No shell is created and there is no fallback to
-//! desktop input. Registrations disappear on disconnect, including crashes.
-use super::wire::{self, App, Pane, Reply, Request};
+//! local user get a listener. Native windows and tabs require a separate
+//! local grant. There is no fallback to desktop input or shell keystrokes.
+//! Registrations disappear on disconnect, including crashes.
+use super::wire::{self, App, OpenTarget, Pane, Reply, Request};
 use jwm::remote::RemoteResult;
 use jwm::remote::relay::terminal::Route;
 use jwm::remote::relay_setup::ensure_private_dir;
@@ -30,23 +31,43 @@ struct Call {
     reply: mpsc::SyncSender<Reply>,
 }
 
+#[derive(Default, Eq, PartialEq)]
+pub(super) struct Workspace {
+    pub panes: Vec<Pane>,
+    pub windows: BTreeSet<App>,
+    pub tabs: BTreeSet<String>,
+}
+
+impl From<Vec<Pane>> for Workspace {
+    fn from(panes: Vec<Pane>) -> Self {
+        Self {
+            panes,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     owners: BTreeMap<u64, Owner>,
+    allow_open: bool,
+    login_service: bool,
+    windows: BTreeSet<App>,
+    last_open: Option<Instant>,
     // Changed on registration, retirement or any published pane difference.
     // A heartbeat with an identical catalog must not wake the phone UI.
     revision: u64,
 }
 
 struct Owner {
-    panes: Vec<Pane>,
+    workspace: Workspace,
     channel: mpsc::SyncSender<Call>,
 }
 
 impl State {
     fn lookup(&self, id: &str) -> Option<(u64, &Owner, &Pane)> {
         let mut matches = self.owners.iter().filter_map(|(lease, owner)| {
-            let pane = owner.panes.iter().find(|pane| pane.id == id)?;
+            let pane = owner.workspace.panes.iter().find(|pane| pane.id == id)?;
             Some((*lease, owner, pane))
         });
         let found = matches.next()?;
@@ -56,14 +77,18 @@ impl State {
     fn panes(&self) -> Vec<Pane> {
         if self.owners.len() == 1 {
             // Each individual catalog already passed the size and ID checks.
-            return self.owners.values().next().unwrap().panes.clone();
+            return self.owners.values().next().unwrap().workspace.panes.clone();
         }
         // Filter conflicts before capping the list. Even a duplicate beyond
         // the cap would prevent dispatch, and forwarding both IDs would make
         // a remote gateway reject the entire machine's catalog.
         let mut seen = BTreeSet::new();
         let mut conflicts = BTreeSet::new();
-        for pane in self.owners.values().flat_map(|owner| &owner.panes) {
+        for pane in self
+            .owners
+            .values()
+            .flat_map(|owner| &owner.workspace.panes)
+        {
             if !seen.insert(&pane.id) {
                 conflicts.insert(&pane.id);
             }
@@ -73,6 +98,7 @@ impl State {
             .values()
             .flat_map(|owner| {
                 owner
+                    .workspace
                     .panes
                     .iter()
                     .filter(|pane| !conflicts.contains(&pane.id))
@@ -102,11 +128,12 @@ impl Drop for Lease<'_> {
 }
 
 impl Lease<'_> {
-    fn publish(&self, panes: Vec<Pane>) {
+    fn publish(&self, entries: impl Into<Workspace>) {
+        let entries = entries.into();
         let mut state = self.directory.state.lock().unwrap();
         let owner = state.owners.get_mut(&self.id).unwrap();
-        if owner.panes != panes {
-            owner.panes = panes;
+        if owner.workspace != entries {
+            owner.workspace = entries;
             state.revision += 1;
         }
     }
@@ -158,13 +185,149 @@ impl Directory {
     }
 
     pub fn snapshot(&self) -> (u64, bool, Vec<Pane>) {
+        let (revision, online, workspace) = self.workspace();
+        (revision, online, workspace.panes)
+    }
+
+    pub fn workspace(&self) -> (u64, bool, Workspace) {
         let state = self.state.lock().unwrap();
         let revision = state.revision;
         let online = !self.remote || !state.owners.is_empty();
-        let mut panes = state.panes();
+        let mut workspace = Workspace::from(state.panes());
+        if self.control && state.allow_open && online {
+            if self.remote {
+                for owner in state.owners.values() {
+                    workspace.windows.extend(&owner.workspace.windows);
+                }
+            } else if state.owners.len() < MAX_PROCESSES {
+                workspace.windows.clone_from(&state.windows);
+            }
+            for pane in &workspace.panes {
+                if pane.writable
+                    && state
+                        .lookup(&pane.id)
+                        .is_some_and(|(_, o, _)| o.workspace.tabs.contains(&pane.id))
+                {
+                    workspace.tabs.insert(pane.id.clone());
+                }
+            }
+            if workspace.panes.len() == wire::MAX_PANES {
+                workspace.tabs.clear();
+                workspace.windows.clear();
+            }
+        }
         drop(state);
-        panes.sort_by_key(|pane| (pane.app, pane.pid, pane.number));
-        (revision, online, panes)
+        workspace
+            .panes
+            .sort_by_key(|pane| (pane.app, pane.pid, pane.number));
+        (revision, online, workspace)
+    }
+
+    /// The browser cannot enable this switch. The local app list and login
+    /// service state are set only by the owner at this hop.
+    pub fn allow_open(&self, enabled: bool, apps: &BTreeSet<App>, login_service: bool) {
+        let enabled = self.control && enabled;
+        {
+            let state = self.state.lock().unwrap();
+            if state.allow_open == enabled && state.login_service == login_service {
+                return;
+            }
+        }
+        let windows = if enabled && !self.remote {
+            super::opening::available(apps)
+        } else {
+            BTreeSet::new()
+        };
+        let mut state = self.state.lock().unwrap();
+        if (state.allow_open, state.login_service) != (enabled, login_service)
+            || state.windows != windows
+        {
+            state.allow_open = enabled;
+            state.windows = windows;
+            state.login_service = login_service;
+            state.revision += 1;
+        }
+    }
+
+    fn destination<'a>(state: &'a State, target: &OpenTarget) -> Result<(u64, &'a Owner), Reply> {
+        if !state.allow_open {
+            return Err(Reply::ReadOnly);
+        }
+        match target {
+            OpenTarget::Window { app } => {
+                let mut candidates = state
+                    .owners
+                    .iter()
+                    .filter(|(_, o)| o.workspace.windows.contains(app));
+                let (&lease, owner) = candidates.next().ok_or(Reply::Unavailable)?;
+                if candidates.next().is_some() {
+                    return Err(Reply::Gone);
+                }
+                Ok((lease, owner))
+            }
+            OpenTarget::Tab { pane } => {
+                let (lease, owner, source) = state.lookup(pane).ok_or(Reply::Gone)?;
+                if !source.writable {
+                    return Err(Reply::ReadOnly);
+                }
+                if !owner.workspace.tabs.contains(pane) {
+                    return Err(Reply::Unavailable);
+                }
+                Ok((lease, owner))
+            }
+        }
+    }
+
+    /// Check the exact catalog the phone saw, consume a single admission and
+    /// bind the handoff to the current process. No retries on a lost receipt.
+    pub fn open(&self, target: OpenTarget, start: wire::Start, revision: Option<u64>) -> Reply {
+        if !self.control {
+            return Reply::ReadOnly;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.allow_open {
+            return Reply::ReadOnly;
+        }
+        if revision.is_some_and(|stamp| stamp != state.revision) {
+            return Reply::Gone;
+        }
+        let existing = state.panes();
+        if state
+            .last_open
+            .is_some_and(|when| when.elapsed() < Duration::from_millis(650))
+            || existing.len() >= wire::MAX_PANES
+        {
+            return Reply::Busy;
+        }
+        if let OpenTarget::Window { app } = target
+            && !self.remote
+        {
+            if !state.windows.contains(&app) {
+                return Reply::Unavailable;
+            }
+            if state.owners.len() >= MAX_PROCESSES {
+                return Reply::Busy;
+            }
+            state.last_open = Some(Instant::now());
+            let login = state.login_service;
+            drop(state);
+            return super::opening::launch(app, start, login);
+        }
+        let lease = match Self::destination(&state, &target) {
+            Ok((lease, _)) => lease,
+            Err(error) => return error,
+        };
+        state.last_open = Some(Instant::now());
+        drop(state);
+        // The catalog can be refreshed immediately after the receipt.
+        // Compare with the pre-dispatch snapshot, not with that later list.
+        match self.bound(Request::Open { target, start }, Some(lease)) {
+            Reply::Opened { pane } if existing.iter().any(|p| p.id == pane) => Reply::Unconfirmed,
+            Reply::Started { pid, .. } if existing.iter().any(|p| p.pid == pid) => {
+                Reply::Unconfirmed
+            }
+            result => result,
+        }
     }
 
     pub fn owner(&self, pane: &str) -> Option<u64> {
@@ -185,6 +348,17 @@ impl Directory {
         expected: Option<u64>,
     ) -> Result<(mpsc::SyncSender<Call>, bool), Reply> {
         let id = match command {
+            Request::Open { target, .. } => {
+                if !self.control {
+                    return Err(Reply::ReadOnly);
+                }
+                let state = self.state.lock().unwrap();
+                let (lease, owner) = Self::destination(&state, target)?;
+                if expected != Some(lease) {
+                    return Err(Reply::Gone);
+                }
+                return Ok((owner.channel.clone(), true));
+            }
             Request::Read { pane, .. }
             | Request::History { pane, .. }
             | Request::Write { pane, .. } => pane,
@@ -203,7 +377,10 @@ impl Directory {
     }
 
     pub fn handle(&self, command: Request) -> Reply {
-        self.bound(command, None)
+        match command {
+            Request::Open { target, start } => self.open(target, start, None),
+            _ => self.bound(command, None),
+        }
     }
 
     pub fn bound(&self, command: Request, expected: Option<u64>) -> Reply {
@@ -211,6 +388,18 @@ impl Directory {
             return Reply::Invalid;
         }
         let write = matches!(command, Request::Write { .. });
+        let opening = match &command {
+            Request::Open { target, .. } => Some(target.clone()),
+            _ => None,
+        };
+        if command.wants_workspace() {
+            let (_, _, catalog) = self.workspace();
+            return Reply::Workspace {
+                panes: catalog.panes,
+                windows: catalog.windows.into_iter().collect(),
+                tabs: catalog.tabs.into_iter().collect(),
+            };
+        }
         if command.is_catalog() {
             return Reply::Catalog {
                 panes: self.catalog().1,
@@ -234,7 +423,31 @@ impl Directory {
             return Reply::Busy;
         }
         // Never replay a write whose receipt was lost.
-        match result.recv_timeout(timeout) {
+        let response = result.recv_timeout(timeout);
+        if let Some(target) = opening {
+            return match response {
+                Ok(Reply::Opened { pane })
+                    if matches!(&target, OpenTarget::Tab { pane: source } if *source != pane)
+                        && wire::valid_pane(&pane) =>
+                {
+                    Reply::Opened { pane }
+                }
+                Ok(Reply::Started { app, pid })
+                    if pid > 1 && target == (OpenTarget::Window { app }) =>
+                {
+                    Reply::Started { app, pid }
+                }
+                Ok(
+                    r @ (Reply::Unavailable
+                    | Reply::Busy
+                    | Reply::Gone
+                    | Reply::Invalid
+                    | Reply::ReadOnly),
+                ) => r,
+                _ => Reply::Unconfirmed,
+            };
+        }
+        match response {
             Ok(Reply::Frame { mut frame })
                 if !write
                     && !history
@@ -255,11 +468,21 @@ impl Directory {
         }
     }
 
-    fn register(&self, channel: mpsc::SyncSender<Call>, panes: Vec<Pane>) -> Lease<'_> {
+    fn register(
+        &self,
+        channel: mpsc::SyncSender<Call>,
+        entries: impl Into<Workspace>,
+    ) -> Lease<'_> {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
         let id = state.revision;
-        state.owners.insert(id, Owner { panes, channel });
+        state.owners.insert(
+            id,
+            Owner {
+                workspace: entries.into(),
+                channel,
+            },
+        );
         Lease {
             id,
             directory: self,
@@ -274,10 +497,22 @@ impl Directory {
         stop: &AtomicBool,
         mut exchange: impl FnMut(&Request, Instant) -> RemoteResult<Reply>,
     ) -> RemoteResult<()> {
-        let check = |reply| -> RemoteResult<Vec<Pane>> {
-            let Reply::Catalog { mut panes } = reply else {
-                return Err("invalid terminal catalog".into());
+        let check = |reply, workspace| -> RemoteResult<Workspace> {
+            let (mut panes, windows, tabs) = match reply {
+                Reply::Workspace {
+                    panes,
+                    windows,
+                    tabs,
+                } if workspace => (panes, windows, tabs),
+                Reply::Catalog { panes } if !workspace => (panes, vec![], vec![]),
+                _ => return Err("invalid terminal catalog".into()),
             };
+            if (source.is_some() && !windows.is_empty())
+                || windows.len() > super::APPS.len()
+                || tabs.len() > panes.len()
+            {
+                return Err("invalid terminal capabilities".into());
+            }
             let mut ids = BTreeSet::new();
             if panes.len() > wire::MAX_PANES {
                 return Err("terminal catalog too large".into());
@@ -294,7 +529,14 @@ impl Directory {
                 }
                 pane.writable &= self.control;
             }
-            Ok(panes)
+            if tabs.iter().any(|id| !ids.contains(id)) {
+                return Err("unknown tab destination".into());
+            }
+            Ok(Workspace {
+                panes,
+                windows: windows.into_iter().collect(),
+                tabs: tabs.into_iter().collect(),
+            })
         };
         let (send, receive) = mpsc::sync_channel::<Call>(1);
         let timeout = self.timeout();
@@ -302,24 +544,44 @@ impl Directory {
         // initial catalog in one round trip. v1 peers keep their original
         // strict grammar and never see a page request or a new frame field.
         let mut probe = |q: &Request| exchange(q, Instant::now() + timeout);
-        let (initial, pages, codex) = match probe(&Request::codex_catalog())? {
-            Reply::Invalid => match probe(&Request::paged_catalog())? {
-                Reply::Invalid => (check(probe(&Request::List)?)?, false, false),
-                reply => (check(reply)?, true, false),
+        let opening = if self.control {
+            match probe(&Request::open_catalog())? {
+                reply @ Reply::Workspace { .. } => Some(check(reply, true)?),
+                Reply::Invalid | Reply::Catalog { .. } => None,
+                _ => return Err("invalid terminal capabilities".into()),
+            }
+        } else {
+            None
+        };
+        let workspace = opening.is_some();
+        let (initial, pages, codex) = match opening {
+            Some(data) => (data, true, true),
+            None => match probe(&Request::codex_catalog())? {
+                Reply::Invalid => match probe(&Request::paged_catalog())? {
+                    Reply::Invalid => (check(probe(&Request::List)?, false)?, false, false),
+                    reply => (check(reply, false)?, true, false),
+                },
+                reply => (check(reply, false)?, true, true),
             },
-            reply => (check(reply)?, true, true),
+        };
+        let poll = if workspace {
+            Request::open_catalog()
+        } else {
+            Request::List
         };
         let lease = self.register(send, initial);
         let mut next = Instant::now() + REFRESH;
         while !stop.load(Ordering::Acquire) {
             if Instant::now() >= next {
-                let panes = check(exchange(&Request::List, Instant::now() + timeout)?)?;
+                let panes = check(exchange(&poll, Instant::now() + timeout)?, workspace)?;
                 lease.publish(panes);
                 next = Instant::now() + REFRESH;
             }
             match receive.recv_timeout(Duration::from_millis(150)) {
                 Ok(call) => lease.dispatch(call, stop, |request, expires| {
                     match request {
+                        Request::Open { .. } if !workspace => return Ok(Reply::Unavailable),
+                        Request::Open { .. } => next = Instant::now(),
                         Request::Read {
                             pane,
                             known,
@@ -577,6 +839,7 @@ mod tests {
         thread::spawn(move || {
             while let Ok(call) = receive.recv() {
                 let response = match call.command {
+                    Request::Open { .. } => Reply::Invalid,
                     Request::Read { known, .. } if known == "d".repeat(16) => Reply::Unchanged,
                     Request::Read { pages, codex, .. } => Reply::Frame {
                         frame: wire::Frame {
@@ -767,23 +1030,204 @@ mod tests {
         assert_eq!(api("history", page(1, "page1")).0, 409);
     }
 
+    fn poll(g: &mut Gateway, token: &str, revision: u32) -> (u16, Value) {
+        let data = format!(
+            "POST /list HTTP/1.1\r\nHost: phone\r\nOrigin: https://phone\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nX-JTerm-Catalog: {revision}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let request = read_terminal_request(&mut data.as_bytes(), "phone").unwrap();
+        match g.handle(request) {
+            session::Reply::Status(code) => (code, Value::Null),
+            session::Reply::Json(data) => (200, serde_json::from_slice(&data).unwrap()),
+            _ => panic!("unexpected reply"),
+        }
+    }
+
+    fn tabs(app: App) -> Workspace {
+        Workspace {
+            panes: vec![pane(true)],
+            tabs: BTreeSet::from(["c".repeat(32)]),
+            windows: BTreeSet::from([app]),
+        }
+    }
+
+    #[test]
+    fn opening_requires_local_opt_in_and_the_exact_current_catalog() {
+        let dir = Directory::new(true, true);
+        let (send, rx) = mpsc::sync_channel::<Call>(1);
+        let lease = dir.register(send, tabs(App::Forge));
+        let (mut g, token) = gateway(&dir, true);
+        let action = |revision, seq| {
+            json!({"machine":"one","revision":revision,"seq":seq,
+            "target":{"kind":"tab","pane":"c".repeat(32)},"start":"agy"})
+        };
+        let before = poll(&mut g, &token, 0).1;
+        assert!(before["machines"][0].get("windows").is_none());
+        assert!(before["machines"][0].get("tabs").is_none());
+        assert_eq!(
+            post(&mut g, &token, "open", action(1, 1)).1["status"],
+            "read_only"
+        );
+        dir.allow_open(true, &BTreeSet::new(), false);
+        assert_eq!(
+            post(&mut g, &token, "open", action(1, 2)).1["status"],
+            "gone"
+        );
+        let data = poll(&mut g, &token, 1).1;
+        assert_eq!(data["revision"], 2);
+        assert_eq!(data["machines"][0]["windows"], json!(["forge"]));
+        assert_eq!(data["machines"][0]["tabs"], json!(["c".repeat(32)]));
+        // Clients that did not opt into revisions still get the v1 shape.
+        assert_eq!(
+            post(&mut g, &token, "list", Value::Null).1["machines"],
+            before["machines"]
+        );
+        assert_eq!(post(&mut g, &token, "open", action(1, 3)).0, 409);
+        assert_eq!(post(&mut g, &token, "open", action(2, 2)).0, 409);
+        let mut bad = action(2, 3);
+        bad["target"]["command"] = json!("anything");
+        assert_eq!(post(&mut g, &token, "open", bad).0, 400);
+        let mut bad = action(2, 3);
+        bad["target"]["pane"] = json!("not a pane id");
+        assert_eq!(post(&mut g, &token, "open", bad).0, 400);
+        let mut bad = action(2, 3);
+        bad["start"] = json!("custom");
+        assert_eq!(post(&mut g, &token, "open", bad).0, 400);
+        assert_eq!(post(&mut g, "", "open", action(2, 3)).0, 401);
+        let (mut reader, ro) = gateway(&dir, false);
+        let visible = poll(&mut reader, &ro, 0).1;
+        assert!(visible["machines"][0].get("tabs").is_none());
+        assert!(visible["machines"][0].get("windows").is_none());
+        assert_eq!(post(&mut reader, &ro, "open", action(1, 1)).0, 403);
+        assert!(rx.try_recv().is_err());
+        thread::scope(|s| {
+            s.spawn(move || {
+                let call = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                lease.dispatch(call, &AtomicBool::new(false), |cmd,_| {
+                    assert!(matches!(cmd, Request::Open {target: OpenTarget::Tab {pane}, start: wire::Start::Agy}
+                    if *pane == "c".repeat(32)));
+                    Ok(Reply::Opened{pane:"d".repeat(32)})
+                }).unwrap();
+            });
+            assert_eq!(
+                post(&mut g, &token, "open", action(2, 3)).1,
+                json!({"status":"opened","pane":"d".repeat(32)})
+            );
+            assert_eq!(post(&mut g, &token, "open", action(2, 3)).0, 409);
+            assert_eq!(post(&mut g, &token, "input", key("one", 1, 3)).0, 409);
+        });
+    }
+
+    #[test]
+    fn queued_open_respects_per_hop_revocation_and_process_replacement() {
+        let dir = Directory::new(true, true);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let lease = dir.register(tx.clone(), tabs(App::Forge));
+        let cmd = || Request::Open {
+            target: OpenTarget::Window { app: App::Forge },
+            start: wire::Start::Block,
+        };
+        dir.allow_open(true, &BTreeSet::new(), false);
+        assert!(dir.route(&cmd(), Some(lease.id)).is_ok());
+        let second = dir.register(tx, tabs(App::Forge));
+        assert!(matches!(
+            dir.route(&cmd(), Some(lease.id)),
+            Err(Reply::Gone)
+        ));
+        drop(second);
+        let expected = lease.id;
+        thread::scope(|s| {
+            let handler = s.spawn(|| dir.handle(cmd()));
+            let call = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            dir.allow_open(false, &BTreeSet::new(), false);
+            lease
+                .dispatch(call, &AtomicBool::new(false), |_, _| {
+                    panic!("revoked launch reached a host")
+                })
+                .unwrap();
+            assert!(matches!(handler.join().unwrap(), Reply::ReadOnly));
+        });
+        drop(lease);
+        dir.allow_open(true, &BTreeSet::new(), false);
+        let (tx, _) = mpsc::sync_channel(1);
+        let _new = dir.register(tx, tabs(App::Forge));
+        assert!(matches!(
+            dir.route(&cmd(), Some(expected)),
+            Err(Reply::Gone)
+        ));
+    }
+
+    #[test]
+    fn lost_or_mismatched_open_receipts_never_retry_or_pick_a_different_pane() {
+        let app = App::Forge;
+        let window = OpenTarget::Window { app };
+        let tab = OpenTarget::Tab {
+            pane: pane(true).id,
+        };
+        for (target, receipt) in [
+            (window.clone(), None),
+            (
+                window.clone(),
+                Some(Reply::Started {
+                    app: App::Anvil,
+                    pid: 5400,
+                }),
+            ),
+            (window.clone(), Some(Reply::Started { app, pid: 123 })),
+            (
+                window,
+                Some(Reply::Opened {
+                    pane: "d".repeat(32),
+                }),
+            ),
+            (tab.clone(), Some(Reply::Started { app, pid: 5400 })),
+            (
+                tab.clone(),
+                Some(Reply::Opened {
+                    pane: "c".repeat(32),
+                }),
+            ),
+            (
+                tab,
+                Some(Reply::Opened {
+                    pane: "b".repeat(32),
+                }),
+            ),
+        ] {
+            let dir = Directory::new(true, true);
+            dir.allow_open(true, &BTreeSet::new(), false);
+            let mut workspace = tabs(app);
+            workspace.panes.push(Pane {
+                id: "b".repeat(32),
+                number: 5,
+                ..pane(true)
+            });
+            let (send, rx) = mpsc::sync_channel::<Call>(1);
+            let _lease = dir.register(send, workspace);
+            let responder = thread::spawn(move || {
+                let call = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                if let Some(reply) = receipt {
+                    call.reply.send(reply).unwrap();
+                }
+                rx
+            });
+            assert!(matches!(
+                dir.handle(Request::Open {
+                    target,
+                    start: wire::Start::Chat
+                }),
+                Reply::Unconfirmed
+            ));
+            let rx = responder.join().unwrap();
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn conditional_catalog_tracks_owner_changes_without_caching_permissions() {
         let dir = Directory::new(true, true);
         let (send, _rx) = mpsc::sync_channel(1);
         let lease = dir.register(send.clone(), vec![pane(true)]);
         let (mut g, token) = gateway(&dir, true);
-        let poll = |g: &mut Gateway, token: &str, revision: u32| {
-            let data = format!(
-                "POST /list HTTP/1.1\r\nHost: phone\r\nOrigin: https://phone\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nX-JTerm-Catalog: {revision}\r\nContent-Length: 0\r\n\r\n"
-            );
-            let request = read_terminal_request(&mut data.as_bytes(), "phone").unwrap();
-            match g.handle(request) {
-                session::Reply::Status(code) => (code, Value::Null),
-                session::Reply::Json(data) => (200, serde_json::from_slice(&data).unwrap()),
-                _ => panic!("unexpected reply"),
-            }
-        };
         let (code, snapshot) = poll(&mut g, &token, 0);
         assert_eq!(code, 200);
         assert_eq!(snapshot["revision"], 1);

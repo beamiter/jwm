@@ -230,7 +230,7 @@ impl Route {
                 }
                 last_unlock_check = Some(Instant::now());
             }
-            if matches!(request.path.as_str(), "/pair" | "/input") {
+            if matches!(request.path.as_str(), "/pair" | "/input" | "/open") {
                 files.validate(self)?;
             }
             if !gateway.active()? || stop.load(Ordering::Acquire) || transport::exit_requested() {

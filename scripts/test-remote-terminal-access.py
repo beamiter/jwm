@@ -93,6 +93,7 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
     settings = private / 'automatic.json'
     paused = private / 'paused.json'
     paired = private / 'paired.json'
+    opening = private / 'opening.json'
     unit = work / 'config/systemd/user' / UNIT
     access = [binary, 'terminal', 'access']
     profile = ['--name', 'lab', '--apps', 'all', '--allow-input', '--allow-locked']
@@ -250,6 +251,8 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
 
     assert 'off' in invoke('status')
     invoke('run')
+    invoke('open', 'on', ok=False)
+    assert not opening.exists()
     invoke('enable', *profile, ok=False)
     assert not unit.exists() and not settings.exists()
     cli('enable', 'office', '--allow-input')
@@ -376,6 +379,24 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
     print('Local status and relay check distinguish zero and one registered tab without labels', flush=True)
     print('Private GUI scan, QR-only approval, exact app scope and one input passed', flush=True)
 
+    assert 'opening' not in state and not opening.exists()
+    if gui:
+        manager = spawn(*access, 'manage')
+        dialog(manager, '五终端手机远控', 'Down', 'Down', 'Return')
+        dialog(manager, '允许手机新建窗口和标签', 'Right', 'Return')
+        dialog(manager, '已更新新建权限', 'Return', capture='open-enabled')
+        assert manager.wait(timeout=10) == 0
+    else:
+        invoke('open', 'on')
+    assert opening.stat().st_mode & 0o077 == 0
+    assert json.loads(invoke('status', '--json'))['opening']
+    assert settings.read_bytes() == before and paired.read_bytes() == original
+    invoke('open', 'off')
+    assert not opening.exists() and not json.loads(invoke('status', '--json')).get('opening')
+    invoke('open', 'on')
+    assert daemon.poll() is None
+    print('Open grant changed in place, paired identity and permissions preserved', flush=True)
+
     locked.touch()
     assert desktop.wait(timeout=12) != 0
     desktop = start(b'Locked')
@@ -399,7 +420,7 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
 
     if gui:
         manager = spawn(*access, 'manage')
-        dialog(manager, '五终端手机远控', 'Down', 'Down', 'Return')
+        dialog(manager, '五终端手机远控', 'Down', 'Down', 'Down', 'Return')
         dialog(manager, '暂停远控', 'Right', 'Return')
         assert manager.wait(timeout=10) == 0
     else:
@@ -412,6 +433,8 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
     assert '已暂停' in invoke('check', '--zh', ok=False)
     inactive = json.loads(invoke('status', '--json'))
     assert not inactive['profile'] and inactive['paused_profile'] == state['profile']
+    assert inactive['opening']
+    invoke('open', 'on', ok=False)
     assert paused.stat().st_mode & 0o077 == 0
     retained = paused.read_bytes()
     invoke('disable')
@@ -446,6 +469,7 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
         dialog(controller, '已开启终端远控', 'Return')
     assert controller.wait(timeout=12) == 0 and enabled.exists()
     wait_for('reactivated terminal endpoint', available, daemon)
+    assert json.loads(invoke('status', '--json'))['opening']
     assert not paused.exists() and json.loads(invoke('status', '--json'))['profile'] == state['profile']
     assert paired.read_bytes() == original
     print('Explicit resume restored only the original apps, input and lock permissions without a QR', flush=True)
@@ -460,7 +484,7 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
     else:
         invoke('forget')
     daemon.wait(timeout=10)
-    assert not any(p.exists() for p in (unit, enabled, paired, settings, paused))
+    assert not any(p.exists() for p in (unit, enabled, paired, settings, paused, opening))
     invoke('resume', ok=False)
     assert api.get(entry).status == 404
     if profiles:
@@ -520,7 +544,7 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone,
             daemon.wait(timeout=10)
             assert paused.exists()
             invoke('forget')
-            assert not any(p.exists() for p in (unit, enabled, paired, settings, paused))
+            assert not any(p.exists() for p in (unit, enabled, paired, settings, paused, opening))
             print(f'Only Frost, input={control}, locked={while_locked}, browser and exact permissions retained', flush=True)
 
     with page.expect_response(origin + '/pair') as response:

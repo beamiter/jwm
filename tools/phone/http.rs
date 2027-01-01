@@ -191,9 +191,8 @@ fn parse_request(
         match path {
             "/" | "/connect" | "/connect/" | "/terminal.js" | "/terminal.css" | "/icon.svg"
             | "/app.webmanifest" => "GET",
-            "/challenge" | "/pair" | "/list" | "/frame" | "/history" | "/input" | "/disconnect" => {
-                "POST"
-            }
+            "/challenge" | "/pair" | "/list" | "/frame" | "/history" | "/input" | "/open"
+            | "/disconnect" => "POST",
             _ => return Err(404),
         }
     } else {
@@ -355,6 +354,7 @@ fn parse_request(
     }
     let limit = match path {
         "/input" if terminal => 16 * 1024,
+        "/open" if terminal => 1024,
         "/pair" if terminal => 4096,
         "/direct" => 16 * 1024,
         "/files" | "/clipboard" => 200 * 1024, // one 128 KiB Base64 block or escaped 32 KiB text
@@ -373,7 +373,7 @@ fn parse_request(
             | "/files"
             | "/wake"
             | "/direct"
-    ) || (terminal && matches!(path, "/frame" | "/history"));
+    ) || (terminal && matches!(path, "/frame" | "/history" | "/open"));
     if (length > 0) != body_required {
         return Err(400);
     }

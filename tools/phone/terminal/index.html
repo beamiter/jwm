@@ -36,6 +36,7 @@
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M9 15h6"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4m0 3h.1"/></symbol>
     <symbol id="i-resize" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 6 6 6-6 6m8 0h6"/></symbol>
   </svg>
 
@@ -122,6 +123,7 @@
         <button id="back" class="icon" aria-label="切换终端"><svg><use href="#i-back"/></svg></button>
         <div id="badge" class="badge"></div>
         <div class="pane-name"><h2 id="pane-title" tabindex="-1"></h2><p id="pane-host"></p></div>
+        <button id="new-pane" class="icon" aria-label="新建标签或窗口" title="新建标签或窗口" hidden><svg><use href="#i-plus"/></svg></button>
         <button id="find" class="icon" aria-label="暂停并查找画面" aria-controls="find-bar" title="暂停并查找画面" disabled><svg><use href="#i-search"/></svg></button>
         <button id="lock" class="mode" hidden><svg><use href="#i-unlock"/></svg>锁定</button>
         <button id="settings" class="icon" aria-label="终端选项"><svg><use href="#i-more"/></svg></button>

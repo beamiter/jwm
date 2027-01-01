@@ -1,6 +1,6 @@
 // Synced from jterm_core/adapters/terminal_remote by scripts/sync-terminal-remote.py.
 //! JTerm phone protocol v1. The five adapters and the broker use this same
-//! closed request grammar. Never add a process launcher or a raw byte tunnel.
+//! closed request grammar. No command, executable path, argv or raw byte tunnel.
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -29,6 +29,14 @@ const PAGED_CATALOG: &str = "jterm-history-v1";
 // As with paging, the probe itself uses the original v1 grammar. A broker
 // must negotiate on every hop before sending any of the new fields.
 const CODEX_CATALOG: &str = "jterm-codex-v1";
+
+// Only this probe can return a workspace with native creation capabilities.
+// Never send new commands or catalog fields to an unnegotiated v1 peer.
+const OPEN_CATALOG: &str = "jterm-open-v1";
+
+pub fn valid_pane(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 pub fn valid_cursor(cursor: &str) -> bool {
     (1..=64).contains(&cursor.len())
@@ -70,10 +78,52 @@ pub struct Pane {
     pub writable: bool,
 }
 
+/// A closed set of local profiles. Only the computer resolves a program and
+/// a working directory. Opening cannot carry terminal input or a shell line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Start {
+    Shell,
+    Block,
+    Unified,
+    Chat,
+    Codex,
+    Agy,
+}
+
+#[allow(dead_code)] // Some frontends only need the closed enum.
+impl Start {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Block => "block",
+            Self::Unified => "unified",
+            Self::Chat => "chat",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+
+    pub fn integrated(self) -> bool {
+        matches!(self, Self::Block | Self::Unified | Self::Chat)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpenTarget {
+    Window { app: App },
+    Tab { pane: String },
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     List,
+    Open {
+        target: OpenTarget,
+        start: Start,
+    },
     Read {
         pane: String,
         #[serde(default)]
@@ -116,10 +166,25 @@ impl Request {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn open_catalog() -> Self {
+        Self::Read {
+            pane: String::new(),
+            known: OPEN_CATALOG.into(),
+            pages: false,
+            codex: false,
+        }
+    }
+
+    pub fn wants_workspace(&self) -> bool {
+        matches!(self, Self::Read { pane, known, pages: false, codex: false }
+            if pane.is_empty() && known == OPEN_CATALOG)
+    }
+
     pub fn is_catalog(&self) -> bool {
         matches!(self, Self::List)
             || matches!(self, Self::Read { pane, known, pages: false, codex: false }
-                if pane.is_empty() && matches!(known.as_str(), PAGED_CATALOG | CODEX_CATALOG))
+                if pane.is_empty() && matches!(known.as_str(), PAGED_CATALOG | CODEX_CATALOG | OPEN_CATALOG))
     }
 
     pub fn valid(&self) -> bool {
@@ -127,6 +192,14 @@ impl Request {
             return true;
         }
         let id = match self {
+            Self::Open {
+                target: OpenTarget::Window { .. },
+                ..
+            } => return true,
+            Self::Open {
+                target: OpenTarget::Tab { pane },
+                ..
+            } => pane,
             Self::Read { pane, known, .. } if known.len() <= 32 => pane,
             Self::History {
                 pane,
@@ -136,7 +209,7 @@ impl Request {
             Self::Write { pane, input, .. } if input.valid() => pane,
             _ => return false,
         };
-        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+        valid_pane(id)
     }
 }
 
@@ -365,8 +438,28 @@ impl Frame {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
-    Catalog { panes: Vec<Pane> },
-    Frame { frame: Frame },
+    Catalog {
+        panes: Vec<Pane>,
+    },
+    Workspace {
+        panes: Vec<Pane>,
+        windows: Vec<App>,
+        tabs: Vec<String>,
+    },
+    /// A native tab reports its exact, fresh PTY identity.
+    Opened {
+        pane: String,
+    },
+    /// A new window joins the catalog asynchronously. Only its first pane
+    /// in this exact process can match the receipt.
+    Started {
+        app: App,
+        pid: u32,
+    },
+    Unavailable,
+    Frame {
+        frame: Frame,
+    },
     History(HistoryPage),
     Expired,
     Unchanged,
@@ -434,6 +527,46 @@ pub fn peer(stream: &std::os::unix::net::UnixStream) -> io::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_open_is_negotiated_and_has_no_free_form_arguments() {
+        let request = Request::open_catalog();
+        for kind in [
+            Start::Shell,
+            Start::Block,
+            Start::Unified,
+            Start::Chat,
+            Start::Codex,
+            Start::Agy,
+        ] {
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded.trim_matches('"'), kind.name());
+            assert_eq!(serde_json::from_str::<Start>(&encoded).unwrap(), kind);
+        }
+        assert!(request.valid() && request.is_catalog() && request.wants_workspace());
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"op":"read","pane":"","known":"jterm-open-v1"}"#
+        );
+        assert!(!Request::codex_catalog().wants_workspace());
+        let valid = |text| serde_json::from_str::<Request>(text).is_ok_and(|v| v.valid());
+        assert!(valid(
+            r#"{"op":"open","target":{"kind":"window","app":"ember"},"start":"shell"}"#
+        ));
+        assert!(valid(
+            r#"{"op":"open","target":{"kind":"tab","pane":"0123456789abcdef0123456789abcdef"},"start":"codex"}"#
+        ));
+        for text in [
+            r#"{"op":"open","target":{"kind":"window","app":"other"},"start":"shell"}"#,
+            r#"{"op":"open","target":{"kind":"window","app":"ember","path":"."},"start":"shell"}"#,
+            r#"{"op":"open","target":{"kind":"window","app":"forge"},"start":"command"}"#,
+            r#"{"op":"open","target":{"kind":"tab","pane":"short"},"start":"codex"}"#,
+            r#"{"op":"open","target":{"kind":"tab","pid":123},"start":"shell"}"#,
+            r#"{"op":"open","target":{"kind":"window","app":"ember"},"start":"shell","args":[]}"#,
+        ] {
+            assert!(!valid(text), "{text}");
+        }
+    }
 
     #[test]
     fn codex_actions_are_bounded_and_do_not_relax_legacy_text() {

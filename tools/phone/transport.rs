@@ -539,7 +539,7 @@ fn exchange(
             && request.bearer.is_some()
             && matches!(
                 request.path.as_str(),
-                "/list" | "/frame" | "/history" | "/input"
+                "/list" | "/frame" | "/history" | "/input" | "/open"
             );
         // The catalog can be opened before either desktop starts streaming.
         // Yield its ordinary slot on the next authenticated request so both
@@ -835,6 +835,7 @@ mod tests {
             "/icon.svg",
             "/pair",
             "/frame",
+            "/open",
             "/input",
         ] {
             assert!(!workers.can_wait_for_document(1, path));

@@ -380,12 +380,17 @@
   function leave(message) {
     clearInterval(expiryTimer);
     if (writing) message += " 有输入尚未确认，请核对终端后再操作。";
+    if (session?.openJob) {
+      clearTimeout(session.openJob.timer);
+      message += " 有新建请求尚未确认，请核对电脑上的终端。";
+    }
     session = null;
     writing = null;
     stopDirectory();
     clearTarget();
     notes.clear();
     layouts.clear();
+    launches.clear();
     paneButtons.clear();
     recentPane = null;
     list.scrollTop = 0;
@@ -447,9 +452,12 @@
     return node;
   }
   const paneName = pane => appNames[pane.app] + " #" + pane.number;
-  const paneDetail = pane => (pane.label ? pane.label + " · " : "") + "PID " + pane.pid;
-  // Notes belong to this login only. Keep them out of protocol objects,
-  // the page title, navigation history, and browser storage.
+  // Keep notes and launch modes local to this login. Label only exact
+  // receipts. Do not copy process titles or command lines into the list.
+  const launches = new Map();
+  function paneLabel(id, pane) {
+    return [launches.get(paneKey(id, pane)), pane.label].filter(Boolean).join(" · ");
+  }
   const notes = new Map(), layouts = new Map();
   const paneButtons = new Map(), list = $("directory");
   const recentBadge = el("span", "recent-session", "刚查看");
@@ -537,6 +545,223 @@
     if (focus) row.focus({preventScroll:true});
     return true;
   }
+  // New windows are started by a host. Native tabs are opened by the
+  // selected pane's process. Neither operation ever uses /input.
+  const starts = {
+    shell: "Shell", block: "Block", unified: "Unified",
+    chat: "Chat", codex: "Codex CLI", agy: "agy CLI"
+  };
+  function openHost(id) {
+    if (!session?.control || !Number.isSafeInteger(dirCache) || dirCache <= 0) return;
+    return machines.find(m => m.id === id && m.online && (m.windows?.length || m.tabs?.length));
+  }
+  function canAddTab(m, pane) {
+    return pane.writable && m?.tabs?.includes(pane.id);
+  }
+  function openShortcut() {
+    $("new-pane").hidden = !target || !openHost(target.machine);
+  }
+  $("new-pane").onclick = () => openPanel(target?.machine, target?.pane);
+
+  function hasDraft() {
+    return composing || field.value || target?.draft || target?.browse?.draft;
+  }
+  function openBlocked(owner) {
+    if (owner.openJob) return "还在等上一次新建的结果，请稍候";
+    if (writing || target?.returning) return "请等当前操作完成";
+    if (hasDraft()) return "有未发送的草稿，请先发送或清空";
+    if (!$("list-error").hidden || (owner.handoff && !owner.handoff.catalog))
+      return "正在核对终端列表，请稍后再试";
+    return "";
+  }
+  function openPanel(id, from) {
+    const m = openHost(id), owner = session;
+    if (!m || inactive()) return;
+    const blocked = openBlocked(owner);
+    if (blocked) {
+      closeSheet();
+      toast(blocked);
+      return;
+    }
+    if (target?.armed) disarm();
+    const origin = target;
+    const tabs = m.panes.filter(p => canAddTab(m, p));
+    const windows = m.windows || [];
+    let kind = (from && canAddTab(m, from)) || !windows.length ? "tab" : "window";
+    let app = from?.app ?? (kind === "tab" ? tabs[0]?.app : windows[0]);
+    let anchor = from?.id, start = "shell";
+    const anchors = new Map(from ? [[from.app, from.id]] : []);
+    const host = el("bdi", "open-host", id);
+    const kinds = el("div", "open-kinds");
+    const apps = el("div", "open-apps");
+    const profiles = el("div", "open-profiles");
+    const source = el("label", "open-source", "在这个标签所在的窗口中新建");
+    const picker = el("select");
+    picker.id = "open-source";
+    picker.onchange = () => { anchors.set(app, picker.value); update(); };
+    source.append(picker);
+    const hint = el("div", "open-hint");
+    hint.setAttribute("role", "status");
+    const submit = button("", confirm, "primary");
+    submit.id = "open-confirm";
+    const panel = el("div", "open-panel");
+    panel.append(host, kinds, apps, source, el("strong", null, "启动模式"), profiles, hint, submit);
+
+    function choices(container, label, options, pick) {
+      container.setAttribute("role", "group");
+      container.setAttribute("aria-label", label);
+      for (const [value, name] of Object.entries(options)) {
+        const node = button(name, () => { pick(value); update(); });
+        node.value = value;
+        if (container === apps) node.prepend(badge(el("span", "badge"), value));
+        container.append(node);
+      }
+    }
+    choices(kinds, "新建位置", {window:"新窗口", tab:"新标签"}, value => kind = value);
+    choices(apps, "应用", appNames, value => app = value);
+    choices(profiles, "启动模式", starts, value => start = value);
+    function pressed(container, choice, available) {
+      for (const node of container.children) {
+        node.disabled = !available(node.value);
+        node.setAttribute("aria-pressed", String(node.value === choice));
+      }
+    }
+    function update() {
+      const tab = kind === "tab";
+      const names = tab ? tabs.map(p => p.app) : windows;
+      // Never silently change to another application if this one cannot
+      // launch in the requested position (e.g. a legacy process).
+      const available = names.includes(app);
+      pressed(kinds, kind, v => v === "tab" ? tabs.length : windows.length);
+      pressed(apps, available ? app : null, v => names.includes(v));
+      pressed(profiles, start, () => available);
+      source.hidden = !tab || !available;
+      if (!available) {
+        hint.textContent = appNames[app] + " 暂不支持" + (tab ? "新建标签" : "打开新窗口") + "，请选择可用的应用。";
+        submit.textContent = "请选择应用";
+        submit.disabled = true;
+        return;
+      }
+      if (tab) {
+        const list = tabs.filter(p => p.app === app);
+        anchor = list.find(p => p.id === anchors.get(app))?.id ?? list[0]?.id;
+        picker.replaceChildren(...list.map(p => {
+          const note = notes.get(paneKey(id, p))?.text;
+          const name = [paneName(p), note, paneLabel(id, p), "PID " + p.pid].filter(Boolean).join(" · ");
+          return new Option(name, p.id, false, p.id === anchor);
+        }));
+      }
+      const cli = start === "agy" || start === "codex";
+      const where = tab ? "沿用所选标签的本地目录" : "从电脑的主目录启动";
+      hint.textContent = where + (cli ? "，运行 " + starts[start] : "") + "。打开后默认只读。";
+      if (!tab && m.panes.some(p => p.app === app) && !tabs.some(p => p.app === app)) {
+        hint.textContent = "现有 " + appNames[app] + " 窗口暂不支持加标签，可打开新窗口。";
+      }
+      submit.disabled = !app || (tab && !anchor) || performance.now() < owner.nextOpen;
+      submit.textContent = (tab ? "新建 " : "打开 ") + appNames[app] + (tab ? " 标签" : " 窗口");
+    }
+    function confirm() {
+      if (owner !== session || target !== origin || inactive() || !sheet.open || !panel.isConnected ||
+          submit.disabled) return;
+      const live = openHost(id), tab = kind === "tab";
+      const pane = tab && tabs.find(p => p.id === anchor);
+      const valid = tab ? pane && live?.panes.some(p => canAddTab(live, p) &&
+        p.id === pane.id && p.pid === pane.pid && p.app === app) : live?.windows?.includes(app);
+      const blocked = openBlocked(owner);
+      if (blocked || !valid) {
+        hint.textContent = blocked || "可用终端已变化，请关闭后重新选择。";
+        if (!valid) submit.disabled = true;
+        return;
+      }
+      for (const node of panel.querySelectorAll("button, select")) node.disabled = true;
+      hint.textContent = "正在等待电脑确认。关闭面板将留在原处。";
+      submit.textContent = "正在新建…";
+      const job = owner.openJob = {origin, id, app, pane, start, submit, hint,
+        known:new Set(live.panes.map(p => p.id))};
+      requestOpen(owner, job, tab ? {kind, pane:pane.id} : {kind, app});
+    }
+    const cooling = owner.nextOpen > performance.now();
+    update();
+    modal("新建终端", panel);
+    // Match the broker's brief double-tap guard. Enable the button
+    // again, never queue a tap or submit on a timer.
+    if (cooling) {
+      setTimeout(() => {
+        if (submit.isConnected && !owner.openJob) update();
+      }, Math.ceil(owner.nextOpen - performance.now()) + 10);
+    }
+  }
+
+  const checkOpen = "未确认结果，请先检查终端列表，避免重复新建。";
+  function finishOpen(owner, job, message, pane) {
+    if (session !== owner || owner.openJob !== job) return;
+    clearTimeout(job.timer);
+    owner.openJob = null;
+    if (inactive()) return;
+    if (target !== job.origin || !sheet.open || !job.submit.isConnected) {
+      if (!sheet.open) toast(message);
+      return;
+    }
+    if (pane && !writing && !hasDraft() && !target?.returning) {
+      closeSheet();
+      if (query.value) showSearch(false);
+      select(job.id, pane);
+      toast(message);
+      return;
+    }
+    job.hint.textContent = message;
+    job.hint.classList.add("open-result");
+    const done = button("关闭", closeSheet, "primary");
+    job.submit.replaceWith(done);
+    done.focus({preventScroll:true});
+  }
+  function findOpened(owner) {
+    const job = owner.openJob;
+    if (!job?.receipt) return;
+    const m = machines.find(m => m.online && m.id === job.id);
+    // Never choose by name, recency or list position. Concurrent launches
+    // of the same application can join the catalog in either order.
+    const pane = m?.panes.find(p => p.app === job.app && !job.known.has(p.id) && (job.pane ?
+      p.id === job.receipt.pane && p.pid === job.pane.pid :
+      p.pid === job.receipt.pid && p.number === 1));
+    if (pane) {
+      launches.set(paneKey(job.id, pane), starts[job.start]);
+      renderMachines();
+      finishOpen(owner, job, "已新建 " + paneName(pane) + " · " + starts[job.start], pane);
+    }
+  }
+  async function requestOpen(owner, job, destination) {
+    const body = {machine:job.id, revision:dirCache, seq:++owner.seq, target:destination, start:job.start};
+    try {
+      const r = await post("/open", body, owner);
+      if (session !== owner || job !== owner.openJob) return;
+      owner.nextOpen = performance.now() + 680;
+      const ok = job.pane ? r?.status === "opened" && typeof r.pane === "string" && r.pane &&
+        !job.known.has(r.pane) : r?.status === "started" && r.app === job.app &&
+        Number.isSafeInteger(r.pid) && r.pid > 1;
+      if (!ok) {
+        const errors = {
+          busy:"电脑正忙或终端已达上限，请稍后再试。",
+          gone:"终端列表已变化，请重新选择。",
+          read_only:"电脑已关闭新建权限。",
+          unavailable:starts[job.start] + " 暂不可用。请检查电脑上的应用、所需程序和目录。"
+        };
+        return finishOpen(owner, job, errors[r?.status] || checkOpen);
+      }
+      job.receipt = r;
+      job.hint.textContent = "电脑已接收，正在查找新终端。关闭面板将留在原处。";
+      job.submit.textContent = "正在连接…";
+      job.timer = setTimeout(() => finishOpen(owner, job, checkOpen), 18000);
+      findOpened(owner);
+    } catch (error) {
+      if (expired(error, owner)) return;
+      finishOpen(owner, job, error.code === 409 ? "列表已更新，请关闭后重新选择。" :
+        error.code === 403 ? "此连接没有新建权限。" : checkOpen);
+    } finally {
+      if (session === owner && !inactive()) refresh();
+    }
+  }
+
   function renderMachines() {
     const online = machines.filter(m => m.online).length;
     const count = machines.reduce((n, m) => n + m.panes.length, 0);
@@ -549,8 +774,16 @@
       const group = el("section", "machine" + (machine.online ? " online" : ""));
       const head = el("div", "machine-head");
       head.append(icon("screen"), el("h2", null, machine.id), el("span", null, machine.online ? "在线" : "离线"));
+      const availableHost = openHost(machine.id);
+      if (availableHost) {
+        const create = button("新建", () => openPanel(machine.id), "new-terminal");
+        create.setAttribute("aria-label", "新建终端 · " + machine.id);
+        create.prepend(icon("plus"));
+        head.append(create);
+      }
       const body = el("div", "machine-body");
       if (machine.panes.length === 0) body.append(el("p", null, machine.online ?
+        availableHost ? "尚无终端。点「新建」选择应用和启动模式。" :
         "尚无共享终端，请在这台机器打开已授权的应用。" : "等待机器重新连接…"));
       for (const pane of machine.panes) {
         const item = button("", () => select(machine.id, pane), "session");
@@ -560,11 +793,11 @@
         if (machine.online) available.add(key);
         const note = machine.online && notes.get(key)?.text;
         const detail = el("small");
-        detailWithPid(detail, pane.label, pane.pid);
+        detailWithPid(detail, paneLabel(machine.id, pane), pane.pid);
         text.append(addNote(el("strong", null, paneName(pane)), note), detail);
         item.dataset.pane = pane.id;
         item.dataset.machine = machine.id;
-        item.title = machine.id + " · " + paneName(pane) + " · " + paneDetail(pane) + (note ? " · " + note : "");
+        item.title = machine.id + " · " + paneName(pane) + " · " + detail.textContent + (note ? " · " + note : "");
         item.append(badge(el("div", "badge"), pane.app), text);
         if (!pane.writable) {
           const label = el("span", "sr", "只读");
@@ -576,10 +809,11 @@
       group.append(head, body);
       nodes.push(group);
     }
-    for (const table of [notes, layouts]) {
+    for (const table of [notes, layouts, launches]) {
       for (const key of table.keys()) if (!available.has(key)) table.delete(key);
     }
     if (!available.has(recentPane)) recentPane = null;
+    openShortcut();
     $("machines").replaceChildren(...nodes);
     applySearch();
     if (focused) paneButtons.get(focused)?.focus({preventScroll:true});
@@ -686,6 +920,10 @@
       if (request === directory) {
         directory = null;
         $("refresh").setAttribute("aria-busy", "false");
+        if (owner.openJob?.receipt) {
+          findOpened(owner);
+          if (owner.openJob && $("list-error").hidden) delay = 550;
+        }
         dirTimer = setTimeout(refresh, delay);
       }
     }
@@ -2012,6 +2250,7 @@
   }
   function describePane(t) {
     const {machine, pane} = t;
+    openShortcut();
     $("pane-title").textContent = paneName(pane);
     addNote($("pane-title"), paneNote(t));
     $("pane-host").replaceChildren();
@@ -3000,7 +3239,8 @@
     copy.prepend(icon("copy"));
     copy.disabled = !t.frame;
     const note = paneNote(t);
-    const info = [addNote(el("p", null, t.machine + " / " + paneName(t.pane) + " · " + paneDetail(t.pane)), note)];
+    const detail = [paneName(t.pane), paneLabel(t.machine, t.pane), "PID " + t.pane.pid].filter(Boolean).join(" · ");
+    const info = [addNote(el("p", null, t.machine + " / " + detail), note)];
     const edit = button(note ? "修改本次备注" : "添加本次备注", () => editNote(t));
     edit.prepend(icon("edit"));
     edit.disabled = !canNote(t);
@@ -3013,6 +3253,11 @@
       info.push(el("p", null, "电脑端窗口偏小。若只见状态栏，请在电脑上放大终端窗口。"));
     const reload = button("重新读取画面", () => restart(t));
     reload.disabled = !!t.recheck;
+    if (openHost(t.machine)) {
+      const create = button("新建标签或窗口", () => openPanel(t.machine, t.pane));
+      create.prepend(icon("plus"));
+      info.push(create);
+    }
     modal("终端选项", ...info, sizing, edit, copy, reload,
       button("切换终端", goBack), button("断开连接", exitDialog, "danger"));
   };

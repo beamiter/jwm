@@ -477,6 +477,12 @@ impl PhoneWindow {
         Self::indicator(id, allow_input, None, "Automatic phone access")
     }
 
+    /// Display the additional permission in both the invitation and stop strip.
+    pub fn show_terminal_open_permission(&mut self) {
+        self.permission = "可输入和新建";
+        self.last = None;
+    }
+
     pub fn terminal_standby(id: &str, allow_input: bool) -> RemoteResult<Self> {
         Self::indicator(id, allow_input, None, TERMINAL_TITLE)
     }

@@ -25,6 +25,10 @@ const UNIT: &str = "jwm-remote-terminals.service";
 const SETTINGS: &str = "automatic.json";
 // Never read by service startup. Only an explicit local resume can reuse it.
 const PAUSED: &str = "paused.json";
+// This optional local decision follows exactly one browser binding, which
+// already covers the machine, app set, input permission and lock policy.
+// It cannot be set by pairing, a phone request, or an upgrade.
+const OPENING: &str = "opening.json";
 const CONNECTED: &str = "Terminal browser connected";
 const WAITING: &str = "Waiting for terminal browser";
 
@@ -62,6 +66,11 @@ pub(crate) enum Action {
         /// Display the same Chinese instructions as the desktop manager.
         #[arg(long)]
         zh: bool,
+    },
+    /// Allow or stop the current paired browser opening native windows and tabs.
+    Open {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
     },
     /// Manage paired terminal access on the local JWM desktop.
     Manage,
@@ -137,7 +146,7 @@ impl Profile {
             "{} · {} · {} · {}",
             self.name,
             names(&self.apps),
-            mode(self.input),
+            mode(self.input, false),
             if self.locked {
                 "including while locked"
             } else {
@@ -192,6 +201,44 @@ impl Access {
     }
 }
 
+fn opening_allowed(access: &Access) -> bool {
+    access.profile.input
+        && !access.binding.is_empty()
+        && directory()
+            .ok()
+            .and_then(|dir| device::read::<String>(&dir.join(OPENING)).ok().flatten())
+            .is_some_and(|binding| binding == access.binding)
+}
+
+fn set_opening(enable: bool, expected: Option<&Profile>) -> RemoteResult<()> {
+    let dir = directory()?;
+    let path = dir.join(OPENING);
+    if !enable {
+        remove_file(&path)?;
+        println!("已停止手机新建窗口和标签。已打开的终端保持运行。");
+        return Ok(());
+    }
+    let mut guard = LockGuard::require_jwm()?;
+    let route = ready_route()?;
+    let access = read()?.ok_or("请先在电脑上开启五终端手机远控。")?;
+    if !access.profile.input
+        || expected.is_some_and(|profile| profile != &access.profile)
+        || !access.matches(&access.profile.device(&route)?)
+    {
+        return Err("请先核对当前的手机配对和终端输入权限。".into());
+    }
+    guard.check()?;
+    if read()?.as_ref() != Some(&access) {
+        return Err("终端配对已改变，请重新核对。".into());
+    }
+    device::save(&path, &access.binding, true)?;
+    println!(
+        "允许已配对的手机在 {} 新建窗口和标签。",
+        access.profile.app_names()
+    );
+    Ok(())
+}
+
 pub(super) struct Service {
     access: Access,
     pending: Option<setup::Pending>,
@@ -232,7 +279,13 @@ impl Service {
         if let Some(pending) = &mut self.pending {
             return Ok(pending.check().is_ok());
         }
-        Ok(read()?.as_ref() == Some(&self.access))
+        let current = read()?.as_ref() == Some(&self.access);
+        self.directory.allow_open(
+            current && opening_allowed(&self.access),
+            &self.access.profile.apps,
+            true,
+        );
+        Ok(current)
     }
 
     pub(super) fn active(
@@ -482,6 +535,7 @@ fn disable(forget: bool) -> RemoteResult<()> {
         let pairing = fs::File::open(&dir)?;
         pairing.lock()?;
         remove_file(&dir.join("paired.json"))?;
+        remove_file(&dir.join(OPENING))?;
         remove_file(&retained)?;
     }
     let (unit, _) = managed_unit()?;
@@ -509,6 +563,8 @@ struct Overview {
     #[serde(skip_serializing_if = "Option::is_none")]
     paused_profile: Option<Profile>,
     pairing_saved: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    opening: bool,
     service: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     tab_count: Option<usize>,
@@ -524,6 +580,7 @@ impl Overview {
         let (service, tab_count) = service_state();
         let mut info = Self {
             profile: grant.as_ref().map(|g| g.profile.clone()),
+            opening: grant.as_ref().is_some_and(opening_allowed),
             paused_profile: None,
             tab_count: tab_count.filter(|_| grant.is_some()),
             pairing_saved: device::read_private(&directory()?.join("paired.json"))?.is_some(),
@@ -553,7 +610,9 @@ impl Overview {
                     } else if info.service == "Off" && info.pairing_saved {
                         // A stale pause hint cannot authorize a different browser.
                         // Keep Forget available even if it is unreadable.
-                        info.paused_profile = paused(&route).ok().flatten().map(|s| s.profile);
+                        let saved = paused(&route).ok().flatten();
+                        info.opening = saved.as_ref().is_some_and(opening_allowed);
+                        info.paused_profile = saved.map(|s| s.profile);
                     }
                 }
             }
@@ -573,6 +632,9 @@ impl Overview {
         }
         if let Some(profile) = &self.profile {
             println!("{}\n{}", profile.description(), self.service);
+            if self.opening {
+                println!("Native windows and tabs allowed for this pairing.");
+            }
             if let Some(count) = self.tab_count {
                 println!("Registered terminal tabs: {count}");
             }
@@ -656,6 +718,7 @@ pub(super) fn run(action: Action) -> RemoteResult<()> {
             println!("{}", check::run(zh)?);
             Ok(())
         }
+        Action::Open { state } => set_opening(state == "on", None),
         Action::Manage => manage::open(),
         Action::Disable => disable(false),
         Action::Resume => resume(None),

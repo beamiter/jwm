@@ -10,6 +10,7 @@ const TITLE: &str = "五终端手机远控";
 enum Choice {
     Connect { input: bool, locked: bool },
     Information,
+    Opening(bool),
     Check,
     Resume,
     Restore,
@@ -39,6 +40,18 @@ fn choices(state: &Overview) -> Vec<(Choice, String)> {
             items.push((
                 Choice::Check,
                 "出门前自检  |  通过中继检查五终端书签，最长约 8 秒".into(),
+            ));
+        }
+        if state.profile.as_ref().is_some_and(|profile| profile.input)
+            && (state.opening || state.issue.is_none())
+        {
+            items.push((
+                Choice::Opening(!state.opening),
+                if state.opening {
+                    "禁止手机新建  |  保留已打开的窗口和标签".into()
+                } else {
+                    "允许手机新建  |  在已选应用中新开窗口或标签".into()
+                },
             ));
         }
         items.push((
@@ -179,6 +192,16 @@ impl Overview {
         if let Some(profile) = self.profile.as_ref().or(self.paused_profile.as_ref()) {
             lines.push(profile.local_permissions());
             lines.push(profile.app_names());
+            if profile.input {
+                lines.push(
+                    if self.opening {
+                        "允许手机新建窗口和标签"
+                    } else {
+                        "仅连接已有标签"
+                    }
+                    .into(),
+                );
+            }
         }
         if let Some(problem) = &self.issue {
             lines.push("请先检查 JWM 手机桌面的自动连接和中继状态。".into());
@@ -226,6 +249,8 @@ impl Overview {
 
     pub(super) fn tab_hint(&self) -> Option<String> {
         self.tab_count.map(|count| match count {
+            0 if self.opening => "尚未打开终端。可在手机终端列表点「新建」打开窗口。".into(),
+            n if self.opening => format!("已发现 {n} 个终端标签。可在手机上新建窗口或标签。"),
             0 => "尚未发现终端标签。请在电脑上打开需要的终端，稍等几秒再检查。".into(),
             _ => format!("已发现 {count} 个终端标签。请保留要使用的窗口。"),
         })
@@ -283,6 +308,17 @@ fn action(guard: &mut LockGuard) -> RemoteResult<()> {
         Choice::Resume => {
             let profile = state.profile.ok_or("Terminal access is not enabled.")?;
             enable(profile, &ready_route()?, None)?;
+        }
+        Choice::Opening(enabled) => {
+            let profile = state.profile.ok_or("Terminal access is not enabled.")?;
+            if enabled && !ZH_CN.confirm_choice(
+                "允许手机新建窗口和标签",
+                &format!("{}\n{}\n即使当前没有终端，已配对的手机也能在这些应用中新开本地终端、Codex CLI 或 agy CLI。", profile.local_permissions(), profile.app_names()),
+                "取消", "允许新建",
+            )? { return Ok(()); }
+            guard.check()?;
+            super::set_opening(enabled, Some(&profile))?;
+            return ZH_CN.notice("已更新新建权限", &Overview::collect()?.details());
         }
         Choice::Pause => {
             if !ZH_CN.confirm_choice(
@@ -386,6 +422,7 @@ mod tests {
             profile: None,
             paused_profile: None,
             pairing_saved: false,
+            opening: false,
             tab_count: None,
             service: "Not running".into(),
             bookmark: None,
@@ -429,13 +466,30 @@ mod tests {
             [
                 Choice::Information,
                 Choice::Resume,
+                Choice::Opening(true),
                 Choice::Pause,
                 Choice::Forget
             ]
         );
         state.service = "Waiting for terminal browser".into();
         assert_eq!(choices(&state)[1].0, Choice::Check);
-        assert_eq!(choices(&state).len(), 4);
+        assert_eq!(choices(&state).len(), 5);
+        state.opening = true;
+        state.tab_count = Some(0);
+        assert!(state.tab_hint().unwrap().contains("新建"));
+        assert!(
+            choices(&state)
+                .iter()
+                .any(|(item, _)| *item == Choice::Opening(false))
+        );
+        state.profile.as_mut().unwrap().input = false;
+        assert!(
+            !choices(&state)
+                .iter()
+                .any(|(item, _)| matches!(item, Choice::Opening(_)))
+        );
+        state.opening = false;
+        state.profile.as_mut().unwrap().input = true;
         state.issue = Some("Offline".into());
         assert!(
             !choices(&state)

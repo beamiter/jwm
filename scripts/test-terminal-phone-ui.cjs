@@ -41,6 +41,7 @@ class Fixture extends EventEmitter {
     this.challenges = 0;
     this.pairs = [];
     this.reads = [];
+    this.opens = [];
     this.writes = [];
     this.history = [];
     this.lists = 0;
@@ -110,13 +111,14 @@ class Fixture extends EventEmitter {
       return route.fulfill({status:404});
     if (endpoint === "/list") {
       this.lists++;
+      this.emit("list");
       if (this.failList) return route.abort("failed");
       if (this.holdList) {
         this.emit("held-list");
         await this.holdList;
       }
       if (req.headers()["x-jterm-catalog"] === String(this.catalog)) return route.fulfill({status:204});
-      return route.fulfill({json:{revision:this.catalog, machines:[{id:"studio", online:true, panes:this.panes}]}});
+      return route.fulfill({json:{revision:this.catalog, machines:[{id:"studio", online:true, panes:this.panes, ...this.workspace}]}});
     }
     if (endpoint === "/frame") {
       this.reads.push(body);
@@ -146,6 +148,12 @@ class Fixture extends EventEmitter {
       return route.fulfill({headers, json:{status:"frame", frame:{cols:this.cols || 100, history,
         alternate, codex:this.codex, clipped:false, writable:pane.writable, rows:this.rows, revision, generation:this.generation,
         history_cursor: alternate || !this.first ? undefined : "older-" + this.first}}});
+    }
+    if (endpoint === "/open") {
+      this.opens.push(body);
+      this.emit("open");
+      if (this.holdOpen) await this.holdOpen;
+      return route.fulfill({json:this.receipt});
     }
     if (endpoint === "/input") {
       this.writes.push(body);
@@ -236,6 +244,148 @@ async function arm(page) {
   await page.tap("#sheet-body button.primary");
   await page.waitForSelector("#text");
 }
+async function openFromEmpty(page, fixture) {
+  fixture.panes = [];
+  fixture.workspace = {windows:panes.map(p => p.app)};
+  const frost = {...panes[0], pid:8500};
+  await page.goto(origin + fixture.mount + "/connect#pair=" + ticket);
+  await page.waitForSelector(".new-terminal");
+  assert.match(await page.innerText(".machine-body"), /新建/);
+  await shot(page, "open-empty");
+  await page.tap(".new-terminal");
+  assert(await page.isDisabled('.open-kinds [value="tab"]'));
+  assert.equal(await page.locator(".open-apps button:enabled").count(), 5);
+  assert.deepEqual(await page.locator(".open-profiles button").allTextContents(),
+    ["Shell", "Block", "Unified", "Chat", "Codex CLI", "agy CLI"]);
+  await page.tap('.open-apps [value="frost"]');
+  await page.tap('.open-profiles [value="codex"]');
+  await shot(page, "open-frost");
+  fixture.receipt = {status:"started",app:"frost",pid:8500};
+  // Two other new panes arrive first. Neither matches the host receipt.
+  fixture.panes = [{...frost, pid:8600, id:"d".repeat(32)}, {...frost, number:2, id:"e".repeat(32)}];
+  const later = fixture.arrival("open");
+  await page.evaluate(() => { const b = document.querySelector("#open-confirm"); b.click(); b.click(); });
+  await later;
+  assert.deepEqual(fixture.opens, [{machine:"studio",revision:1,seq:1,
+    target:{kind:"window",app:"frost"},start:"codex"}]);
+  fixture.catalog++;
+  await page.waitForSelector(".session", {state:"attached"});
+  assert(await page.isVisible(".open-panel"));
+  assert.equal(fixture.reads.length, 0);
+  fixture.panes.push(frost);
+  fixture.workspace.tabs = [frost.id];
+  fixture.catalog++;
+  await page.waitForSelector('#live[data-state="ok"]');
+  assert.equal(fixture.reads[0].pane, frost.id);
+  assert(await page.isVisible("#arm"));
+  assert.equal(fixture.opens.length, 1);
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  empty catalog, six profiles, avoid duplicate taps, follow exact new application");
+}
+
+async function nativeTabs(page, fixture) {
+  const alt = {...panes[0], pid:7820, id:"8".repeat(32), label:"另一窗口"};
+  const created = {...alt, number:2, id:"b".repeat(32), label:""};
+  fixture.panes.push(alt);
+  fixture.workspace = {windows:panes.map(p => p.app), tabs:[panes[0].id, alt.id, panes[4].id]};
+  await connect(page, fixture);
+  await shot(page, "open-directory");
+  await open(page);
+  await page.tap("#new-pane");
+  assert.equal(await page.inputValue("#open-source"), panes[0].id);
+  assert.equal(await page.locator(".open-apps button:enabled").count(), 2);
+  await page.selectOption("#open-source", alt.id);
+  await page.tap('.open-apps [value="forge"]');
+  assert.equal(await page.inputValue("#open-source"), panes[4].id);
+  await page.tap('.open-apps [value="frost"]');
+  assert.equal(await page.inputValue("#open-source"), alt.id);
+  await page.tap('.open-profiles [value="agy"]');
+  await shot(page, "open-tab");
+  for (const [width, height] of [[320,568], [667,320], [852,393], [393,852]]) {
+    await page.setViewportSize({width,height});
+    await page.waitForFunction(w => visualViewport.width === w, width);
+    assert(await page.locator("#sheet").evaluate(n => n.scrollWidth <= n.clientWidth + 1));
+    assert(await page.locator(".open-panel button").evaluateAll(nodes =>
+      nodes.every(n => n.clientWidth >= 42 && n.clientHeight >= 42)));
+    if (width !== 393) await shot(page, "open-tab-" + width);
+  }
+  fixture.receipt = {status:"opened",pane:created.id};
+  const go = fixture.arrival("open");
+  await page.tap("#open-confirm");
+  await go;
+  assert.deepEqual(fixture.opens[0], {machine:"studio",revision:1,seq:1,
+    target:{kind:"tab",pane:alt.id},start:"agy"});
+  fixture.panes.push(created);
+  fixture.catalog++;
+  await page.waitForFunction(() => document.getElementById("pane-title").textContent === "Frost #2");
+  await page.waitForSelector('#live[data-state="ok"]');
+  assert.match(await page.getAttribute('.session[aria-current="true"]', "title"), /agy CLI/);
+  assert.equal(fixture.reads.at(-1).pane, created.id);
+  assert.equal(fixture.writes.length, 0);
+  await arm(page);
+  await page.fill("#text", "草稿");
+  await page.tap("#new-pane");
+  assert(!await page.isVisible("#sheet"));
+  assert.equal(await page.inputValue("#text"), "草稿");
+  await page.fill("#text", "");
+  await page.tap("#settings");
+  assert.match(await page.innerText("#sheet-body"), /agy CLI/);
+  await page.locator("#sheet-body button").filter({hasText:"新建标签"}).tap();
+  fixture.receipt = {status:"unconfirmed"};
+  await page.tap(".open-profiles [value=chat]");
+  await page.tap("#open-confirm");
+  await page.waitForSelector(".open-result");
+  assert.match(await page.innerText(".open-result"), /避免重复/);
+  assert.equal(fixture.opens[1].seq, 2);
+  assert.equal(fixture.opens[1].start, "chat");
+  assert.equal(fixture.opens.length, 2);
+  assert.equal(fixture.writes.length, 0);
+  assert.equal(await page.innerText("#pane-title"), "Frost #2");
+  console.log("ok  native tabs, choose window, six modes, preserve drafts, no input replay");
+}
+
+async function noRetarget(page, fixture) {
+  await connect(page, fixture);
+  await open(page);
+  assert.equal(await page.locator(".new-terminal").count(), 0);
+  assert(!await page.isVisible("#new-pane"));
+  fixture.workspace = {windows:["anvil"], tabs:[panes[0].id]};
+  fixture.catalog++;
+  await page.waitForSelector("#new-pane");
+  await page.tap("#new-pane");
+  fixture.workspace.tabs = [];
+  fixture.catalog++;
+  await fixture.arrival("list");
+  await page.waitForSelector("#refresh[aria-busy=false]", {state:"attached"});
+  await page.tap("#open-confirm");
+  assert.match(await page.innerText(".open-hint"), /变化/);
+  assert.equal(fixture.opens.length, 0);
+  await page.tap("#close");
+  await page.tap("#new-pane");
+  assert(await page.isDisabled("#open-confirm"));
+  assert.match(await page.innerText(".open-hint"), /Frost.*请选择/);
+  assert.equal(await page.locator('.open-apps [aria-pressed=true]').count(), 0);
+  await page.tap('.open-apps [value="anvil"]');
+  assert(await page.isDisabled('.open-kinds [value="tab"]'));
+  let release;
+  fixture.holdOpen = new Promise(r => { release = r; });
+  fixture.receipt = {status:"started",app:"anvil",pid:4521};
+  const pending = fixture.arrival("open");
+  await page.tap("#open-confirm");
+  await pending;
+  await page.tap("#close");
+  await page.tap("#new-pane");
+  assert(!await page.isVisible("#sheet"));
+  release();
+  fixture.panes.push({...panes[1], pid:4521, id:"9".repeat(32)});
+  fixture.catalog++;
+  await page.waitForSelector('.session[data-pane="' + "9".repeat(32) + '"]', {state:"attached"});
+  assert.equal(await page.innerText("#pane-title"), "Frost #1");
+  assert.equal(fixture.opens.length, 1);
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  old hosts, stale targets, closing a pending request cancels only the switch");
+}
+
 async function startupRecovery(page, fixture) {
   // A freshly restored route can serve the document but refuse its next
   // connections. Recovery must work with neither script nor stylesheet.
@@ -3061,6 +3211,9 @@ async function recovery(page, fixture) {
 async function run() {
   const browser = await chromium.launch();
   try {
+    await new Fixture("/terminal", true).run(browser, openFromEmpty);
+    await new Fixture("/terminal", true).run(browser, nativeTabs);
+    await new Fixture("", false).run(browser, noRetarget);
     await new Fixture("", false).run(browser, startupRecovery);
     await new Fixture("/terminal", true).run(browser, startupRecovery);
     await new Fixture("/terminal", true).run(browser, pairing);
