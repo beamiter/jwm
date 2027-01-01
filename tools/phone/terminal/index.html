@@ -9,18 +9,19 @@
   <meta name="apple-mobile-web-app-title" content="五终端">
   <meta name="format-detection" content="telephone=no">
   <title>五终端 · JTerm Remote</title>
-  <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <link rel="manifest" href="/app.webmanifest">
-  <link rel="stylesheet" href="/terminal.css">
-  <script defer src="/terminal.js"></script>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="./app.webmanifest">
+  <link rel="stylesheet" href="./terminal.css">
+  <script defer src="./terminal.js"></script>
 </head>
 <body>
-  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <svg class="symbols" width="0" height="0" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></symbol>
     <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0M12 14v3"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v16m7-7-7 7-7-7M5 22h14"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.4 7.1M3 5v6h6M12 7v5l3 2"/></symbol>
     <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M4 10a8 8 0 0 1 13-4l3 3m0-5v5h-5m5 5a8 8 0 0 1-13 4l-3-3m0 5v-5h5"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
@@ -29,6 +30,7 @@
     <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1" stroke-width="4"/></symbol>
     <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="3"/><path d="M12 17v4m-5 0h10"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M14 5l5 5M3 21l5-1 13-13-4-4L4 16z"/></symbol>
     <symbol id="i-enter" viewBox="0 0 24 24"><path d="M20 5v7a2 2 0 0 1-2 2H4m5-5-5 5 5 5"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M9 15h6"/></symbol>
@@ -39,7 +41,7 @@
 
   <main id="login">
     <section class="pair-card" aria-labelledby="welcome">
-      <div class="brand"><img src="/icon.svg" width="32" height="32" alt="">JTerm <span>Remote</span></div>
+      <div class="brand"><img src="./icon.svg" width="32" height="32" alt="">JTerm <span>Remote</span></div>
       <svg class="diagram" viewBox="0 0 324 146" aria-hidden="true">
         <defs>
           <pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".9" fill="#43505c"/></pattern>
@@ -69,23 +71,23 @@
         </g>
       </svg>
       <h1 id="welcome">连接五终端</h1>
-      <p class="description" id="intro">正在检查配对状态…</p>
+      <p class="description" id="intro" role="status"><span id="opening">正在加载五终端…<br>若长时间停在这里，请在浏览器菜单中刷新本页。</span></p>
       <form id="pair-form" hidden>
         <label for="pin" class="sr">8 位配对码</label>
         <input id="pin" type="text" inputmode="numeric" pattern="[0-9]{8}" required autocomplete="one-time-code" enterkeyhint="go" maxlength="11" spellcheck="false" placeholder="00000000" aria-describedby="intro login-alert">
         <button id="connect" class="primary" type="submit" disabled>连接终端<svg><use href="#i-arrow"/></svg></button>
       </form>
-      <button id="retry" class="primary" hidden>重新连接<svg><use href="#i-refresh"/></svg></button>
+      <button id="retry" class="primary" hidden><span id="retry-text">重新连接</span><svg><use href="#i-refresh"/></svg></button>
       <div role="alert" id="login-alert"></div>
-      <button id="help" class="link"><svg><use href="#i-help"/></svg>如何配对</button>
-      <footer><svg><use href="#i-lock"/></svg><span id="origin"></span></footer>
+      <button id="help" class="link" hidden><svg width="16" height="16"><use href="#i-help"/></svg>如何配对</button>
+      <footer><svg width="16" height="16"><use href="#i-lock"/></svg><span id="origin"></span></footer>
     </section>
   </main>
 
   <main id="workspace" hidden>
     <aside id="sidebar" aria-labelledby="sessions-title">
       <header class="top">
-        <div class="brand"><img src="/icon.svg" width="29" height="29" alt="">JTerm <span>Remote</span></div>
+        <div class="brand"><img src="./icon.svg" width="29" height="29" alt="">JTerm <span>Remote</span></div>
         <button id="exit" class="icon" aria-label="断开连接" title="断开连接"><svg><use href="#i-exit"/></svg></button>
       </header>
       <div id="directory">
@@ -95,14 +97,21 @@
           <button class="icon" id="refresh" aria-label="刷新列表"><svg><use href="#i-refresh"/></svg></button>
         </div>
         <div id="filter" hidden>
-          <input id="query" type="search" placeholder="查找机器、终端或标签" aria-label="查找机器、终端或标签" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" maxlength="96">
+          <input id="query" type="search" placeholder="查找机器、终端、标签或备注" aria-label="查找机器、终端、标签或备注" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" maxlength="96">
           <button class="link" id="cancel-search">取消</button>
+        </div>
+        <div id="enrolled" hidden>
+          <button id="enroll-bookmark"><strong>已记住此浏览器</strong><span>收藏当前地址，下次用同一浏览器打开即可连接。</span><span>查看并复制连接地址 ›</span></button>
+          <button class="icon" aria-label="关闭配对提示" id="dismiss"><svg><use href="#i-close"/></svg></button>
         </div>
         <p id="no-matches" role="status" hidden>没有匹配的终端。</p>
         <p id="list-error" class="warning" role="status" hidden></p>
         <div id="machines"></div>
       </div>
-      <footer><svg><use href="#i-lock"/></svg><span id="connected-info"></span></footer>
+      <footer><svg><use href="#i-lock"/></svg><span id="connected-info"></span>
+        <button id="quick-search" class="icon" title="回到顶部查找" aria-label="回到顶部查找" hidden><svg><use href="#i-search"/></svg></button>
+        <button id="bookmark" class="icon" title="收藏与连接" aria-label="收藏与连接" hidden><svg><use href="#i-more"/></svg></button>
+      </footer>
     </aside>
     <section id="empty" aria-label="尚未选择终端">
       <svg><use href="#i-terminal"/></svg>
@@ -125,29 +134,43 @@
         <button id="find-close" class="icon" aria-label="关闭查找并恢复实时画面"><svg><use href="#i-close"/></svg></button>
       </div>
       <div id="console-wrap">
-        <div id="screen" role="region" aria-label="终端画面" tabindex="0" dir="ltr"><div id="rows"></div></div>
+        <div id="screen" role="region" aria-label="终端画面" tabindex="0" dir="ltr">
+          <button type="button" class="history-edge" id="older" hidden>载入更早内容</button>
+          <div id="rows"></div>
+          <button type="button" class="history-edge" id="newer" hidden>载入较新内容</button>
+        </div>
         <div class="overlay" id="waiting" hidden><span id="wait-text">正在读取画面…</span><button class="link" id="reload" hidden>重新读取</button></div>
-        <button id="bottom" class="icon" aria-label="回到最新输出" hidden><svg><use href="#i-down"/></svg></button>
+        <button id="bottom" class="icon" aria-label="回到最新输出" hidden><svg><use href="#i-down"/></svg><span hidden>回到实时</span></button>
       </div>
       <div id="statusbar">
         <span id="live" role="status">正在连接</span>
         <span id="dimensions"></span>
-        <span id="byte-count" hidden></span>
-        <span id="clip" hidden>已截取</span>
-        <button id="wrap" aria-pressed="true">自动换行</button>
+        <button id="edit-draft" aria-label="展开编辑草稿" title="展开编辑草稿" hidden><span id="byte-count"></span><svg><use href="#i-edit"/></svg></button>
+        <span id="key-state" role="status" hidden></span>
+        <span id="clip" title="部分内容或样式超出显示范围，已截取" hidden>已截取</span>
+        <div id="status-actions">
+          <button id="find-older" hidden>再查一页</button>
+          <button id="copy-lines" hidden><svg><use href="#i-copy"/></svg><span id="copy-label">复制可见行</span></button>
+          <button id="history" aria-label="回看终端历史" title="回看终端历史" hidden><svg><use href="#i-history"/></svg>历史</button>
+          <button id="wrap" aria-pressed="true">自动换行</button>
+          <button id="pin-keys" aria-controls="keys" title="固定方向与翻页键" hidden>固定翻页键</button>
+        </div>
       </div>
       <div id="warning" class="warning" role="alert" hidden></div>
       <div id="review">
+        <button id="quick-list" class="link" aria-label="返回终端列表" hidden><svg><use href="#i-back"/></svg>切换</button>
         <div class="review-copy"><svg><use href="#i-lock"/></svg><span id="access">只读</span></div>
+        <button id="retry-frame" class="link" hidden><svg><use href="#i-refresh"/></svg>立即重连</button>
         <button id="arm" class="primary" disabled><svg><use href="#i-keyboard"/></svg>启用输入</button>
       </div>
       <div id="controls" hidden>
         <nav id="shortcuts" aria-label="常用按键"><div id="keys"></div>
+          <button id="enter-key" data-key="enter" aria-label="单独发送回车" title="单独发送回车">回车<svg><use href="#i-enter"/></svg></button>
           <button id="more" aria-label="更多按键"><svg><use href="#i-keyboard"/></svg></button>
         </nav>
         <form id="composer" autocomplete="off">
           <input id="text" aria-describedby="byte-count" aria-label="终端输入" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="输入命令或文本">
-          <button id="submit-mode" type="button" aria-label="发送时附加回车" aria-pressed="true" title="发送时附加回车"><svg><use href="#i-enter"/></svg></button>
+          <button id="submit-mode" type="button" aria-label="发送时附加回车" aria-pressed="true" title="发送时附加回车">附回车</button>
           <button class="primary" id="send" type="submit" aria-label="发送"><svg><use href="#i-send"/></svg></button>
         </form>
       </div>

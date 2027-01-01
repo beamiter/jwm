@@ -27,6 +27,8 @@
 * { box-sizing: border-box }
 body, h1, h2, h3, p, pre, form { margin: 0 }
 body { overflow: hidden; overscroll-behavior: none }
+/* Hide machine names, local notes and filters without moving the directory. */
+body.suspended { visibility: hidden }
 [hidden], .symbols { display: none !important }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 h1 { font-size: 1.65rem; letter-spacing: -.04em; font-weight: 680 }
@@ -58,18 +60,21 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
 .pair-card .brand { justify-content: center; font-size: 1.32rem }
 .diagram { width: 100%; max-height: 163px; margin: 26px auto 16px; mask-image: radial-gradient(ellipse, black 64%, transparent 90%) }
 #welcome { font-size: 1.8rem; letter-spacing: -.045em }
-.description { font-size: .94rem; margin: 7px 0 24px; text-wrap: pretty }
+.description { font-size: .94rem; margin: 7px 0 24px; text-wrap: balance; white-space: pre-line }
 #pin { font: 560 clamp(22px,6.45vw,28px)/1 var(--mono); letter-spacing: .36em; text-align: center; padding: 0 0 0 .36em; height: 64px; background: #171f29; border: 1px solid #354354; border-radius: 14px }
 #pin::placeholder { color: #566373 }
 #pin:focus { border-color: var(--mint); outline: none; box-shadow: 0 0 0 3px #80ecc01a }
 .pair-card .primary { width: 100%; min-height: 52px; font-size: 1rem; gap: 12px }
 #connect { margin-top: 12px }
 #login-alert:not(:empty) { margin-top: 14px; font-size: .9rem; color: var(--red) }
+#opening { line-height: 1.65 }
+.pair-card:has(#opening) :is(.brand img, footer) { display: none }
 #help { margin: 12px auto }
 .pair-card footer { padding: 24px 0 0; margin-top: 8px; border-top: 1px solid var(--line); font-family: var(--mono) }
 #workspace { display: flex; align-items: stretch }
 #workspace > * { min-width: 0; min-height: 0 }
 #sidebar, #terminal { flex: 1; background: var(--panel); display: flex; flex-direction: column }
+#terminal { container: terminal / size }
 #empty { display: none }
 .top { display: flex; align-items: center; padding: calc(10px + var(--top)) 10px 10px 20px; flex: none; border-bottom: 1px solid var(--line); gap: 6px }
 .top .brand { margin-right: auto }
@@ -81,7 +86,14 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
 #search[aria-expanded=true] { background: var(--green); color: var(--mint); border-color: #80ecc040 }
 #filter { display: flex; align-items: center; gap: 8px; margin: -9px 0 19px }
 #filter input { height: 46px; padding: 0 12px; border: 1px solid var(--line) }
+#filter:not([hidden]) ~ #enrolled { display: none }
 #cancel-search { flex: none; padding-inline: 8px; color: var(--mint) }
+#enrolled { display: flex; align-items: start; padding: 10px 0 12px 14px; margin-bottom: 20px; background: var(--green); color: var(--mint); border-radius: 14px; font-size: .9rem }
+#enroll-bookmark { flex: 1; display: block; padding: 0; text-align: left; font-weight: 400 }
+#enroll-bookmark span { display: block; margin-top: 3px; font-size: .82rem }
+#enroll-bookmark span:first-of-type { color: #c4ded5 }
+#enroll-bookmark span:last-of-type { font-weight: 600 }
+#dismiss { margin-top: -6px }
 #no-matches { font-size: .9rem; margin-block: 14px }
 .machine + .machine { margin-top: 24px }
 .machine-head, .session { display: flex; align-items: center; gap: 10px }
@@ -89,6 +101,7 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
 .machine h2 { color: #dce5ef; font: 620 .99rem/1.5 var(--mono) }
 .machine-head > span, #live { display: flex; align-items: center; gap: 6px; white-space: nowrap }
 .machine-head > span { margin-left: auto; font-size: .78rem }
+.stale .machine-head > span { visibility: hidden }
 .machine-head > span::before, #live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #778393; flex: none }
 .online .machine-head > span::before, #live[data-state="ok"]::before { background: var(--mint); box-shadow: 0 0 0 3px #80ecc010 }
 #live[data-state="bad"]::before { background: var(--amber) }
@@ -100,10 +113,15 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
 .session > svg { color: var(--muted); width: 17px; height: 17px }
 .session[aria-current="true"] { background: #1d3534; box-shadow: inset 3px 0 var(--mint) }
 .session[aria-current="true"] > svg { color: var(--mint) }
+.recent-session { font-size: .73rem; font-weight: 500; color: var(--mint); flex: none }
+.recent-session + svg { display: none }
 .session-text, .pane-name { min-width: 0; flex: 1 }
 .session-text > * { display: block }
 .session-text strong { font-size: 1rem; font-weight: 610; letter-spacing: -.015em }
 .session-text small { font-size: .78rem; color: var(--muted); font-weight: 430; margin-top: 1px }
+.session-text small, #pane-host { display: flex; gap: .3em }
+.session-text small span, #pane-host span { overflow: hidden; text-overflow: ellipsis }
+.pane-note { font-size: .92em; font-weight: 550; color: var(--mint) }
 .badge { display: grid; place-items: center; height: 38px; width: 38px; flex: none; font: 660 16px/1 var(--mono); border-radius: 11px; background: var(--raised); color: var(--mint) }
 .badge svg { width: 23px; height: 23px; stroke-width: 1.7 }
 .badge[data-app="anvil"] { background: #23384d; color: #8bc6fa }
@@ -111,7 +129,11 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
 .badge[data-app="ember"] { background: #492832; color: #ff9a94 }
 .badge[data-app="frost"] { background: #193b41; color: #80dded }
 .badge[data-app="aether"] { background: #342d51; color: #c7acff }
-#sidebar footer { padding-bottom: calc(16px + var(--bottom)); border-top: 1px solid var(--line); justify-content: start; padding-left: 20px }
+#sidebar footer { padding: 5px 8px calc(5px + var(--bottom)) 18px; border-top: 1px solid var(--line); justify-content: start; min-height: calc(54px + var(--bottom)) }
+#bookmark { margin-left: auto }
+#quick-search { margin-left: auto; background: var(--lift) }
+#quick-search:not([hidden]) + #bookmark { margin-left: 0 }
+#sidebar footer:has(#quick-search:not([hidden])) #connected-info { white-space: normal }
 #pane-top { gap: 8px; padding: calc(7px + var(--top)) 6px 7px 4px }
 #badge { width: 34px; height: 34px }
 .pane-name h2 { font-size: 1.02rem; line-height: 1.35; letter-spacing: -.02em }
@@ -119,62 +141,122 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
 .mode { color: var(--mint); position: relative; font-size: .83rem; padding: 0 10px; gap: 6px }
 .mode::before { position: absolute; content: ""; inset: 5px 0; background: #80ecc012; border-radius: 10px; border: 1px solid #80ecc036 }
 #console-wrap { min-height: 0; flex: 1; position: relative; background: #090d12 }
-#screen { position: absolute; inset: 0; color: #dce6ef; overflow: auto; padding: 14px 12px; font: var(--font)/1.44 var(--mono); font-variant-ligatures: none; white-space: pre; overscroll-behavior: contain; scroll-padding: 14px; overflow-anchor: none; direction: ltr; tab-size: 8 }
+#screen { position: absolute; inset: 0; color: #dce6ef; overflow: auto; padding: 14px 12px; font: var(--font)/1.44 var(--mono); font-variant-ligatures: none; overscroll-behavior: contain; scroll-padding: 14px; overflow-anchor: none; direction: ltr; tab-size: 8 }
 #screen:focus-visible { outline: 1px solid #80ecc04d }
-#screen.wrap { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all }
+#rows { white-space: pre }
+#screen.wrap #rows { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all }
 #screen ::selection { color: #fff; background: #396484 }
 #rows > div { min-height: 1.44em; unicode-bidi: isolate }
 #rows .cursor { background: var(--mint) !important; color: #101820 !important; border-radius: 1px }
 #bottom { position: absolute; bottom: 12px; right: 14px; color: var(--mint); border-radius: 50%; background: var(--raised); box-shadow: 0 4px 18px #0007 }
+#terminal.reviewing #bottom { width: auto; border-radius: 24px; padding: 0 16px 0 13px; font-size: .86rem; background: var(--mint); color: #082119; font-weight: 650 }
+/* Reserve space for the floating button inside the scroller. Padding would
+   force the screen over the toolbar with a short landscape keyboard. */
+#terminal.reviewing #screen { padding-bottom: 0 }
+#terminal.reviewing #screen::after { content: ""; display: block; height: 65px }
+#terminal.reviewing .cursor { background: transparent !important; color: inherit !important }
+.history-edge { position: sticky; left: 0; display: flex; width: 100%; color: var(--mint); font: 500 .81rem/1.35 system-ui, sans-serif; background: var(--panel); margin-block: 4px 10px }
+.history-edge:disabled { color: var(--muted); opacity: 1 }
+.history-edge[data-error=true] { color: var(--amber) }
+#newer { margin-block: 10px 0 }
 .overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 6px; padding: 20px; text-align: center; color: var(--muted); font-size: .94rem }
 .overlay .link { color: var(--mint) }
-#statusbar { white-space: nowrap; min-height: 39px; display: flex; gap: 12px; align-items: center; border-block: 1px solid #212a35; color: var(--muted); font-size: .73rem; padding-left: 14px }
+#statusbar { white-space: nowrap; min-height: 39px; display: flex; flex: none; flex-wrap: wrap; column-gap: 10px; align-items: center; border-block: 1px solid #212a35; color: var(--muted); font-size: .73rem; padding-left: 14px }
+#status-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; margin-left: auto; column-gap: 2px }
+#dimensions { flex: 1 1 0 }
 #dimensions, #byte-count, #find-count { font-family: var(--mono); white-space: nowrap }
+#edit-draft { min-width: 40px; min-height: 40px; gap: 5px; font-size: inherit; padding: 0 }
+#edit-draft svg { color: var(--mint); width: 15px; height: 15px }
 #byte-count[data-over=true] { color: var(--red) }
 #find-bar { display: flex; align-items: center; padding: 5px 6px 5px 12px; border-bottom: 1px solid var(--line); background: var(--lift) }
 #find-query { flex: 1; padding: 8px; height: 42px }
-#find-count { font-size: .76rem; margin-inline: 8px; color: var(--mint) }
+#find-count { font-size: .76rem; margin-inline: 8px; color: var(--mint); max-width: max(72px, 100vw - 270px); white-space: normal; text-align: center; line-height: 1.15 }
 #find-prev svg { transform: rotate(-90deg) }
 #find-next svg { transform: rotate(90deg) }
 #find-close { color: var(--mint) }
 #rows mark { background: var(--amber); color: var(--bg); text-decoration: none }
+#rows .found { background: #ffce8b17; box-shadow: -4px 0 var(--amber) }
 #live[data-state=paused] { color: var(--amber) }
 #terminal:has(#find-bar:not([hidden])) #bottom { display: none }
 #dimensions, #byte-count { min-width: 0; overflow: hidden; text-overflow: ellipsis }
+#key-state { color: var(--mint); font-variant-numeric: tabular-nums }
 @media (max-width: 359px) {
   #find-bar { padding-inline: 6px }
   #find-count { font-size: .68rem; margin-inline: 4px }
   #find-bar .icon { width: 38px }
 }
 #clip { color: var(--amber) }
-#wrap { flex: none; padding: 0 14px; min-height: 40px; margin-left: auto; font-size: .75rem; color: var(--muted) }
+#wrap, #history, #pin-keys, #copy-lines { flex: none; padding: 0 12px; min-height: 40px; font-size: .77rem; color: var(--muted) }
+#pin-keys { color: var(--mint); padding-inline: 8px }
+#history, #copy-lines { gap: 5px; padding-inline: 8px; color: #c3ceda }
+#history svg, #copy-lines svg { width: 16px; height: 16px }
+#find-older { flex: none; min-height: 40px; font-size: .77rem; color: var(--mint); padding-inline: 5px }
+#statusbar:has(#find-older:not([hidden])) #dimensions { display: none }
+#find-older[data-error=true] { color: var(--amber) }
+@media (max-width: 380px) {
+  #find-older:not([hidden]) ~ #copy-lines svg { display: none }
+  #statusbar:has(#find-older:not([hidden])) { column-gap: 5px; padding-left: 6px }
+}
 #wrap[aria-pressed=true] { color: var(--mint) }
 #review, #controls { flex: none; background: #141b24 }
+#terminal:has(#review[hidden]):has(#controls[hidden]) { padding-bottom: var(--bottom) }
 #review { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px calc(11px + var(--bottom)); gap: 8px; min-height: calc(66px + var(--bottom)) }
 .review-copy { display: flex; align-items: center; gap: 8px; font-size: .84rem; color: #b6c3d2 }
+#quick-list { display: none; flex: none; padding-inline: 12px; gap: 4px; background: var(--raised); color: var(--ink); font-size: .85rem }
 #arm { padding: 0 16px; flex-shrink: 0 }
+#retry-frame { color: var(--mint); font-weight: 600 }
 #controls { padding: 6px 10px calc(10px + var(--bottom)) }
 #shortcuts, #keys, #composer { display: flex; align-items: center; gap: 6px }
 #keys { overflow-x: auto; flex: 1; scrollbar-width: none; overscroll-behavior: contain; padding: 2px 0 4px }
 #keys.navigation { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px }
 #keys.navigation button { padding-inline: 2px; min-width: 0 }
+#keys.navigation button[data-key^="page_"] { -webkit-touch-callout: none }
+#keys.navigation button[data-holding] { background: var(--green); color: var(--mint); opacity: 1; box-shadow: inset 0 0 0 2px var(--mint) }
 #keys.navigation .arrow { background: #283944; color: var(--mint) }
+/* Pinning adds a row above the common keys. Keep Enter below the old
+   toggle's entire hit area, including during a quick second tap. */
+#keys.navigation ~ :is(#enter-key, #more) { align-self: flex-end; margin-bottom: 4px }
 #keys::-webkit-scrollbar { display: none }
-#keys button, #more, .keypad button { flex: none; background: #222c39; box-shadow: inset 0 1px #ffffff0c, 0 2px #0e131a; padding: 0 10px; min-width: 42px; border-radius: 9px; font: 540 .88rem/1 var(--mono) }
+#keys button, #more, #enter-key, .keypad button { flex: none; background: #222c39; box-shadow: inset 0 1px #ffffff0c, 0 2px #0e131a; padding: 0 10px; min-width: 44px; border-radius: 9px; font: 540 .88rem/1 var(--mono) }
 #keys .arrow, .keypad .arrow { font-size: 1.18rem }
+#enter-key { background: var(--green); color: var(--mint); padding-inline: 8px; gap: 4px; font-family: inherit; margin-bottom: 2px }
+#enter-key svg { width: 16px; height: 16px }
 #more { color: var(--mint); background: #283944; margin-bottom: 2px }
 #composer { margin-top: 5px; background: var(--bg); padding: 4px; border: 1px solid #333f4d; border-radius: 15px; gap: 2px }
 #composer:focus-within { border-color: #73bea3 }
 #text { flex: 1; height: 44px; font-family: var(--mono); padding: 0 7px; outline: none }
 #submit-mode, #send { min-width: 44px; padding: 0 8px; border-radius: 10px; position: relative }
-#submit-mode { color: var(--muted) }
+#submit-mode { color: var(--amber); font-size: .79rem; white-space: nowrap; padding-inline: 10px }
 #submit-mode[aria-pressed=true] { color: var(--mint) }
-#submit-mode[aria-pressed=false]::after { position: absolute; content: ""; height: 1.5px; width: 24px; background: currentColor; transform: rotate(45deg); box-shadow: 0 -2px var(--bg) }
+#submit-mode::before { content: ""; position: absolute; inset: 5px 3px; border-radius: 8px; background: currentColor; opacity: .09 }
 #send svg { stroke-width: 2.5 }
+/* Fit Esc, Tab, Ctrl+C and both vertical arrows before the pinned Enter
+   key. Remaining shortcuts scroll horizontally, or open in the keypad. */
+@media (max-width: 429px) {
+  #shortcuts, #keys { gap: 4px }
+  #keys:not(.navigation) button { flex-basis: calc((100% - 76px) / 4); padding-inline: 4px }
+  #keys:not(.navigation) button[data-key=ctrl_c] { flex-basis: 60px }
+}
+@media (max-width: 389px) {
+  #controls { padding-inline: 6px }
+  #enter-key svg { display: none }
+}
+@media (max-width: 359px) {
+  #keys:not(.navigation) button { flex-basis: calc((100% - 72px) / 3) }
+}
 .warning { padding: 10px 14px; color: var(--amber); font-size: .83rem; background: #422e1e; overflow-wrap: anywhere }
 #list-error { border-radius: 10px; margin-bottom: 12px }
 dialog { background: var(--lift); color: var(--ink); width: min(100%, 420px); max-width: 100%; max-height: calc(var(--vh) - 18px); overscroll-behavior: contain; padding: 12px 20px calc(22px + var(--bottom)); border-radius: 24px 24px 0 0; border: 1px solid #34404b; margin: auto auto 0; box-shadow: 0 10px 50px #0007 }
 dialog::backdrop { background: #030609ab; backdrop-filter: blur(3px) }
+dialog[open] {
+  --start: max(var(--left), var(--vx, 0px));
+  --end: max(var(--right), calc(100% - var(--vw, 100%) - var(--vx, 0px)));
+  --space: calc(var(--vh) - max(0px, var(--top) - var(--offset, 0px)) - var(--bottom));
+  max-height: calc(var(--space) + var(--bottom) - 18px);
+  inset-block: var(--offset, 0px) calc(100% - var(--vh) - var(--offset, 0px));
+  inset-inline: var(--start) var(--end);
+  max-width: calc(100% - var(--start) - var(--end));
+}
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin: 0 -8px 14px 0 }
 #sheet-body { display: flex; flex-direction: column; gap: 12px }
 #sheet-body > p { line-height: 1.7; font-size: .92rem }
@@ -185,18 +267,40 @@ dialog::backdrop { background: #030609ab; backdrop-filter: blur(3px) }
 #sheet-body > pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg); padding: 14px; border-radius: 10px; font: .83rem/1.6 var(--mono) }
 .keypad { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px }
 .keypad button { font-size: .83rem; padding-inline: 5px }
+.sheet-actions { display: flex; gap: 8px }
+.sheet-actions button { padding-inline: 6px; flex: 1; background: var(--raised); font-size: .86rem }
+.sheet-actions .primary { background: var(--mint) }
+#sheet:has(.sheet-text) { width: min(100%, 560px); --edit-height: clamp(64px, calc(var(--space) - 220px), 280px) }
+.sheet-text { width: 100%; height: var(--edit-height); padding: 12px; resize: none; overscroll-behavior: contain; border-radius: 12px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); font: 16px/1.55 var(--mono); caret-color: var(--mint) }
+#copy-text { height: auto; min-height: min(68px, var(--edit-height)); max-height: var(--edit-height); field-sizing: content }
+.sheet-text:focus { border-color: #73bea3; outline: none }
+.sheet-text[aria-invalid=true] { border-color: var(--red) }
+.sheet-text[aria-invalid=true] + .sheet-info { color: var(--red) }
+#note-text { padding: 10px 12px; min-height: 46px; border: 1px solid var(--line) }
+#note-text[aria-invalid=true] + .sheet-info { color: var(--red) }
+.sheet-info { display: flex; align-items: center; gap: 8px; justify-content: space-between; font-size: .8rem; color: var(--muted) }
+#draft-bytes { font-family: var(--mono); white-space: nowrap }
 .zoom { display: flex; align-items: center; justify-content: space-between; gap: 10px }
 .zoom button { font-size: 1.08rem; background: var(--raised); min-width: 74px }
 #toast { position: fixed; left: 50%; transform: translateX(-50%); top: calc(68px + var(--top) + var(--offset, 0px)); z-index: 4; width: max-content; max-width: 94%; background: #2a3743; box-shadow: 0 5px 25px #0008; color: var(--ink); border: 1px solid #3c4f5c; border-radius: 12px; padding: 10px 16px; font-size: .88rem; text-align: center; pointer-events: none }
-@media (max-width: 799px) {
+@media (max-width: 799px), (pointer: coarse) and (max-height: 499px) {
   #workspace.open #sidebar { display: none }
+  #quick-list { display: inline-flex }
+}
+@media (max-width: 370px) {
+  #review { gap: 4px; padding-inline: 8px }
+  #quick-list { padding-inline: 7px }
+  .review-copy { gap: 4px; font-size: .8rem }
+}
+@media (max-width: 305px) {
+  #quick-list svg, .review-copy svg { display: none }
 }
 @media (min-width: 560px) and (min-height: 640px) {
   #login { background-image: radial-gradient(ellipse at 50% 35%, #18453955, transparent 62%), radial-gradient(#34404b55 .8px, transparent .8px); background-size: auto, 21px 21px }
   .pair-card { padding: 32px 38px 26px; border: 1px solid var(--line); background: var(--panel); border-radius: 26px; box-shadow: 0 28px 75px #0005 }
   dialog { margin: auto; border-radius: 21px }
 }
-@media (min-width: 800px) {
+@media (min-width: 800px) and (min-height: 500px), (min-width: 800px) and (pointer: fine) {
   #sidebar { flex: 0 0 clamp(295px, 30vw, 370px); border-right: 1px solid var(--line) }
   #empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 0 26px; text-align: center }
   #empty > svg { width: 52px; height: 52px; color: var(--mint); background: var(--green); border-radius: 17px; padding: 11px; margin-bottom: 12px }
@@ -219,10 +323,15 @@ dialog::backdrop { background: #030609ab; backdrop-filter: blur(3px) }
   #arm { padding-inline: 10px }
   #pane-top { gap: 4px }
   #badge { display: none }
-  #statusbar { gap: 8px; padding-left: 10px }
-  #wrap { padding: 0 8px }
-  #controls { padding-inline: 6px }
+  #statusbar { column-gap: 8px; padding-left: 10px }
+  #wrap, #history, #copy-lines { padding: 0 8px }
+  #pin-keys { padding-inline: 5px }
   .keypad { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+}
+@media (max-width: 249px) {
+  #statusbar { column-gap: 5px; padding-left: 5px }
+  #history, #copy-lines, #wrap { font-size: .73rem; padding-inline: 5px }
+  #history svg, #copy-lines svg, #edit-draft svg { display: none }
 }
 @media (max-height: 670px) {
   .diagram { max-height: 106px; margin: 16px auto 10px }
@@ -242,12 +351,120 @@ dialog::backdrop { background: #030609ab; backdrop-filter: blur(3px) }
   #review { padding-block: 5px calc(5px + var(--bottom)); min-height: calc(54px + var(--bottom)) }
   #composer { margin: 0; padding-block: 2px }
   #statusbar { min-height: 30px }
-  #wrap { min-height: 32px }
+  #wrap, #history, #pin-keys, #copy-lines, #find-older, #edit-draft { min-height: 32px }
 }
 @media (max-height: 350px) {
-  .pair-card .brand, #statusbar { display: none }
+  .pair-card .brand { display: none }
   #shortcuts, #keys { padding-block: 0 }
-  #keys button, #more { min-height: 34px }
+  #keys button, #more, #enter-key { min-height: 38px }
+}
+/* A soft keyboard can shrink only visualViewport. CSS height queries alone
+   then report the unobscured page height, particularly in mobile Safari. */
+.compact #pane-top { padding-block: var(--top) 0 }
+.compact #controls { padding-block: 3px calc(4px + var(--bottom)) }
+.compact #composer { margin: 0; padding-block: 2px }
+.compact #review { padding-block: 4px calc(4px + var(--bottom)); min-height: calc(52px + var(--bottom)) }
+.compact #statusbar { min-height: 30px }
+.compact #wrap, .compact #history, .compact #pin-keys, .compact #copy-lines, .compact #find-older, .compact #edit-draft { min-height: 32px }
+.compact #screen { padding-block: 6px }
+#sheet.compact:has(.sheet-text) { padding: 5px 12px calc(7px + var(--bottom)); --edit-height: max(40px, calc(var(--space) - 165px)) }
+#sheet.compact:has(.sheet-text) .sheet-head { margin-bottom: 3px }
+.compact #sheet-body:has(.sheet-text) { gap: 6px }
+.compact .sheet-text { padding: 7px }
+.compact .diagram, .compact .pair-card footer { display: none }
+.compact .pair-card { padding-block: 8px }
+.compact .heading { margin: 8px 0 10px }
+.compact .heading h1 { font-size: 1.24rem }
+.compact .heading p { font-size: .77rem }
+.compact #sidebar:has(#filter:not([hidden])) .heading { display: none }
+.compact #filter { margin: 8px 0 }
+.tight #sidebar:has(#filter:not([hidden])) { padding-block: var(--top) var(--bottom) }
+.tight #sidebar:has(#filter:not([hidden])) > :is(header, footer) { display: none }
+.compact #pin { height: 50px }
+.compact #intro { margin-bottom: 10px }
+.tight .pair-card .brand { display: none }
+#sheet.tight:has(.sheet-text) { max-height: calc(var(--space) + var(--bottom)); padding-block: 4px calc(4px + var(--bottom)); border-radius: 12px; --edit-height: max(40px, calc(var(--space) - 89px)) }
+#sheet.tight:has(.sheet-text) .sheet-head { display: none }
+#sheet.tight:has(#note-text) { max-height: calc(var(--space) + var(--bottom)); padding-block: 4px calc(4px + var(--bottom)) }
+#sheet.tight:has(#note-text) .sheet-head { display: none }
+#sheet.tight #sheet-body:has(#note-text) { gap: 5px }
+#sheet.tight .sheet-actions button { min-height: 40px }
+#sheet.narrow, #sheet.narrow:has(.sheet-text) { padding-inline: 7px; border-radius: 12px }
+#sheet.narrow .sheet-info { font-size: .72rem; flex-wrap: wrap; gap: 0 4px }
+#sheet.narrow .sheet-actions { gap: 4px }
+#sheet.narrow .sheet-actions button { padding-inline: 2px; font-size: .8rem }
+#sheet.narrow .sheet-actions .primary { flex: 1.8 }
+#sheet.narrow .keypad { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px }
+#sheet.narrow.tight:has(.sheet-text) { --edit-height: max(40px, calc(var(--space) - 108px)) }
+.tight #controls { padding-block: 2px calc(2px + var(--bottom)) }
+.tight #composer { padding-block: 1px }
+.tight #terminal:has(#find-bar:not([hidden])) #pane-top { display: none }
+.tight #find-bar { padding-top: var(--top) }
+.tight #warning { max-height: 35%; overflow: auto; padding-block: 5px }
+/* The keyboard can take time to close after input is locked. Keep the
+   warning and read-only actions beside one another so the user can still
+   see the last line or the reason this terminal is no longer available. */
+.compact #terminal:has(#warning:not([hidden])):has(#review:not([hidden])) {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) auto auto / minmax(0, 1fr) auto;
+}
+.compact :is(#pane-top, #console-wrap, #statusbar) { grid-column: 1 / -1 }
+.compact #terminal:has(#review:not([hidden])) #warning {
+  padding: 2px 8px calc(2px + var(--bottom));
+  max-height: max(calc(64px + var(--bottom)), 44cqh);
+  overflow: auto;
+  align-content: center;
+  line-height: 1.22;
+}
+.compact #waiting { padding: 0 6px; justify-content: safe center; overflow: auto; line-height: 1.25 }
+.compact #waiting > * { flex: none }
+.compact #warning:not([hidden]) + #review { padding: 2px 6px calc(2px + var(--bottom)); min-height: calc(48px + var(--bottom)); gap: 6px }
+@container terminal (min-width: 24em) {
+  .compact #terminal:has(#warning:not([hidden])) .pane-name { display: flex; align-items: baseline; gap: 8px }
+  .compact #terminal:has(#warning:not([hidden])) #pane-host { min-width: 6em; flex: 1; margin: 0 }
+}
+@container terminal (max-width: 35em) {
+  .compact #warning:not([hidden]) + #review .review-copy { display: none }
+}
+@container terminal (max-width: 28em) {
+  .compact #warning:not([hidden]) + #review:has(:is(#arm, #retry-frame):not([hidden])) #quick-list { display: none }
+}
+@container terminal (max-width: 20em) {
+  .compact #warning:not([hidden]) + #review :is(#arm, #retry-frame) { padding-inline: 5px; font-size: .78rem }
+  .compact #warning:not([hidden]) + #review svg { display: none }
+  .compact #terminal:has(#review:not([hidden])) #warning { padding-inline: 5px; font-size: .78rem; line-height: 1.2 }
+  .compact #waiting { padding-inline: 3px; font-size: .8rem }
+}
+@container terminal (max-width: 18em) {
+  .compact #terminal:has(#warning:not([hidden])) #badge { display: none }
+  .compact #terminal:has(#warning:not([hidden])) #statusbar { column-gap: 4px; padding-left: 4px }
+  .compact #terminal:has(#warning:not([hidden])) :is(#wrap, #history) { padding-inline: 6px; font-size: .72rem }
+  .compact #terminal:has(#warning:not([hidden])) #history svg { display: none }
+}
+/* Use the actual pane. On a landscape phone the keyboard can shorten
+   only visualViewport and the two safe areas can take over 100 px. */
+@container terminal (max-height: 330px) {
+  #controls { padding-inline: 4px }
+  #keys.navigation { display: flex; gap: 4px }
+  #keys.navigation button { min-width: 44px }
+  #keys.navigation button[data-key^="page_"] { order: -1 }
+  #keys.navigation ~ :is(#enter-key, #more) { margin-bottom: 2px }
+  #enter-key svg { display: none }
+}
+@media (max-width: 509px) {
+  .tight #terminal:has(#controls:not([hidden])) #statusbar:has(#live[data-state=ok]) { display: none }
+}
+@media (min-width: 510px) {
+  .tight #controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(262px, 1fr); align-items: center; gap: 6px }
+  .tight #shortcuts { min-width: 0; gap: 4px }
+}
+@container terminal (max-width: 469px) {
+  .tight #controls { display: block }
+  .tight #terminal:has(#controls:not([hidden])) #statusbar:has(#live[data-state=ok]) { display: none }
+}
+@supports not (container-type: size) {
+  .tight #keys.navigation { display: flex }
+  .tight #keys.navigation button { min-width: 44px }
 }
 @media (prefers-reduced-motion: no-preference) {
   button { transition: background-color .14s, color .14s, filter .14s }

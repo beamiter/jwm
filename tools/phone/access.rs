@@ -2,7 +2,7 @@
 //! one saved route and its approved browsers, with an explicit permission ceiling. Deleting
 //! the grant stops access even if the service manager is unavailable.
 use super::device::{self, SavedPhone};
-use super::{Start, lock::LockGuard, run_share, setup::saved_args};
+use super::{ServiceMode, Start, lock::LockGuard, run_share, setup::saved_args, shared};
 use crate::relay_cli::{systemctl, systemd_quote, unit_path, write_unit};
 use jwm::remote::RemoteResult;
 use jwm::remote::relay::RelayTarget;
@@ -276,8 +276,11 @@ pub(super) fn forget(target: &RelayTarget) -> RemoteResult<()> {
     Ok(())
 }
 
-// Report only a fixed state, never a URL, key, invitation or session token.
-pub(super) fn status(message: &'static str) {
+// Report only a fixed state and optional count. No titles, URLs or grants.
+pub(super) fn status(message: &str) {
+    if message.chars().any(char::is_control) {
+        return;
+    }
     if let Some(path) = std::env::var_os("NOTIFY_SOCKET")
         && let Ok(socket) = UnixDatagram::unbound()
     {
@@ -322,6 +325,7 @@ fn serve() -> RemoteResult<()> {
         return Ok(());
     };
     let lock_keyboard = grant.allows_lock_keyboard(&phone)?;
+    let terminals = shared::locked_endpoint(&grant, &phone);
     status(if lock_keyboard {
         "Waiting for JWM desktop"
     } else {
@@ -330,7 +334,8 @@ fn serve() -> RemoteResult<()> {
     // Login may precede the WM, and the same user manager may survive logout.
     // Wait without opening a listener or registering any public route.
     while grant.current()? {
-        if let Ok((guard, locked)) = LockGuard::for_service(lock_keyboard)
+        let allow_locked = lock_keyboard || terminals.as_ref().is_some_and(|present| present());
+        if let Ok((guard, locked)) = LockGuard::for_service(allow_locked)
             && let Some(display) = crate::resolve_host_display(Some("auto-single".to_owned()))?
         {
             // SAFETY: this service entry point is still single threaded. Both
@@ -339,7 +344,14 @@ fn serve() -> RemoteResult<()> {
             let mut args = saved_args(&phone)?;
             args.allow_input = grant.control;
             status("Connecting to relay");
-            return run_share(args, Start::Automatic(grant, guard, locked));
+            let mode = if !locked {
+                ServiceMode::Desktop
+            } else if lock_keyboard {
+                ServiceMode::LockedKeyboard
+            } else {
+                ServiceMode::LockedTerminals
+            };
+            return run_share(args, Start::Automatic(grant, guard, mode));
         }
         std::thread::sleep(std::time::Duration::from_secs(3));
     }

@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 GUIDES = (
     'docs/remote-packages.zh-CN.md',
     'docs/remote-onboarding.zh-CN.md', 'docs/remote-phone.zh-CN.md',
+    'docs/terminal-remote.zh-CN.md',
+    'docs/images/terminal-remote-machines.png', 'docs/images/terminal-remote-input.png',
+    'docs/images/terminal-remote-keys.png',
     'docs/remote-relay-server.zh-CN.md', 'docs/remote-control.md',
     'docs/images/remote-onboarding-menu.png', 'docs/images/remote-onboarding-joined.png',
     'docs/images/remote-phone-details.png', 'docs/images/remote-phone-hub.png',
@@ -49,8 +52,8 @@ def guides(folder):
         else:
             shutil.copyfile(ROOT / path, target)
     instructions = (folder / 'docs/remote-packages.zh-CN.md').read_text(encoding='utf-8')
-    (folder / 'README.zh-CN.md').write_text(instructions.replace('](remote-', '](docs/remote-'),
-                                          encoding='utf-8')
+    instructions = re.sub(r'\]\((remote-|terminal-remote\.)', r'](docs/\1', instructions)
+    (folder / 'README.zh-CN.md').write_text(instructions, encoding='utf-8')
 
 
 def bundle(folder, role, binary, files):
@@ -64,6 +67,8 @@ def bundle(folder, role, binary, files):
             output.write(folder / path, f'{role}/{path}')
         for filename in files:
             output.write(ROOT / 'packaging' / filename, f'{role}/{filename}')
+        if role == 'desktop':
+            output.write(ROOT / 'scripts/jterm-phone', f'{role}/jterm-phone')
     with zipfile.ZipFile(archive) as check:
         if check.testzip() is not None:
             raise OSError('Failed archive integrity check')
@@ -90,7 +95,9 @@ def main():
     folder = Path(tempfile.mkdtemp(prefix='JWM-Remote-', dir=args.output_dir))
     print(folder)
     guides(folder)
-    bundle(folder, 'desktop', args.binary, ('jwm-remote.desktop', 'install-remote-desktop.py'))
+    bundle(folder, 'desktop', args.binary, (
+        'jwm-remote.desktop', 'jterm-phone.desktop', 'install-remote-desktop.py',
+    ))
     bundle(folder, 'relay', server, ('jwm-remote-relay.service', 'install-remote-relay.sh'))
 
 

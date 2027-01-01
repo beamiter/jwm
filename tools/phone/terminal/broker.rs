@@ -185,7 +185,9 @@ impl Directory {
         expected: Option<u64>,
     ) -> Result<(mpsc::SyncSender<Call>, bool), Reply> {
         let id = match command {
-            Request::Read { pane, .. } | Request::Write { pane, .. } => pane,
+            Request::Read { pane, .. }
+            | Request::History { pane, .. }
+            | Request::Write { pane, .. } => pane,
             Request::List => return Err(Reply::Invalid),
         };
         let state = self.state.lock().unwrap();
@@ -209,11 +211,13 @@ impl Directory {
             return Reply::Invalid;
         }
         let write = matches!(command, Request::Write { .. });
-        if matches!(command, Request::List) {
+        if command.is_catalog() {
             return Reply::Catalog {
                 panes: self.catalog().1,
             };
         }
+        let history = matches!(command, Request::History { .. });
+        let pages = matches!(command, Request::Read { pages: true, .. });
         let (channel, writable) = match self.route(&command, expected) {
             Ok(route) => route,
             Err(reply) => return reply,
@@ -230,12 +234,19 @@ impl Directory {
         }
         // Never replay a write whose receipt was lost.
         match result.recv_timeout(timeout) {
-            Ok(Reply::Frame { mut frame }) if !write && frame.valid() => {
+            Ok(Reply::Frame { mut frame })
+                if !write
+                    && !history
+                    && (pages || frame.history_cursor.is_empty())
+                    && frame.valid() =>
+            {
                 frame.writable &= writable;
                 Reply::Frame { frame }
             }
+            Ok(Reply::History(page)) if history && page.valid() => Reply::History(page),
+            Ok(Reply::Expired) if history => Reply::Expired,
             Ok(Reply::Accepted) if write => Reply::Accepted,
-            Ok(Reply::Unchanged) if !write => Reply::Unchanged,
+            Ok(Reply::Unchanged) if !write && !history => Reply::Unchanged,
             Ok(r @ (Reply::Busy | Reply::Gone | Reply::Invalid | Reply::ReadOnly)) => r,
             _ if write => Reply::Unconfirmed,
             _ => Reply::Gone,
@@ -285,7 +296,17 @@ impl Directory {
         };
         let (send, receive) = mpsc::sync_channel::<Call>(1);
         let timeout = self.timeout();
-        let initial = check(exchange(&Request::List, Instant::now() + timeout)?)?;
+        // Negotiate independently on each hop. Current peers return their
+        // initial catalog in one round trip. v1 peers keep their original
+        // strict grammar and never see a page request or a new frame field.
+        let (initial, pages) = match exchange(&Request::paged_catalog(), Instant::now() + timeout)?
+        {
+            Reply::Invalid => (
+                check(exchange(&Request::List, Instant::now() + timeout)?)?,
+                false,
+            ),
+            reply => (check(reply)?, true),
+        };
         let lease = self.register(send, initial);
         let mut next = Instant::now() + REFRESH;
         while !stop.load(Ordering::Acquire) {
@@ -295,7 +316,29 @@ impl Directory {
                 next = Instant::now() + REFRESH;
             }
             match receive.recv_timeout(Duration::from_millis(150)) {
-                Ok(call) => lease.dispatch(call, stop, &mut exchange)?,
+                Ok(call) => lease.dispatch(call, stop, |request, expires| {
+                    if !pages {
+                        match request {
+                            Request::Read {
+                                pane,
+                                known,
+                                pages: true,
+                            } => {
+                                return exchange(
+                                    &Request::Read {
+                                        pane: pane.clone(),
+                                        known: known.clone(),
+                                        pages: false,
+                                    },
+                                    expires,
+                                );
+                            }
+                            Request::History { .. } => return Ok(Reply::Expired),
+                            _ => {}
+                        }
+                    }
+                    exchange(request, expires)
+                })?,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
             }
@@ -359,8 +402,13 @@ impl Listener {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path.with_extension("lock"))?;
-        lock.try_lock()
-            .map_err(|_| format!("{} is already shared in this session", app.name()))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(super::ShareConflict::Application(app).into());
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
         if let Ok(old) = fs::symlink_metadata(&path) {
             // Only remove a stale socket after acquiring its lifetime lock.
             if !old.file_type().is_socket() || old.uid() != unsafe { libc::geteuid() } {
@@ -515,7 +563,7 @@ mod tests {
             while let Ok(call) = receive.recv() {
                 let response = match call.command {
                     Request::Read { known, .. } if known == "d".repeat(16) => Reply::Unchanged,
-                    Request::Read { .. } => Reply::Frame {
+                    Request::Read { pages, .. } => Reply::Frame {
                         frame: wire::Frame {
                             rows: vec![vec![wire::Run("test".into(), -1, -1, 0)]],
                             history: 0,
@@ -525,13 +573,30 @@ mod tests {
                             writable: true,
                             revision: "d".repeat(16),
                             clipped: false,
+                            history_cursor: if pages { "page1".into() } else { String::new() },
                         },
                     },
+                    Request::History {
+                        generation: 7,
+                        cursor,
+                        ..
+                    } if matches!(cursor.as_str(), "page1" | "page2") => {
+                        Reply::History(wire::HistoryPage {
+                            rows: vec![vec![wire::Run("早先输出".into(), 1, -1, 1)]],
+                            cols: 40,
+                            cursor: if cursor == "page1" {
+                                "page2".into()
+                            } else {
+                                String::new()
+                            },
+                            clipped: false,
+                        })
+                    }
                     Request::Write { .. } => {
                         writes.fetch_add(1, Ordering::Relaxed);
                         Reply::Accepted
                     }
-                    Request::List => unreachable!(),
+                    Request::List | Request::History { .. } => unreachable!(),
                 };
                 if call.reply.send(response).is_err() {
                     break;
@@ -575,6 +640,7 @@ mod tests {
         assert_eq!(post(&mut g, "", "pair", json!({"pin":"00000000"})).0, 401);
         let (status, data) = post(&mut g, "", "pair", json!({"pin":"65432109"}));
         assert_eq!(status, 200);
+        assert_eq!(data["history"], true);
         assert_eq!(post(&mut g, "", "pair", json!({"pin":"65432109"})).0, 409);
         let token = data["token"].as_str().unwrap().to_owned();
         assert_eq!(
@@ -589,6 +655,77 @@ mod tests {
     fn key(machine: &str, id: u32, seq: u32) -> Value {
         json!({"machine":machine, "pane":"c".repeat(32), "view":id, "seq":seq,
             "generation":7, "input":{"kind":"key", "key":"enter"}})
+    }
+
+    fn page(id: u32, cursor: &str) -> Value {
+        json!({"machine":"one", "pane":"c".repeat(32), "view":id,
+            "generation":7, "cursor":cursor})
+    }
+
+    #[test]
+    fn a_key_for_the_previous_screen_never_reaches_the_pty() {
+        let dir = Directory::new(true, false);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let _owner = listen(&dir, true, writes.clone());
+        let (mut g, token) = gateway(&dir, true);
+        let mut api = |path, data| post(&mut g, &token, path, data);
+        assert_eq!(api("frame", view("one", 1)).1["frame"]["alternate"], false);
+        let mut stale = key("one", 1, 1);
+        stale["alternate"] = json!(true);
+        assert_eq!(api("input", stale).0, 409);
+        assert_eq!(api("input", key("one", 1, 1)).0, 409);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        let mut fresh = key("one", 1, 2);
+        fresh["alternate"] = json!(false);
+        assert_eq!(api("input", fresh).1["status"], "accepted");
+        assert_eq!(api("input", key("one", 1, 3)).1["status"], "accepted");
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn history_reads_require_an_issued_cursor_and_drop_the_live_write_lease() {
+        let dir = Directory::new(true, false);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let owner = listen(&dir, true, writes.clone());
+        let (mut g, token) = gateway(&dir, true);
+        assert_eq!(post(&mut g, "", "history", page(1, "page1")).0, 401);
+        let mut api = |path, data| post(&mut g, &token, path, data);
+        assert_eq!(api("history", page(1, "page1")).0, 409);
+        let (_, live) = api("frame", view("one", 1));
+        assert_eq!(live["frame"]["history_cursor"], "page1");
+        assert_eq!(api("history", page(2, "page1")).0, 409);
+        let mut stale = page(1, "page1");
+        stale["generation"] = json!(8);
+        assert_eq!(api("history", stale).1["status"], "expired");
+        assert_eq!(api("history", page(1, "page2")).1["status"], "expired");
+        assert_eq!(api("history", page(1, "bad!")).0, 400);
+        let mut extra = page(1, "page1");
+        extra["input"] = key("one", 1, 1)["input"].take();
+        assert_eq!(api("history", extra).0, 400);
+        let (_, first) = api("history", page(1, "page1"));
+        assert_eq!(first["status"], "history");
+        assert_eq!(first["rows"][0][0], json!(["早先输出", 1, -1, 1]));
+        assert_eq!(first["cursor"], "page2");
+        assert_eq!(api("input", key("one", 1, 1)).0, 409);
+        assert_eq!(api("history", page(1, "page2")).1["cursor"], "");
+        assert_eq!(api("history", page(1, "page1")).1, first);
+        assert_eq!(api("input", key("one", 1, 2)).0, 409);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+        let mut late = view("one", 1);
+        late["known"] = live["frame"]["revision"].clone();
+        assert_eq!(api("frame", late).1["status"], "busy");
+        assert_eq!(api("input", key("one", 1, 3)).0, 409);
+        assert_eq!(api("history", page(1, "page2")).1["status"], "history");
+        assert_eq!(api("frame", view("one", 1)).1["status"], "frame");
+        assert_eq!(api("history", page(1, "page2")).1["status"], "expired");
+        assert_eq!(api("input", key("one", 1, 4)).1["status"], "accepted");
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        drop(owner);
+        let _replacement = listen(&dir, true, writes.clone());
+        assert_eq!(api("history", page(1, "page1")).1["status"], "gone");
+        assert_eq!(api("frame", view("one", 1)).1["status"], "gone");
+        assert_eq!(api("frame", view("one", 2)).1["status"], "frame");
+        assert_eq!(api("history", page(1, "page1")).0, 409);
     }
 
     #[test]
@@ -688,7 +825,7 @@ mod tests {
     fn relay_interruption_retires_even_a_local_view_without_replaying_input() {
         let dir = Directory::new(true, false);
         let writes = Arc::new(AtomicUsize::new(0));
-        let _owner = listen(&dir, true, writes.clone());
+        let owner = listen(&dir, true, writes.clone());
         let (mut g, token) = gateway(&dir, true);
         assert_eq!(
             post(&mut g, &token, "frame", view("one", 1)).1["status"],
@@ -698,8 +835,19 @@ mod tests {
         assert!(g.active().unwrap());
         assert_eq!(post(&mut g, &token, "input", key("one", 1, 1)).0, 409);
         assert_eq!(
-            post(&mut g, &token, "frame", view("one", 1)).1["status"],
-            "gone"
+            post(&mut g, &token, "frame", view("one", 1)).1,
+            json!({"status":"gone", "retry_view":true})
+        );
+        // A retry hint never revives a view or extends its original cursor.
+        g.interrupted.store(true, Ordering::Release);
+        assert!(g.active().unwrap());
+        assert_eq!(
+            post(&mut g, &token, "frame", view("one", 1)).1,
+            json!({"status":"gone"})
+        );
+        assert_eq!(
+            post(&mut g, &token, "history", page(1, "page1")).1,
+            json!({"status":"gone"})
         );
         assert_eq!(
             post(&mut g, &token, "frame", view("one", 2)).1["status"],
@@ -710,6 +858,15 @@ mod tests {
             post(&mut g, &token, "input", key("one", 2, 2)).1["status"],
             "accepted"
         );
+        g.interrupted.store(true, Ordering::Release);
+        assert!(g.active().unwrap());
+        drop(owner);
+        let _replaced = listen(&dir, true, writes.clone());
+        assert_eq!(
+            post(&mut g, &token, "frame", view("one", 2)).1,
+            json!({"status":"gone"})
+        );
+        assert_eq!(post(&mut g, &token, "input", key("one", 2, 3)).0, 409);
         assert_eq!(writes.load(Ordering::Relaxed), 1);
     }
 
@@ -727,6 +884,10 @@ mod tests {
             let (_, reply) = post(&mut g, &token, "frame", view("one", 1));
             assert_eq!(reply["frame"]["writable"], false);
             assert_eq!(post(&mut g, &token, "input", key("one", 1, 1)).0, 403);
+            assert_eq!(
+                post(&mut g, &token, "history", page(1, "page1")).1["status"],
+                "history"
+            );
             assert_eq!(count.load(Ordering::Relaxed), 0);
         }
     }
@@ -861,6 +1022,67 @@ mod tests {
             socket.write(b"x").unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn pagination_is_negotiated_per_hop_and_old_v1_receives_only_legacy_reads() {
+        for supported in [false, true] {
+            let dir = Directory::new(false, true);
+            let peer = dir.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = stop.clone();
+            let worker = thread::spawn(move || {
+                let mut initial = true;
+                let mut page_reads = 0;
+                peer.run(None, &done, |command, _| {
+                    if std::mem::take(&mut initial) {
+                        assert!(command.is_catalog());
+                        assert!(!matches!(command, Request::List));
+                        if !supported {
+                            return Ok(Reply::Invalid);
+                        }
+                    }
+                    if command.is_catalog() {
+                        return Ok(Reply::Catalog {
+                            panes: vec![pane(false)],
+                        });
+                    }
+                    Ok(match command {
+                        Request::Read { pages, known, .. } => {
+                            assert_eq!(*pages, supported);
+                            assert_eq!(known, "abcdef");
+                            Reply::Unchanged
+                        }
+                        Request::History { .. } if supported => {
+                            page_reads += 1;
+                            Reply::Expired
+                        }
+                        _ => panic!("sent unsupported command to a peer"),
+                    })
+                })
+                .unwrap();
+                page_reads
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let id = pane(false).id;
+            while dir.owner(&id).is_none() && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let read = dir.handle(Request::Read {
+                pane: id.clone(),
+                known: "abcdef".into(),
+                pages: true,
+            });
+            let history = dir.handle(Request::History {
+                pane: id,
+                generation: 1,
+                cursor: "older".into(),
+            });
+            stop.store(true, Ordering::Release);
+            assert_eq!(worker.join().unwrap(), usize::from(supported));
+            assert!(matches!(read, Reply::Unchanged));
+            assert!(matches!(history, Reply::Expired));
+        }
     }
 
     #[test]

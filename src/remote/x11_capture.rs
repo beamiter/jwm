@@ -5120,6 +5120,49 @@ fn install_capture_inhibitor(conn: &RustConnection, root: Window) -> RemoteResul
     Ok((atom, owner))
 }
 
+fn release_capture_inhibitor(conn: &RustConnection, root: Window, atom: Atom, owner: Window) {
+    if let Ok(cookie) = conn.get_property(false, root, atom, AtomEnum::WINDOW, 0, 1)
+        && let Ok(reply) = cookie.reply()
+        && reply.value32().and_then(|mut values| values.next()) == Some(owner)
+        && let Ok(cookie) = conn.delete_property(root, atom)
+    {
+        let _ = cookie.check();
+    }
+    if let Ok(cookie) = conn.destroy_window(owner) {
+        let _ = cookie.check();
+    }
+    let _ = conn.sync();
+}
+
+/// Exclude JWM desktop capture while a separate terminal invitation is on
+/// screen. Reserve the existing X11 owner without collecting any pixels.
+pub struct CaptureReservation {
+    conn: RustConnection,
+    root: Window,
+    atom: Atom,
+    owner: Window,
+}
+
+impl CaptureReservation {
+    pub fn acquire() -> RemoteResult<Self> {
+        let (conn, screen) = open_display(None)?;
+        let root = conn.setup().roots[screen].root;
+        let (atom, owner) = install_capture_inhibitor(&conn, root)?;
+        Ok(Self {
+            conn,
+            root,
+            atom,
+            owner,
+        })
+    }
+}
+
+impl Drop for CaptureReservation {
+    fn drop(&mut self) {
+        release_capture_inhibitor(&self.conn, self.root, self.atom, self.owner);
+    }
+}
+
 fn scale_length(value: u16, output: u32, source: u16) -> u32 {
     ((u64::from(value) * u64::from(output) + u64::from(source) / 2) / u64::from(source)).max(1)
         as u32
@@ -5144,24 +5187,12 @@ impl Drop for X11Capture {
         self.release_overlay_cleanup();
         self.release_render_scaler();
         self.readback.release(&self.conn);
-        if let Ok(cookie) = self.conn.get_property(
-            false,
+        release_capture_inhibitor(
+            &self.conn,
             self.root,
             self.inhibitor_atom,
-            AtomEnum::WINDOW,
-            0,
-            1,
-        ) && let Ok(reply) = cookie.reply()
-            && reply.value32().and_then(|mut values| values.next()) == Some(self.inhibitor_window)
-        {
-            if let Ok(cookie) = self.conn.delete_property(self.root, self.inhibitor_atom) {
-                let _ = cookie.check();
-            }
-        }
-        if let Ok(cookie) = self.conn.destroy_window(self.inhibitor_window) {
-            let _ = cookie.check();
-        }
-        let _ = self.conn.sync();
+            self.inhibitor_window,
+        );
     }
 }
 

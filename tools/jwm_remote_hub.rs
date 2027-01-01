@@ -497,7 +497,7 @@ impl Dialog<'_> {
         let (back, action, accept) = match self.mode {
             Mode::Confirm(_, back, action) => (back, action, self.accept),
             Mode::Input { .. } => ("Esc  Cancel", "Enter  Continue", true),
-            Mode::Notice(_) => return [Some((full, Hit::Accept, "Enter  Done", true)), None],
+            Mode::Notice(_) => return [Some((full, Hit::Accept, self.labels.done, true)), None],
             Mode::Waiting(..) => return [Some((full, Hit::Cancel, "Esc  Cancel", true)), None],
             _ => return [None, None],
         };
@@ -853,7 +853,7 @@ impl Dialog<'_> {
                     "Search devices and tools",
                     "Search",
                 ],
-                None => &["Search"],
+                None => self.labels.search,
             };
             let hint = c.hint(choices, 16., width);
             c.text(x, y, hint, 16., p.muted_ink, width);
@@ -982,7 +982,7 @@ impl Dialog<'_> {
                     "No matches · F5 checks saved relay IDs"
                 }
             } else if !self.typed.is_empty() {
-                "No matches"
+                self.labels.no_matches
             } else if let Some(devices) = &self.devices {
                 match devices.group {
                     1 => "No saved computers · Ctrl+N to add",
@@ -1088,7 +1088,7 @@ impl Dialog<'_> {
                 self.matches.len()
             );
         }
-        hint.push_str("↑ ↓  Navigate    Enter  Select    Esc  Close");
+        hint.push_str(self.labels.navigation);
         c.text(
             l.pad,
             y,

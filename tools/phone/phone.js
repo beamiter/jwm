@@ -115,6 +115,7 @@
   }
 
   function finished(message) {
+    terminalLink(false);
     byId("remote").hidden = true;
     byId("pair").hidden = false;
     byId("pair-error").textContent = message;
@@ -753,7 +754,17 @@
     }
   }
 
+  function terminalLink(available) {
+    const link = byId("open-terminal");
+    if (!link) return;
+    byId("terminal-link").hidden = !available;
+    // The terminal has an independent pairing. Never forward a desktop URL or its invitation.
+    if (available) link.setAttribute("href", "/terminal/connect");
+    else link.removeAttribute("href");
+  }
+
   function connected(data, showBookmark = false) {
+    terminalLink(data.remembered && data.terminal_available === true && location.pathname === "/connect");
     browserLink.hidden = !data.remembered;
     byId("home-install").hidden = !data.remembered || !!standalone();
     byId("connected-name").textContent = data.remembered || "临时连接";

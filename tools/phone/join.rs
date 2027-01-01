@@ -7,15 +7,10 @@ use jwm::remote::{
     RemoteResult,
     relay_setup::{Invite, validate_id},
 };
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    pki_types::{CertificateDer, ServerName},
-};
+use rustls::{RootCertStore, pki_types::CertificateDer};
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -186,32 +181,8 @@ impl Ticket {
     }
 
     pub fn redeem(self) -> RemoteResult<Invite> {
-        let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from(self.certificate.clone()))?;
-        let tls =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
         let authority = self.endpoint();
-        let address = (self.host.as_str(), self.port)
-            .to_socket_addrs()?
-            .find(|a| a.is_ipv4())
-            .ok_or("No IPv4 address.")?;
-        let mut socket = TcpStream::connect_timeout(&address, TIMEOUT)?;
-        socket.set_read_timeout(Some(TIMEOUT))?;
-        socket.set_write_timeout(Some(TIMEOUT))?;
-        let mut client = ClientConnection::new(Arc::new(tls), ServerName::try_from(self.host)?)?;
-        client.complete_io(&mut socket)?;
-        if client
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .map(|cert| cert.as_ref())
-            != Some(self.certificate.as_slice())
-        {
-            return Err("The invitation certificate changed.".into());
-        }
-        let mut stream = StreamOwned::new(client, socket);
+        let mut stream = super::pinned::connect(self.host, self.port, &self.certificate, TIMEOUT)?;
         write!(
             &mut stream,
             "POST /join HTTP/1.1\r\nHost: {authority}\r\nOrigin: https://{authority}\r\n\

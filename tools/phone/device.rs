@@ -51,16 +51,35 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> RemoteResult<Option<T>> 
 }
 
 pub(super) fn read_private(path: &Path) -> RemoteResult<Option<Zeroizing<Vec<u8>>>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    read_private_with(path, |path| {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    })
+}
+
+fn read_private_with(
+    path: &Path,
+    mut open: impl FnMut(&Path) -> io::Result<fs::File>,
+) -> RemoteResult<Option<Zeroizing<Vec<u8>>>> {
+    let mut retried = false;
+    let (file, m) = loop {
+        let file = match open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let m = file.metadata()?;
+        // A browser update atomically replaces paired.json. If the file
+        // was unlinked between open and metadata, discard it and try the
+        // current path once. The replacement must pass all the same checks.
+        if m.nlink() == 0 && !retried {
+            retried = true;
+            continue;
+        }
+        break (file, m);
     };
-    let m = file.metadata()?;
     if !m.is_file()
         || m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o077 != 0
@@ -97,8 +116,12 @@ pub(super) struct Identity {
     pub expires: SystemTime,
 }
 
+pub(super) fn certificate_path(dir: &Path, host: &str) -> PathBuf {
+    dir.join(format!("tls-{}.json", digest(host)))
+}
+
 pub(super) fn certificate(phone: &SavedPhone) -> RemoteResult<Vec<u8>> {
-    let path = directory(&phone.target)?.join(format!("tls-{}.json", digest(&phone.host)));
+    let path = certificate_path(&directory(&phone.target)?, &phone.host);
     let identity = read::<Identity>(&path)?.ok_or("Missing saved phone certificate.")?;
     Ok(identity.certificate)
 }
@@ -110,7 +133,7 @@ pub(super) fn identity(
     host: &str,
     create: impl FnOnce() -> RemoteResult<Identity>,
 ) -> RemoteResult<Identity> {
-    let path = dir.join(format!("tls-{}.json", digest(host)));
+    let path = certificate_path(dir, host);
     let existing = read::<Identity>(&path)?;
     let replace = existing.is_some();
     if let Some(saved) = existing
@@ -396,7 +419,7 @@ impl SavedPhone {
         )
     }
 
-    fn read(path: &Path) -> Option<Self> {
+    pub(super) fn read(path: &Path) -> Option<Self> {
         ensure_private_dir(path).ok()?;
         let route = read::<RouteHint>(&path.join("route.json")).ok()??;
         if route.schema_version != ROUTE_VERSION {
@@ -521,9 +544,57 @@ impl Device {
         monitor: Option<String>,
         control: bool,
     ) -> RemoteResult<Self> {
+        let machine = digest(format!("{}\n{authority}\n{fingerprint}", target.as_str()));
+        Self::load_scope(
+            dir,
+            target,
+            authority,
+            fingerprint,
+            machine,
+            monitor,
+            control,
+        )
+    }
+
+    /// Two applications can share the HTTPS authority and certificate, but
+    /// their browser challenges, keys, grants and bookmarks are independent.
+    pub fn load_shared_terminal(
+        dir: &Path,
+        target: &RelayTarget,
+        authority: &str,
+        fingerprint: &str,
+        scope: String,
+        control: bool,
+    ) -> RemoteResult<Self> {
+        let machine = digest(format!(
+            "jterm-shared-v1\n{}\n{authority}\n{fingerprint}\n{scope}",
+            target.as_str()
+        ));
+        let mut device = Self::load_scope(
+            dir,
+            target,
+            authority,
+            fingerprint,
+            machine,
+            Some(scope),
+            control,
+        )?;
+        device.bookmark = format!("https://{authority}/terminal/connect");
+        Ok(device)
+    }
+
+    fn load_scope(
+        dir: &Path,
+        target: &RelayTarget,
+        authority: &str,
+        fingerprint: &str,
+        machine: String,
+        monitor: Option<String>,
+        control: bool,
+    ) -> RemoteResult<Self> {
         let path = dir.join("paired.json");
         let mut scope = Pairing {
-            machine: digest(format!("{}\n{authority}\n{fingerprint}", target.as_str())),
+            machine,
             monitor,
             control,
             public_key: Vec::new(),
@@ -593,6 +664,13 @@ impl Device {
 
     pub fn trusted(&self) -> bool {
         !self.scope.public_key.is_empty()
+    }
+
+    pub fn pairing_binding(&self) -> RemoteResult<String> {
+        if !self.trusted() {
+            return Err("Pair a browser before enabling automatic access.".into());
+        }
+        self.scope.binding()
     }
 
     pub fn use_access(&mut self, access: super::access::Access, locked: bool) -> RemoteResult<()> {
@@ -712,6 +790,18 @@ impl Device {
     }
 
     pub fn verify(&mut self, proof: Proof, now: Instant) -> RemoteResult<bool> {
+        self.verify_with(proof, now, |_| Ok(()))
+    }
+
+    /// Validate the invitation and proof before asking the local controller
+    /// to commit a new enrollment. A failed controller must leave the saved
+    /// browser and the in-memory trust state untouched.
+    pub fn verify_with(
+        &mut self,
+        proof: Proof,
+        now: Instant,
+        before_save: impl FnOnce(String) -> RemoteResult<()>,
+    ) -> RemoteResult<bool> {
         let Some(index) = self
             .challenges
             .iter()
@@ -772,17 +862,20 @@ impl Device {
             if !authorized {
                 return Ok(false);
             }
+            let mut next = self.scope.clone();
             if self.trusted() {
                 let mut members = self.scope.members();
                 if members.len() >= MAX_BROWSERS || self.member(&id).is_some() {
                     return Ok(false);
                 }
                 members.push(browser.clone());
-                self.scope.browsers = Some(members);
+                next.browsers = Some(members);
             } else {
-                self.scope.public_key = browser.public_key.clone();
+                next.public_key = browser.public_key.clone();
             }
-            save(&self.path, &self.scope, true)?;
+            before_save(next.binding()?)?;
+            save(&self.path, &next, true)?;
+            self.scope = next;
             self.ticket = None;
             self.browser_code = None;
             self.save_route();
@@ -804,6 +897,59 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn concurrent_browser_update_reads_only_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paired.json");
+        save(&path, &1, false).unwrap();
+        let mut attempts = 0;
+        let result = read_private_with(&path, |path| {
+            let file = fs::File::open(path)?;
+            attempts += 1;
+            if attempts == 1 {
+                save(path, &2, true).unwrap();
+            }
+            Ok(file)
+        });
+        assert_eq!(result.unwrap().unwrap().as_slice(), b"2");
+        assert_eq!(attempts, 2);
+
+        let removed = read_private_with(&path, |path| {
+            let file = fs::File::open(path)?;
+            fs::remove_file(path)?;
+            Ok(file)
+        });
+        assert!(removed.unwrap().is_none());
+    }
+
+    #[test]
+    fn replacement_retry_is_bounded_and_rechecks_file_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paired.json");
+        save(&path, &1, false).unwrap();
+        let mut attempts = 0;
+        let changed = read_private_with(&path, |path| {
+            let file = fs::File::open(path)?;
+            attempts += 1;
+            assert!(attempts <= 2);
+            save(path, &2, true).unwrap();
+            Ok(file)
+        });
+        assert!(changed.is_err());
+        assert_eq!(attempts, 2);
+
+        let extra = dir.path().join("extra");
+        let linked = read_private_with(&path, |path| {
+            let file = fs::File::open(path)?;
+            if !extra.exists() {
+                save(path, &3, true).unwrap();
+                fs::hard_link(path, &extra)?;
+            }
+            Ok(file)
+        });
+        assert!(linked.is_err());
+    }
 
     fn signer() -> EcdsaKeyPair {
         let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
@@ -839,6 +985,87 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cancelled_enrollment_does_not_replace_a_retained_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut first = load(dir.path());
+        let first_proof = proof(&mut first, &signer(), now);
+        assert!(first.verify(first_proof, now).unwrap());
+        let original = first.pairing_binding().unwrap();
+        let target = "office@relay.example".parse().unwrap();
+        let mut replacement = Device::load_shared_terminal(
+            dir.path(),
+            &target,
+            "public.example:8443",
+            "fingerprint",
+            digest("frost"),
+            true,
+        )
+        .unwrap();
+        let mut invalid = proof(&mut replacement, &signer(), now);
+        invalid.invitation = None;
+        assert!(
+            !replacement
+                .verify_with(invalid, now, |_| panic!("invalid proof"))
+                .unwrap()
+        );
+        let enrollment = proof(&mut replacement, &signer(), now);
+        let error = replacement
+            .verify_with(enrollment, now, |binding| {
+                assert_ne!(binding, original);
+                Err("startup failed".into())
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "startup failed");
+        assert!(!replacement.trusted());
+        assert!(replacement.ticket().is_some());
+        assert_eq!(load(dir.path()).pairing_binding().unwrap(), original);
+    }
+
+    #[test]
+    fn shared_terminals_use_an_independent_browser_and_bookmark() {
+        let desktop = tempfile::tempdir().unwrap();
+        let terminals = tempfile::tempdir().unwrap();
+        let target = "office@relay.example".parse().unwrap();
+        let new_terminal = |scope: &str| {
+            Device::load_shared_terminal(
+                terminals.path(),
+                &target,
+                "public.example:8443",
+                "fingerprint",
+                digest(scope),
+                true,
+            )
+            .unwrap()
+        };
+        let mut host = load(desktop.path());
+        let mut phone = new_terminal("frost");
+        assert!(phone.pairing_binding().is_err());
+        assert_eq!(host.bookmark, "https://public.example:8443/connect");
+        assert_eq!(
+            phone.bookmark,
+            "https://public.example:8443/terminal/connect"
+        );
+        let now = Instant::now();
+        assert_ne!(
+            host.challenge(now)["machine"],
+            phone.challenge(now)["machine"]
+        );
+        let desktop_proof = proof(&mut host, &signer(), now);
+        assert!(host.verify(desktop_proof, now).unwrap());
+        assert!(!phone.trusted());
+        let terminal_proof = proof(&mut phone, &signer(), now);
+        assert!(phone.verify(terminal_proof, now).unwrap());
+        let binding = phone.pairing_binding().unwrap();
+        assert_ne!(binding, host.pairing_binding().unwrap());
+        assert_eq!(binding, new_terminal("frost").pairing_binding().unwrap());
+        assert!(!new_terminal("all").trusted());
+        fs::remove_file(terminals.path().join("paired.json")).unwrap();
+        assert!(!phone.refresh().unwrap());
+        assert!(host.refresh().unwrap());
     }
 
     #[test]

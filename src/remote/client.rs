@@ -8344,7 +8344,7 @@ fn receive_frame_records(
 
 #[path = "client_connect.rs"]
 mod connect;
-pub(super) use connect::{connect_with_timeout, resolve_address};
+pub(super) use connect::{connect_until_shutdown, connect_with_timeout, resolve_address};
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())

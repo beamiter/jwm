@@ -3,7 +3,10 @@
 use super::*;
 use jwm::backend::compositor_font::render_ui_text_to_rgba;
 use jwm::remote::relay::ShareProgress;
+use jwm::remote::x11_capture::CaptureReservation;
 use qrcode::{Color, QrCode};
+
+const TERMINAL_TITLE: &str = "JTerm Remote";
 
 pub struct PhoneWindow {
     dialog: Dialog<'static>,
@@ -15,12 +18,14 @@ pub struct PhoneWindow {
     phones: usize,
     pressed: bool,
     last: Option<(u64, u8)>,
+    capture_reservation: Option<CaptureReservation>,
 }
 
 pub enum PhoneCode<'a> {
     Temporary(&'a str),
     Browser(&'a str),
     Terminals(&'a str),
+    SharedTerminals(&'a str),
 }
 
 struct Invitation {
@@ -90,12 +95,21 @@ impl Invitation {
         pin: &str,
         fingerprint: &str,
         local: bool,
+        qr_only: bool,
     ) -> RemoteResult<Self> {
         validate_line(url)?;
+        let valid_code = if qr_only {
+            !local
+                && pin.is_empty()
+                && url.split_once("#pair=").is_some_and(|(_, ticket)| {
+                    ticket.len() == 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        } else {
+            pin.len() == 8 && pin.bytes().all(|b| b.is_ascii_digit())
+        };
         if !url.is_ascii()
             || !url.starts_with("https://")
-            || pin.len() != 8
-            || !pin.bytes().all(|b| b.is_ascii_digit())
+            || !valid_code
             || fingerprint.len() != 64
             || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -123,7 +137,11 @@ impl Invitation {
         Ok(Self {
             qr,
             remember,
-            pin: Zeroizing::new(format!("{} {}", &pin[..4], &pin[4..])),
+            pin: Zeroizing::new(if qr_only {
+                String::new()
+            } else {
+                format!("{} {}", &pin[..4], &pin[4..])
+            }),
             address: Lines::fit(url, &d.font, width, height, false)?,
             digest: Lines::fit(
                 fingerprint,
@@ -137,7 +155,8 @@ impl Invitation {
         })
     }
 
-    fn draw_tile(&self, canvas: &mut Canvas<'_>, p: ShellPalette, pad: usize, y: usize) {
+    fn draw_tile(&self, canvas: &mut Canvas<'_>, d: &Dialog<'_>, pad: usize, y: usize) {
+        let p = d.palette;
         let Some(qr) = &self.qr else {
             // Scanning a loopback address would open the phone's own server.
             let small = self.side < 176;
@@ -154,7 +173,11 @@ impl Invitation {
             canvas.text(
                 x,
                 top - 38,
-                "For Wi-Fi,\nrestart with",
+                if d.title == TERMINAL_TITLE {
+                    "同一 Wi-Fi\n启动时加"
+                } else {
+                    "For Wi-Fi,\nrestart with"
+                },
                 size,
                 p.ink,
                 self.side - 12,
@@ -192,17 +215,22 @@ impl Invitation {
             (self.side + 52, (h - self.side) / 2 - 14, 24)
         };
         let right = w - pad - x;
-        self.draw_tile(canvas, p, pad, y);
+        self.draw_tile(canvas, d, pad, y);
         let url = &self.address;
         let sha = &self.digest;
         let adding = d.title == "Add browser";
+        let terminal = d.title == TERMINAL_TITLE;
         let disabled = adding && attempts == 0;
         if self.compact {
             let offset = self.side.saturating_sub(128) / 2;
             canvas.text(
                 x,
                 41 + offset,
-                if adding {
+                if self.pin.is_empty() {
+                    "用手机扫码配对"
+                } else if terminal {
+                    "临时配对码"
+                } else if adding {
                     "Browser code"
                 } else if self.remember {
                     "One-time PIN"
@@ -213,12 +241,19 @@ impl Invitation {
                 p.muted_ink,
                 right,
             );
-            if disabled {
+            if self.pin.is_empty() {
+                canvas.text(x, 58 + offset, "请勿分享二维码", 14., p.ink, right);
+            } else if disabled {
                 canvas.text(x, 57 + offset, "QR only", 18., p.ink, right);
             } else {
                 canvas.text(x, 57 + offset, &self.pin, 28., p.ink, right);
             }
-            canvas.text(x, 89 + offset, "Verify SHA-256", 13., p.muted_ink, right);
+            let verify = if terminal {
+                "核对 SHA-256"
+            } else {
+                "Verify SHA-256"
+            };
+            canvas.text(x, 89 + offset, verify, 13., p.muted_ink, right);
             canvas.text(x, 105 + offset, &sha.text, sha.size, p.ink, right);
             canvas.text(
                 pad,
@@ -230,7 +265,17 @@ impl Invitation {
             );
         } else {
             let address_y = if url.text.lines().count() <= 2 {
-                let instruction = if adding {
+                let instruction = if self.pin.is_empty() {
+                    "用手机扫码，在常用浏览器中打开"
+                } else if terminal {
+                    if self.qr.is_none() {
+                        "只能在本机浏览器打开"
+                    } else if self.remember {
+                        "扫码配对，记住常用浏览器"
+                    } else {
+                        "手机扫码或打开下方地址"
+                    }
+                } else if adding {
                     "Scan or open this link"
                 } else if self.remember {
                     "Scan with your phone camera"
@@ -248,7 +293,11 @@ impl Invitation {
             canvas.text(
                 x,
                 y + 78,
-                "Verify the certificate · SHA-256",
+                if terminal {
+                    "核对证书指纹 · SHA-256"
+                } else {
+                    "Verify the certificate · SHA-256"
+                },
                 18.,
                 p.muted_ink,
                 right,
@@ -257,7 +306,13 @@ impl Invitation {
             canvas.text(
                 x,
                 y + 164,
-                if disabled {
+                if self.pin.is_empty() {
+                    "配对后请收藏上面的固定地址"
+                } else if terminal && self.remember {
+                    "仅连接一次可用临时配对码"
+                } else if terminal {
+                    "在浏览器中输入配对码"
+                } else if disabled {
                     "Code disabled"
                 } else if adding {
                     "Browser code · Enter on first use"
@@ -270,7 +325,16 @@ impl Invitation {
                 p.muted_ink,
                 right,
             );
-            if disabled {
+            if self.pin.is_empty() {
+                canvas.text(
+                    x,
+                    y + 191,
+                    "请勿分享二维码或使用无痕窗口",
+                    16.,
+                    p.ink,
+                    right,
+                );
+            } else if disabled {
                 canvas.text(x, y + 191, "Scan the QR or start again.", 16., p.ink, right);
             } else {
                 canvas.text(x, y + 191, &self.pin, 46., p.ink, right);
@@ -280,6 +344,15 @@ impl Invitation {
 }
 
 const BUTTON: (usize, usize) = (124, 36);
+
+fn permission_label(terminal: bool, input: bool) -> &'static str {
+    match (terminal, input) {
+        (true, true) => "允许输入",
+        (true, false) => "仅查看",
+        (false, true) => "Control",
+        (false, false) => "View only",
+    }
+}
 
 fn stop_at(w: usize, h: usize, x: i16, y: i16) -> bool {
     (w - BUTTON.0 - 12..w - 12).contains(&(x as usize))
@@ -317,6 +390,16 @@ fn desktop_labels(phase: ShareProgress, permission: &str) -> (&'static str, Stri
     (title, permission.to_owned())
 }
 
+impl Drop for PhoneWindow {
+    fn drop(&mut self) {
+        // Wait for X11 to unmap the invitation before releasing exclusion,
+        // including cancellation or a failed pairing.
+        if self.capture_reservation.is_some() {
+            let _ = self.dialog.surface.dismiss();
+        }
+    }
+}
+
 impl PhoneWindow {
     pub fn new(
         url: &str,
@@ -327,30 +410,55 @@ impl PhoneWindow {
         loopback: bool,
     ) -> RemoteResult<Self> {
         let relayed = relay_id.is_some();
+        let capture_reservation = if matches!(code, PhoneCode::SharedTerminals(_)) {
+            if crate::wayland_session() {
+                return Err("Open the shared terminal invitation on the JWM X11 desktop.".into());
+            }
+            Some(CaptureReservation::acquire()?)
+        } else {
+            None
+        };
+        let qr_only = matches!(code, PhoneCode::SharedTerminals(""));
         let (title, pin) = match code {
             PhoneCode::Temporary(pin) => ("Share with phone", pin),
             PhoneCode::Browser(pin) => ("Add browser", pin),
-            PhoneCode::Terminals(pin) => ("JTerm Remote", pin),
+            PhoneCode::Terminals(pin) | PhoneCode::SharedTerminals(pin) => (TERMINAL_TITLE, pin),
         };
         let mut dialog = Dialog::new(title, Mode::Phone)?;
-        let invitation = Invitation::new(&dialog, url, pin, fingerprint, loopback && !relayed)?;
+        let invitation = Invitation::new(
+            &dialog,
+            url,
+            pin,
+            fingerprint,
+            loopback && !relayed,
+            qr_only,
+        )?;
         dialog.surface.focus_invitation()?;
         Ok(Self {
             dialog,
             invitation: Some(invitation),
             machine: relay_id.map(str::to_owned),
-            network: if relayed {
+            network: if title == TERMINAL_TITLE {
+                if relayed {
+                    "公网中继"
+                } else if loopback {
+                    "仅本机"
+                } else {
+                    "局域网"
+                }
+            } else if relayed {
                 "Relay"
             } else if loopback {
                 "Local only"
             } else {
                 "LAN"
             },
-            permission: if allow_input { "Control" } else { "View only" },
+            permission: permission_label(title == TERMINAL_TITLE, allow_input),
             desktop: None,
             phones: 0,
             pressed: false,
             last: None,
+            capture_reservation,
         })
     }
 
@@ -370,7 +478,7 @@ impl PhoneWindow {
     }
 
     pub fn terminal_standby(id: &str, allow_input: bool) -> RemoteResult<Self> {
-        Self::indicator(id, allow_input, None, "JTerm Remote")
+        Self::indicator(id, allow_input, None, TERMINAL_TITLE)
     }
 
     fn indicator(
@@ -384,12 +492,17 @@ impl PhoneWindow {
             dialog,
             invitation: None,
             machine: Some(id.to_owned()),
-            network: "Relay",
-            permission: if allow_input { "Control" } else { "View only" },
+            network: if title == TERMINAL_TITLE {
+                "公网中继"
+            } else {
+                "Relay"
+            },
+            permission: permission_label(title == TERMINAL_TITLE, allow_input),
             desktop,
             phones: 0,
             pressed: false,
             last: None,
+            capture_reservation: None,
         };
         window.connected()?;
         Ok(window)
@@ -416,7 +529,9 @@ impl PhoneWindow {
         let d = &mut self.dialog;
         d.width = d.width.min(386);
         d.height = 62;
-        d.surface.status_strip((d.width, d.height))
+        d.surface.status_strip((d.width, d.height))?;
+        self.capture_reservation = None;
+        Ok(())
     }
 
     pub fn phone_clients(&mut self, count: usize, control: bool) {
@@ -522,10 +637,22 @@ impl PhoneWindow {
             );
             canvas.text(left, top + 2, &mode, detail, p.muted_ink, w - left - pad);
             invitation.draw(&mut canvas, d, attempts);
-            let unit = if attempts == 1 { "attempt" } else { "attempts" };
-            let mut status = format!("{}:{:02} left · {attempts} {unit}", time / 60, time % 60);
+            let terminal = d.title == TERMINAL_TITLE;
+            let mut status = if terminal {
+                format!("剩余 {}:{:02}", time / 60, time % 60)
+            } else {
+                format!("{}:{:02} left", time / 60, time % 60)
+            };
+            if terminal && !invitation.pin.is_empty() {
+                status.push_str(&format!(" · 可尝试 {attempts} 次"));
+            } else if !invitation.pin.is_empty() {
+                let unit = if attempts == 1 { "attempt" } else { "attempts" };
+                status.push_str(&format!(" · {attempts} {unit}"));
+            }
             if !compact {
                 status.push_str(match (invitation.remember, w) {
+                    (true, _) if invitation.pin.is_empty() => "   ·   扫码成功后自动关闭",
+                    (_, _) if terminal => "   ·   本次共享随窗口关闭而停止",
                     (true, 720..) if d.title == "Add browser" => {
                         "   ·   Keep both private · Sharing paused"
                     }
@@ -560,10 +687,10 @@ impl PhoneWindow {
                         self.machine.as_deref().unwrap_or_default()
                     ),
                 )
-            } else if d.title == "JTerm Remote" {
+            } else if d.title == TERMINAL_TITLE {
                 if time == 0 {
                     (
-                        "JTerm · Waiting for phone",
+                        "五终端 · 等待手机",
                         format!(
                             "{} · {}",
                             self.permission,
@@ -571,7 +698,7 @@ impl PhoneWindow {
                         ),
                     )
                 } else {
-                    ("JTerm · Phone connected", format!("{mode} · {time} min"))
+                    ("五终端 · 手机已连接", format!("{mode} · 剩余 {time} 分钟"))
                 }
             } else if time == 0 {
                 let status = match self.machine.as_deref() {
@@ -599,7 +726,11 @@ impl PhoneWindow {
         let (bw, bh) = BUTTON;
         let (x, y) = (w - bw - 12, h - bh - 12);
         canvas.rect(x, y, bw, bh, Canvas::wash(style.top, style.wash));
-        let action = if self.dialog.title == "Add browser" {
+        let action = if self.invitation.as_ref().is_some_and(|i| i.pin.is_empty()) {
+            "取消配对"
+        } else if self.dialog.title == TERMINAL_TITLE {
+            "停止共享"
+        } else if self.dialog.title == "Add browser" {
             "Cancel"
         } else if self.dialog.title == "Automatic phone access" {
             "Turn off"

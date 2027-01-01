@@ -1,7 +1,7 @@
 //! Start a foreground share or manage a paired phone's login service.
 //! Never open a listener or register while editing permissions.
 use super::device::{Browser, SavedPhone};
-use super::{DEFAULT_PORT, PhoneArgs, RelayArgs, access, lan_addresses, public_host};
+use super::{DEFAULT_PORT, PhoneArgs, RelayArgs, access, lan_interfaces, public_host};
 use crate::picker_ui;
 use jwm::remote::RemoteResult;
 use jwm::remote::relay::RelayTarget;
@@ -400,26 +400,38 @@ fn confirm_share(args: PhoneArgs, saved: Option<&SavedPhone>) -> RemoteResult<()
 }
 
 fn wifi_dialog() -> RemoteResult<Option<PhoneArgs>> {
-    let addresses = lan_addresses()?;
-    let ip = match addresses.as_slice() {
-        [] => {
-            return Err(
-                "Connect this computer to a private network or choose Internet relay.".into(),
-            );
-        }
-        [ip] => *ip,
+    Ok(wifi_address("Computer address", &picker_ui::DEFAULT_LABELS)?.map(wifi_args))
+}
+
+// Pick before opening any listener. Never interpret text typed into the
+// filter as an address, and never fall back to another IP on cancellation.
+pub(super) fn wifi_address(
+    title: &str,
+    labels: &'static picker_ui::DialogLabels,
+) -> RemoteResult<Option<Ipv4Addr>> {
+    let interfaces = lan_interfaces()?;
+    match interfaces.as_slice() {
+        [] => Err("Connect this computer to a private network or choose Internet relay.".into()),
+        [(ip, _)] => Ok(Some(*ip)),
         _ => {
-            let rows = addresses
+            let rows = interfaces
                 .iter()
-                .map(ToString::to_string)
+                .map(|(ip, name)| {
+                    if name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.@".contains(&c))
+                    {
+                        format!("{ip}  |  {name}")
+                    } else {
+                        ip.to_string()
+                    }
+                })
                 .collect::<Vec<_>>();
-            let Some(index) = picker_ui::choose("Computer address", &rows)? else {
-                return Ok(None);
-            };
-            addresses[index]
+            Ok(labels
+                .choose(title, &rows)?
+                .map(|index| interfaces[index].0))
         }
-    };
-    Ok(Some(wifi_args(ip)))
+    }
 }
 
 fn wifi_args(ip: Ipv4Addr) -> PhoneArgs {

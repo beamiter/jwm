@@ -17,6 +17,7 @@ import zipfile
 def check_guides(folder):
     instructions = folder / 'README.zh-CN.md'
     assert '[加入新电脑和换机](docs/remote-onboarding.zh-CN.md)' in instructions.read_text()
+    assert '[手机操作五终端](docs/terminal-remote.zh-CN.md)' in instructions.read_text()
     for guide in (instructions, *(folder / 'docs').glob('*.md')):
         links = re.findall(r'\]\(([^()\s]+)\)|src="([^"]+)"', guide.read_text())
         for md, html in links:
@@ -52,6 +53,8 @@ def run(binary, work):
         assert filecmp.cmp(work / role / 'jwm-remote', executable, shallow=False)
     assert (work / 'relay/install-remote-relay.sh').is_file()
     assert (work / 'relay/jwm-remote-relay.service').is_file()
+    assert not (work / 'relay/jterm-phone').exists()
+    assert not (work / 'relay/jterm-phone.desktop').exists()
 
     def install(success=True):
         result = subprocess.run([sys.executable, '-I', work / 'desktop/install-remote-desktop.py'],
@@ -61,20 +64,32 @@ def run(binary, work):
     home = Path(env['HOME'])
     installed = home / '.local/bin/jwm-remote'
     entry = work / 'data/applications/jwm-remote.desktop'
+    phone = entry.with_name('jterm-phone.desktop')
+    wizard = installed.with_name('jterm-phone')
     install()
     assert filecmp.cmp(installed, executable, shallow=False)
     assert stat.S_IMODE(installed.stat().st_mode) == 0o755
     assert f'Exec="{installed}" --notify pick' in entry.read_text()
+    assert f'Exec="{installed}" --notify terminal access manage' in phone.read_text()
+    assert stat.S_IMODE(wizard.stat().st_mode) == 0o755
+    usage = subprocess.check_output([wizard, 'access', '--help'], env=env, text=True, timeout=10)
+    assert 'manage' in usage and 'check' in usage
+    for command in ('check', 'pause', 'resume', 'status'):
+        usage = subprocess.check_output([wizard, command, '--help'], env=env, text=True, timeout=10)
+        assert 'access ' + ('disable' if command == 'pause' else command) in usage
     if shutil.which('desktop-file-validate'):
-        subprocess.run(['desktop-file-validate', entry], check=True, env=env, timeout=10)
+        subprocess.run(['desktop-file-validate', entry, phone], check=True, env=env, timeout=10)
     inode = installed.stat().st_ino
     install()
     assert installed.stat().st_ino == inode
     assert not list((work / 'state/jwm').glob('remote-backup-*'))
     entry.write_text('# custom launcher')
+    phone.write_text('# custom terminal menu')
+    wizard.write_text('# personal script')
     installed.write_bytes(b'old build')
     install()
     assert entry.read_text() == '# custom launcher'
+    assert phone.read_text() == '# custom terminal menu' and wizard.read_text() == '# personal script'
     backup, = (work / 'state/jwm').glob('remote-backup-*/jwm-remote')
     assert backup.read_bytes() == b'old build'
     assert not (home / '.config').exists()
@@ -95,16 +110,20 @@ def run(binary, work):
         env['HOME'] = str(home)
         helper = work / 'desktop/jwm-remote'
         helper.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "jwm-remote test"; '
+                          'elif [ "$*" = "terminal access --help" ]; then echo manage; '
                           'else printf "%s|" "$@" > "$HOME/args"; fi\n')
         install()
         entry = home / '.local/share/applications/jwm-remote.desktop'
-        subprocess.run(['gio', 'launch', entry], env=env, cwd=work, check=True, timeout=10)
-        for _ in range(100):
-            if (home / 'args').exists() and (home / 'args').read_text() == '--notify|pick|':
-                break
-            time.sleep(.02)
-        else:
-            raise AssertionError('The desktop launcher did not start the installed helper')
+        for launcher, expected in [(entry, '--notify|pick|'),
+                                   (entry.with_name('jterm-phone.desktop'), '--notify|terminal|access|manage|')]:
+            (home / 'args').unlink(missing_ok=True)
+            subprocess.run(['gio', 'launch', launcher], env=env, cwd=work, check=True, timeout=10)
+            for _ in range(100):
+                if (home / 'args').exists() and (home / 'args').read_text() == expected:
+                    break
+                time.sleep(.02)
+            else:
+                raise AssertionError('The desktop launcher did not start the installed helper')
     print('Package contents, offline guides, checksums, launcher, backups and failure handling passed.')
 
 

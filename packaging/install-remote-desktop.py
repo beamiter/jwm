@@ -15,7 +15,7 @@ def location(name, default):
     return path if path.is_absolute() else Path.home() / default
 
 
-def launcher_text(template, binary):
+def launcher_text(template, binary, command='pick'):
     # A desktop entry has its own quoting rules. Exec is not a shell command.
     path = str(binary)
     if any(ord(c) < 32 for c in path):
@@ -30,9 +30,23 @@ def launcher_text(template, binary):
         if line.startswith('TryExec='):
             continue
         if line.startswith('Exec='):
-            line = f'Exec={prefix}"{quoted}" --notify pick'
+            line = f'Exec={prefix}"{quoted}" --notify {command}'
         lines.append(line)
     return '\n'.join(lines) + '\n'
+
+
+def add_launcher(path, data, mode):
+    # Keep custom launchers, including locally selected command options.
+    # Publish a complete file and do not follow a pre-existing symlink.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as work:
+        staged = Path(work) / path.name
+        staged.write_bytes(data)
+        staged.chmod(mode)
+        try:
+            os.link(staged, path)
+        except FileExistsError:
+            print(f'Existing launcher preserved at {path}')
 
 
 def install(source):
@@ -54,6 +68,15 @@ def install(source):
         if not version.startswith('jwm-remote '):
             raise SystemExit('Expected the JWM Remote desktop helper.')
         print(version)
+        # Older binaries can still be packaged. Offer the extra entry only
+        # with a helper that supports the native terminal access manager.
+        access = subprocess.run([staged, 'terminal', 'access', '--help'], timeout=10,
+                                capture_output=True, text=True)
+        launchers = [(entry, text.encode(), 0o644)]
+        if access.returncode == 0 and 'manage' in access.stdout:
+            phone = launcher_text(source / 'jterm-phone.desktop', binary, 'terminal access manage')
+            launchers += [(entry.with_name('jterm-phone.desktop'), phone.encode(), 0o644),
+                          (binary.with_name('jterm-phone'), (source / 'jterm-phone').read_bytes(), 0o755)]
         unchanged = os.access(binary, os.X_OK) and filecmp.cmp(staged, binary, shallow=False)
         if not unchanged and binary.exists():
             state = location('XDG_STATE_HOME', '.local/state') / 'jwm'
@@ -64,13 +87,10 @@ def install(source):
         if not unchanged:
             os.replace(staged, binary)
     print(f'Installed {binary}')
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        # Keep custom launchers, including locally selected command options.
-        with entry.open('x', encoding='utf-8') as output:
-            output.write(text)
-    except FileExistsError:
-        print(f'Existing launcher preserved at {entry}')
+    for path, data, mode in launchers:
+        add_launcher(path, data, mode)
+    if len(launchers) > 1:
+        print('Open 五终端手机远控 to review permissions and pair a terminal browser.')
     print('Close and reopen any existing Remote Control panel to use this version.')
     print(f'Open Remote Control or run {shlex.quote(str(binary))} pick. Sharing settings are unchanged.')
 

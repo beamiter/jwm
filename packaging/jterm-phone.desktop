@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=五终端手机远控
+GenericName=JTerm Remote
+Comment=管理手机的终端配对、输入权限和锁屏访问
+Exec=jwm-remote --notify terminal access manage
+TryExec=jwm-remote
+Terminal=false
+Icon=utilities-terminal
+Categories=Network;RemoteAccess;
+Keywords=JWM;JTerm;remote;terminal;phone;QR;Anvil;Forge;Ember;Frost;Aether;远控;手机;扫码;中继;终端;
+StartupNotify=false

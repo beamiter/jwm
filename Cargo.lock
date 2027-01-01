@@ -2814,6 +2814,7 @@ dependencies = [
  "egl",
  "eva-character-atlas",
  "ffmpeg-next",
+ "flate2",
  "gbm",
  "glob",
  "glow",

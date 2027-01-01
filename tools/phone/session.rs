@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-const PAIR_WINDOW: Duration = Duration::from_secs(120);
+pub(super) const PAIR_WINDOW: Duration = Duration::from_secs(120);
 pub(super) const SESSION_LIMIT: Duration = Duration::from_secs(30 * 60);
 pub(super) const IDLE: Duration = Duration::from_secs(90);
 const INPUT_LEASE: Duration = Duration::from_secs(4);
@@ -580,7 +580,11 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn handle(&mut self, request: Request) -> RemoteResult<Reply> {
+    pub(super) fn handle(
+        &mut self,
+        request: Request,
+        terminal_available: impl FnOnce() -> bool,
+    ) -> RemoteResult<Reply> {
         let now = Instant::now();
         if request.path == "/lock-keys" {
             drop(Zeroizing::new(request.body));
@@ -684,7 +688,7 @@ impl Session {
                 (None, true) => self.temporary_permissions,
             };
             let permissions = self.desktop.approved_permissions(permissions);
-            let info = serde_json::json!({
+            let mut info = serde_json::json!({
                 "token": token, "browser_id": browser, "allow_input": control, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
                 "remembered": self.device.as_ref().map(|d| d.name.as_str()),
@@ -700,6 +704,11 @@ impl Session {
                 "services": permissions.advertised(),
                 "layout": layout,
             });
+            // Only advertise an active sibling app to an authenticated
+            // desktop browser. It needs its own pairing and session token.
+            if browser.is_some() && terminal_available() {
+                info["terminal_available"] = true.into();
+            }
             self.clients.push(Client {
                 browser,
                 grant,
@@ -805,6 +814,7 @@ impl Session {
                 check_layout: sub.check_layout,
                 body,
                 keep_alive: false,
+                accept_gzip: false,
             },
             now,
         )

@@ -10,7 +10,9 @@
   <img src="images/remote-phone-zoom.png" width="230" alt="切换到第一块屏幕后，触控板准星、拖动按钮、双击和 Shift 组合键">
 </p>
 
-只想在多台电脑上查看和操作 Anvil、Forge、Ember、Frost、Aether 的终端标签时，请用[五终端手机遥控](terminal-remote.zh-CN.md)。它有独立的 HTTPS 入口和配对权限。
+要从手机查看或操作 Anvil、Forge、Ember、Frost、Aether 的终端标签，请用[五终端手机远控](terminal-remote.zh-CN.md)。手机桌面已启用公网自动连接时，五终端可以共用中继和端口。两者各有自己的配对和权限。
+
+首次使用时先断开手机上的远程桌面。在电脑运行 `jterm-phone manage`，选择所需的输入和锁屏权限，用常用手机浏览器扫描新二维码。成功后收藏以 `/terminal/connect` 结尾的页面。桌面书签仍以 `/connect` 结尾。两项服务都开启时，手机桌面的 **连接与工具 → 设备 → 打开五终端** 也能打开终端页面。如果已允许锁屏访问，锁屏时请用终端书签直接打开，电脑桌面保持锁定。
 
 ## 在 iPhone 或 iPad 上使用原生客户端
 

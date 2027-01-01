@@ -11,9 +11,11 @@ pub(crate) mod lock;
 mod lock_keyboard;
 mod media;
 mod permissions;
+mod pinned;
 mod services;
 mod session;
 mod setup;
+mod shared;
 mod shortcuts;
 pub(crate) mod terminal;
 mod transport;
@@ -104,25 +106,45 @@ fn address(args: &PhoneArgs) -> RemoteResult<SocketAddrV4> {
     if !args.allow_lan {
         return Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, DEFAULT_PORT));
     }
-    let private = lan_addresses()?;
-    match private.as_slice() {
+    choose_lan(&lan_addresses()?)
+}
+
+fn choose_lan(private: &[Ipv4Addr]) -> RemoteResult<SocketAddrV4> {
+    match private {
         [ip] => Ok(SocketAddrV4::new(*ip, DEFAULT_PORT)),
         [] => Err("no active private IPv4 interface for phone sharing".into()),
-        _ => Err(format!(
-            "choose the phone's network with --listen IP:{DEFAULT_PORT} from {private:?}"
-        )
-        .into()),
+        _ => {
+            let choices = private
+                .iter()
+                .map(|ip| format!("--listen {ip}:{DEFAULT_PORT}"))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            Err(format!("choose the phone's network with {choices}").into())
+        }
     }
 }
 
+// Administrative UP alone also includes disconnected Ethernet ports and
+// empty container bridges. A listener there cannot reach a phone on Wi-Fi.
+fn lan_candidate(flags: InterfaceFlags, ip: Ipv4Addr) -> bool {
+    flags.contains(InterfaceFlags::IFF_UP | InterfaceFlags::IFF_RUNNING)
+        && !flags.contains(InterfaceFlags::IFF_LOOPBACK)
+        && ip.is_private()
+}
+
 fn lan_addresses() -> RemoteResult<Vec<Ipv4Addr>> {
+    Ok(lan_interfaces()?.into_iter().map(|(ip, _)| ip).collect())
+}
+
+fn lan_interfaces() -> RemoteResult<Vec<(Ipv4Addr, String)>> {
     let mut private: Vec<_> = nix::ifaddrs::getifaddrs()?
-        .filter(|iface| iface.flags.contains(InterfaceFlags::IFF_UP))
-        .filter_map(|iface| Some(iface.address?.as_sockaddr_in()?.ip()))
-        .filter(Ipv4Addr::is_private)
+        .filter_map(|iface| {
+            let ip = iface.address?.as_sockaddr_in()?.ip();
+            lan_candidate(iface.flags, ip).then_some((ip, iface.interface_name))
+        })
         .collect();
     private.sort_unstable();
-    private.dedup();
+    private.dedup_by_key(|item| item.0);
     Ok(private)
 }
 
@@ -251,7 +273,14 @@ enum Start {
     Manual,
     Reopen,
     AddBrowser,
-    Automatic(access::Access, lock::LockGuard, bool),
+    Automatic(access::Access, lock::LockGuard, ServiceMode),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServiceMode {
+    Desktop,
+    LockedKeyboard,
+    LockedTerminals,
 }
 
 fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
@@ -272,16 +301,17 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
     }
     let manual = matches!(start, Start::Manual);
     let adding = matches!(start, Start::AddBrowser);
-    let (access, mut guard, locked) = match start {
-        Start::Automatic(grant, guard, locked) => (Some(grant), guard, locked),
-        _ => (None, lock::LockGuard::detect()?, false),
+    let (access, mut guard, mode) = match start {
+        Start::Automatic(grant, guard, mode) => (Some(grant), guard, mode),
+        _ => (None, lock::LockGuard::detect()?, ServiceMode::Desktop),
     };
+    let locked = mode != ServiceMode::Desktop;
     let automatic = access.is_some();
     let mut desktop = session::Desktop::new(args.monitor.clone(), args.allow_input);
     if wayland {
         desktop.native_services(args.permissions.clipboard, args.permissions.audio);
     }
-    if !automatic && !(wayland && args.remember) {
+    if !(automatic || wayland && args.remember) {
         desktop.acquire()?;
     }
     let mut device = None;
@@ -355,7 +385,38 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
             addr.ip().is_loopback(),
         )
     };
-    if locked {
+    let shared = device
+        .as_ref()
+        .and_then(|phone| phone.access.as_ref())
+        .and_then(|grant| {
+            // Never interrupt an existing desktop or its keyboard if a local
+            // readiness marker is unavailable.
+            match shared::Frontend::open(grant, &authority, &fingerprint, locked) {
+                Ok(frontend) => Some(frontend),
+                Err(_) => {
+                    eprintln!("JWM phone terminal sharing is unavailable on this route.");
+                    None
+                }
+            }
+        });
+    if mode == ServiceMode::LockedTerminals {
+        let owner = shared::Locked::new(
+            guard,
+            device.ok_or("Missing automatic phone route")?,
+            shared
+                .as_ref()
+                .ok_or("Locked terminal sharing unavailable")?,
+        )?;
+        access::status("Locked · Waiting for paired terminal browser");
+        return transport::serve(
+            incoming,
+            config,
+            &authority,
+            transport::Handler::LockedTerminals(Box::new(owner)),
+            shared,
+        );
+    }
+    if mode == ServiceMode::LockedKeyboard {
         let keyboard =
             lock_keyboard::Keyboard::new(device.ok_or("Missing paired lock keyboard")?, guard)?;
         access::status("Locked · Waiting for paired phone keyboard");
@@ -364,6 +425,7 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
             config,
             &authority,
             transport::Handler::Locked(Box::new(keyboard)),
+            shared,
         );
     }
     // Capture setup or relay registration may have taken several round trips.
@@ -384,6 +446,7 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
             config,
             &authority,
             transport::Handler::Desktop(Box::new(session)),
+            shared,
         );
     }
     let url = if args.remember {
@@ -422,6 +485,7 @@ fn run_share(args: PhoneArgs, start: Start) -> RemoteResult<()> {
         config,
         &authority,
         transport::Handler::Desktop(Box::new(session)),
+        None,
     )
 }
 
@@ -475,6 +539,24 @@ fn announce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_ignores_a_disconnected_bridge_but_never_guesses_between_active_lans() {
+        let admin = InterfaceFlags::IFF_UP;
+        let active = admin | InterfaceFlags::IFF_RUNNING;
+        let bridge = Ipv4Addr::new(172, 17, 0, 1);
+        let home = Ipv4Addr::new(192, 168, 42, 10);
+        assert!(!lan_candidate(admin, bridge));
+        assert!(!lan_candidate(InterfaceFlags::IFF_RUNNING, home));
+        assert!(!lan_candidate(active | InterfaceFlags::IFF_LOOPBACK, home));
+        assert!(!lan_candidate(active, Ipv4Addr::new(203, 0, 113, 1)));
+        assert!(lan_candidate(active, home));
+        assert_eq!(choose_lan(&[home]).unwrap(), SocketAddrV4::new(home, 48222));
+        assert!(choose_lan(&[]).is_err());
+        let message = choose_lan(&[bridge, home]).unwrap_err().to_string();
+        assert!(message.contains("--listen 172.17.0.1:48222"));
+        assert!(message.contains("--listen 192.168.42.10:48222"));
+    }
 
     #[test]
     fn phone_only_shares_an_explicit_private_address_after_opt_in() {

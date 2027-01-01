@@ -116,7 +116,7 @@ remote-x11 = [
     "dep:rayon", "dep:x11rb", "x11rb/image", "dep:sha2", "dep:chacha20poly1305",
     "dep:argon2", "dep:snow", "dep:zeroize", "xbar_core/x11-connection",
     "nix/net", "dep:httparse", "dep:rustls", "dep:rcgen", "dep:ring", "dep:qrcode", "dep:subtle",
-    "dep:openh264", "dep:jwm_remote_pixels",
+    "dep:openh264", "dep:jwm_remote_pixels", "dep:flate2",
 ]
 # Optional private-network WebRTC data channel. HTTPS relay stays available.
 remote-direct = ["remote-x11", "dep:str0m"]
@@ -257,6 +257,7 @@ jpeg-encoder = { version = "0.7.1", features = ["simd"], optional = true }
 rayon = { version = "1.12", optional = true }
 # Browser-based local phone sessions use HTTPS and an ephemeral certificate.
 httparse = { version = "1.10", optional = true }
+flate2 = { version = "1.1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
 ring = { version = "0.17", optional = true }
 rcgen = { version = "0.14", default-features = false, features = ["ring"], optional = true }

@@ -1,9 +1,10 @@
 //! Terminal-only phone sharing. Keep broker sockets, host keys, remembered
 //! browsers and the HTTP allowlist separate from the desktop service.
+mod access;
 mod broker;
 mod gateway;
 
-use super::{Incoming, PhoneArgs, device, transport};
+use super::{Incoming, PhoneArgs, device, shared, transport};
 use crate::RelayArgs;
 use crate::picker_ui::{PhoneCode, PhoneWindow};
 use broker::{Directory, Local};
@@ -38,6 +39,11 @@ const APPS: [App; 5] = [App::Anvil, App::Forge, App::Ember, App::Frost, App::Aet
 pub(crate) enum Action {
     /// Serve one HTTPS page for local apps and/or invited machines.
     Serve(Serve),
+    /// Pair and manage always-on terminals on the existing JWM phone route.
+    Access {
+        #[command(subcommand)]
+        action: access::Action,
+    },
     /// Create a private invitation on the gateway, one per remote machine.
     Invite {
         #[command(flatten)]
@@ -87,6 +93,7 @@ fn apps(value: &str) -> Result<Selection, String> {
 
 #[derive(Debug, Args)]
 #[command(
+    group(clap::ArgGroup::new("remote_phone").args(["relay", "via_phone"])),
     after_help = "On Wi-Fi: jwm-remote terminal serve --apps all --allow-lan --allow-input\nVia JWM: jwm-remote terminal serve --relay phone@relay.example.org:48221 --peer office --apps all --remember --allow-input\nOnly the chosen live PTYs are shared. Input can run commands as their owner. Ctrl+C stops sharing."
 )]
 pub(crate) struct Serve {
@@ -112,11 +119,21 @@ pub(crate) struct Serve {
     allow_lan: bool,
     #[command(flatten)]
     relay: RelayArgs,
+    /// Share the existing JWM phone-access port at /terminal/connect. Separate pairing.
+    #[arg(long, requires = "apps", conflicts_with_all = [
+        "listen", "allow_lan", "view_peer", "peer", "public_host", "relay_key_file", "cert", "tls_key"
+    ])]
+    via_phone: bool,
+    /// Allow the paired terminal browser to use PTYs while JWM is locked.
+    #[arg(long, requires_all = ["via_phone", "remember"], conflicts_with_all = [
+        "relay", "listen", "allow_lan", "view_peer", "peer", "public_host", "relay_key_file", "cert", "tls_key"
+    ])]
+    allow_locked: bool,
     /// Public DNS name or IPv4 for the relay URL and certificate.
     #[arg(long, requires = "relay", value_parser = super::public_host)]
     public_host: Option<String>,
     /// Remember a browser after QR pairing for this exact route and scope.
-    #[arg(long, requires = "relay")]
+    #[arg(long, requires = "remote_phone")]
     remember: bool,
     /// Permit PTY input. Read-only unless every participant opts in.
     #[arg(long)]
@@ -211,9 +228,69 @@ fn invite(relay: RelayArgs, output: PathBuf) -> RemoteResult<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+enum ShareConflict {
+    Application(App),
+    Address(SocketAddrV4),
+}
+
+impl std::fmt::Display for ShareConflict {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Application(app) => write!(
+                out,
+                "{} is already shared in this session. Check 'jwm-remote terminal access status' or close the previous temporary share.",
+                app.name(),
+            ),
+            Self::Address(addr) => write!(
+                out,
+                "{addr} is already in use. Check the previous sharing window or select another port with --listen {}:0.",
+                addr.ip(),
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShareConflict {}
+
+impl ShareConflict {
+    fn explain(&self) -> RemoteResult<()> {
+        let guide = &crate::picker_ui::ZH_CN;
+        match self {
+            Self::Application(app) => guide.notice(
+                "已有终端共享",
+                &format!(
+                    "{} 已在共享，原连接保持不变。\n如果开通了公网远控，请在已配对的手机上打开五终端书签。\n运行 jterm-phone status 可查看状态和地址。\n如需切换，请先暂停公网远控或关闭之前的临时共享窗口。",
+                    app.name(),
+                ),
+            ),
+            Self::Address(addr) => guide.notice(
+                "共享端口已被占用",
+                &format!(
+                    "{addr} 正在使用中。\n请检查之前打开的共享窗口。若是其他程序占用端口，可用下方参数自动选择空闲端口。\n\n--listen {}:0",
+                    addr.ip(),
+                ),
+            ),
+        }
+    }
+}
+
 pub(crate) fn run(action: Action) -> RemoteResult<()> {
     match action {
-        Action::Serve(args) => serve(args),
+        Action::Serve(args) => {
+            let gui = args.gui;
+            let result = serve(args);
+            // Drop this attempt's sockets and reservations before waiting for
+            // the user. Preserve the original CLI error if no display is up.
+            if gui
+                && let Err(error) = &result
+                && let Some(conflict) = error.downcast_ref::<ShareConflict>()
+            {
+                let _ = conflict.explain();
+            }
+            result
+        }
+        Action::Access { action } => access::run(action),
         Action::Invite { relay, output } => invite(relay, output),
         Action::Forget { relay } => {
             let target = relay.resolve(relay_setup::current_remote_dir)?;
@@ -278,6 +355,11 @@ fn peer_key(dir: &Path, id: &str) -> RemoteResult<Zeroizing<Vec<u8>>> {
     })?))
 }
 
+enum Entry {
+    Own(Incoming, Arc<rustls::ServerConfig>),
+    Shared(Box<shared::Route>),
+}
+
 fn serve(args: Serve) -> RemoteResult<()> {
     let Serve {
         name,
@@ -287,6 +369,8 @@ fn serve(args: Serve) -> RemoteResult<()> {
         listen,
         allow_lan,
         relay,
+        via_phone,
+        allow_locked,
         public_host,
         remember,
         allow_input,
@@ -316,7 +400,21 @@ fn serve(args: Serve) -> RemoteResult<()> {
     };
     let mut device = None;
     let mut routes = BTreeMap::new();
-    let (incoming, config, fingerprint, authority) = if args.relay.relay.is_some() {
+    let (entry, fingerprint, authority) = if via_phone {
+        let route = access::ready_route()?;
+        if remember {
+            let profile =
+                access::Profile::new(name.clone(), selected.clone(), allow_input, allow_locked)?;
+            device = Some(profile.device(&route)?);
+        }
+        let fingerprint = route.fingerprint.clone();
+        let authority = route.authority.clone();
+        (
+            Entry::Shared(Box::new(route.reserve()?)),
+            fingerprint,
+            authority,
+        )
+    } else if args.relay.relay.is_some() {
         let (target, key_file) = endpoint(&args.relay)?;
         let host = match &args.public_host {
             Some(host) => host.clone(),
@@ -359,13 +457,23 @@ fn serve(args: Serve) -> RemoteResult<()> {
             )?);
         }
         (
-            Incoming::Relay(Box::new(relay)),
-            config,
+            Entry::Own(Incoming::Relay(Box::new(relay)), config),
             fingerprint,
             authority,
         )
     } else {
-        let addr = super::address(&args)?;
+        let addr = if gui && args.allow_lan && args.listen.is_none() {
+            let Some(ip) = super::setup::wifi_address(
+                "选择与手机同一网络的电脑地址",
+                &crate::picker_ui::ZH_CN,
+            )?
+            else {
+                return Ok(());
+            };
+            SocketAddrV4::new(ip, super::DEFAULT_PORT)
+        } else {
+            super::address(&args)?
+        };
         if let Some(peer) = view_peer {
             if !addr.ip().is_loopback() {
                 return Err("--view-peer requires a loopback address".into());
@@ -381,9 +489,18 @@ fn serve(args: Serve) -> RemoteResult<()> {
         }
         let host = addr.ip().to_string();
         let (config, fingerprint) = super::server_config(&args, &host, None)?;
-        let listener = TcpListener::bind(addr)?;
+        let listener = match TcpListener::bind(addr) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                return Err(ShareConflict::Address(addr).into());
+            }
+            result => result?,
+        };
         let authority = super::authority(&host, listener.local_addr()?.port());
-        (Incoming::Local(listener), config, fingerprint, authority)
+        (
+            Entry::Own(Incoming::Local(listener), config),
+            fingerprint,
+            authority,
+        )
     };
     let stop = Arc::new(AtomicBool::new(false));
     let local = Local::serve(&selected, allow_input, stop.clone())?;
@@ -397,7 +514,11 @@ fn serve(args: Serve) -> RemoteResult<()> {
         machines.insert(id, remote);
     }
     let pin = format!("{:08}", rand::random_range(0..100_000_000u32));
-    let address = format!("https://{authority}/connect");
+    let address = if via_phone {
+        access::bookmark(&authority)
+    } else {
+        format!("https://{authority}/connect")
+    };
     eprintln!(
         "JTerm • {} • {} • Ctrl+C to stop",
         machines.keys().cloned().collect::<Vec<_>>().join(", "),
@@ -407,8 +528,18 @@ fn serve(args: Serve) -> RemoteResult<()> {
     if !gui {
         eprintln!("{address}\nCertificate SHA-256: {fingerprint}");
     }
-    let relay_id = args.relay.relay.as_ref().map(|route| route.id());
-    if device.as_ref().is_some_and(device::Device::trusted) {
+    let relay_id = match &entry {
+        Entry::Shared(route) => Some(route.target.id()),
+        Entry::Own(..) => args.relay.relay.as_ref().map(|route| route.id()),
+    };
+    let trusted = device.as_ref().is_some_and(device::Device::trusted);
+    // The desktop relay can stay online for a separately authorized lock
+    // keyboard. Presence of that route alone cannot authorize an invitation
+    // or a new window on the lock screen.
+    if via_phone && (gui || !trusted) {
+        super::lock::LockGuard::require_jwm()?;
+    }
+    if trusted {
         eprintln!("Waiting for the paired browser.");
         if gui {
             window = Some(PhoneWindow::terminal_standby(
@@ -422,13 +553,19 @@ fn serve(args: Serve) -> RemoteResult<()> {
             None => address,
         });
         if gui {
-            let loopback = match &incoming {
-                Incoming::Local(listener) => listener.local_addr()?.ip().is_loopback(),
-                Incoming::Relay(_) => false,
+            let loopback = match &entry {
+                Entry::Own(Incoming::Local(listener), _) => {
+                    listener.local_addr()?.ip().is_loopback()
+                }
+                _ => false,
             };
             window = Some(PhoneWindow::new(
                 &url,
-                PhoneCode::Terminals(&pin),
+                if via_phone {
+                    PhoneCode::SharedTerminals(&pin)
+                } else {
+                    PhoneCode::Terminals(&pin)
+                },
                 &fingerprint,
                 allow_input,
                 relay_id,
@@ -442,6 +579,11 @@ fn serve(args: Serve) -> RemoteResult<()> {
             eprintln!(
                 "Private 2-minute invitation written to {}. Remove it after pairing.",
                 path.display()
+            );
+        } else if via_phone {
+            return Err(
+                "first pairing through JWM requires --gui or --pair-file PATH to keep the invitation out of terminal history"
+                    .into(),
             );
         } else if io::stderr().is_terminal() {
             let qr = QrCode::new(url.as_bytes())?.render::<Dense1x2>().build();
@@ -461,7 +603,13 @@ fn serve(args: Serve) -> RemoteResult<()> {
     }
     let mut gateway = Gateway::new(pin, device, machines, allow_input);
     gateway.window = window;
-    transport::serve_terminals(incoming, config, &authority, gateway, &stop)
+    gateway.relayed = relay_id.is_some();
+    match entry {
+        Entry::Own(incoming, config) => {
+            transport::serve_terminals(incoming, config, &authority, gateway, &stop)
+        }
+        Entry::Shared(route) => route.serve(gateway, &stop, allow_locked),
+    }
 }
 
 pub(super) fn asset(path: &str) -> (u16, &'static str, &'static [u8]) {

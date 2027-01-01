@@ -5,6 +5,7 @@ use super::{
     media::{Subscription, Video, segments},
     services::Services,
     session::{Reply, Session},
+    shared::Frontend,
 };
 use jwm::remote::{RemoteResult, audio, relay::PhoneRelay};
 use nix::poll::{PollFd, PollFlags, poll};
@@ -32,10 +33,10 @@ pub(super) fn exit_requested() -> bool {
     EXIT_REQUESTED.load(Ordering::Acquire)
 }
 
-struct ShareSignals;
+pub(super) struct ShareSignals;
 
 impl ShareSignals {
-    fn install() -> io::Result<Self> {
+    pub(super) fn install() -> io::Result<Self> {
         static INSTALLED: OnceLock<io::Result<()>> = OnceLock::new();
         let result = INSTALLED.get_or_init(|| {
             for signal in [SIGINT, SIGTERM, SIGHUP] {
@@ -139,19 +140,29 @@ impl Incoming {
 pub(super) enum Handler {
     Desktop(Box<Session>),
     Locked(Box<super::lock_keyboard::Keyboard>),
+    LockedTerminals(Box<super::shared::Locked>),
     Terminals(Box<super::terminal::Gateway>),
 }
 
 impl Handler {
-    fn active(&mut self) -> RemoteResult<bool> {
+    fn active(&mut self, shared: Option<&Frontend>) -> RemoteResult<bool> {
+        if let Some(frontend) = shared {
+            frontend.poll();
+        }
         match self {
             Self::Desktop(session) => session.active(),
             Self::Locked(keyboard) => keyboard.active(),
+            Self::LockedTerminals(owner) => owner.active(shared.ok_or("Missing terminal route")?),
             Self::Terminals(gateway) => gateway.active(),
         }
     }
 
-    fn answer(&mut self, request: Action, queued: Instant) -> RemoteResult<Reply> {
+    fn answer(
+        &mut self,
+        request: Action,
+        queued: Instant,
+        shared: Option<&Frontend>,
+    ) -> RemoteResult<Reply> {
         match (self, request) {
             (Self::Terminals(gateway), Action::Api(request)) => {
                 if queued.elapsed() > Duration::from_secs(2) {
@@ -161,8 +172,10 @@ impl Handler {
             }
             (Self::Terminals(_), _) => Ok(Reply::Status(404)),
             (Self::Locked(keyboard), Action::Api(request)) => keyboard.handle(request),
-            (Self::Locked(_), _) => Ok(Reply::Status(403)),
-            (Self::Desktop(session), Action::Api(request)) => session.handle(request),
+            (Self::Locked(_) | Self::LockedTerminals(_), _) => Ok(Reply::Status(403)),
+            (Self::Desktop(session), Action::Api(request)) => {
+                session.handle(request, || shared.is_some_and(Frontend::available))
+            }
             (Self::Desktop(session), Action::Capture(subscription, since)) => {
                 session.video(&subscription, since)
             }
@@ -184,6 +197,7 @@ pub(super) fn serve_terminals(
         config,
         authority,
         Handler::Terminals(Box::new(gateway)),
+        None,
         stop,
     )
 }
@@ -193,28 +207,39 @@ pub(super) fn serve(
     config: Arc<ServerConfig>,
     authority: &str,
     session: Handler,
+    shared: Option<Frontend>,
 ) -> RemoteResult<()> {
     serve_owner(
         incoming,
         config,
         authority,
         session,
+        shared.as_ref(),
         &AtomicBool::new(false),
     )
 }
+
+// Keep two of the relay's eight slots free for connections being drained.
+const WORKERS: usize = 6;
+const PAIR_LIMIT: usize = 2;
 
 fn serve_owner(
     incoming: Incoming,
     config: Arc<ServerConfig>,
     authority: &str,
     mut session: Handler,
+    shared: Option<&Frontend>,
     stop: &AtomicBool,
 ) -> RemoteResult<()> {
     let terminal_reset = match &session {
         Handler::Terminals(gateway) => Some(gateway.interrupted.clone()),
+        Handler::LockedTerminals(_) => {
+            Some(shared.ok_or("Missing terminal route")?.interrupted.clone())
+        }
         Handler::Desktop(_) | Handler::Locked(_) => None,
     };
-    let terminal = terminal_reset.is_some();
+    let terminal = matches!(session, Handler::Terminals(_));
+    let desktop = !matches!(session, Handler::LockedTerminals(_));
     let relayed = matches!(incoming, Incoming::Relay(_));
     if let Incoming::Local(listener) = &incoming {
         listener.set_nonblocking(true)?;
@@ -223,20 +248,26 @@ fn serve_owner(
     let failure = OnceLock::new();
     let reusable = AtomicUsize::new(0);
     let media = AtomicUsize::new(0);
+    let forwarded = AtomicUsize::new(0);
+    let shared_workers = SharedWorkers::default();
     std::thread::scope(|scope| {
-        // PhoneRelay serializes registrations. Leave two of the relay's
-        // eight slots for draining exchanges. Two video streams and two
-        // warm API connections still leave two workers for new tabs.
         let (send, receive) = mpsc::channel();
-        let workers = 6;
-        for _ in 0..workers {
+        for _ in 0..WORKERS {
             let (source, config, send, stop) = (&incoming, &config, send.clone(), stop);
             let failure = &failure;
             let interrupted = terminal_reset.as_deref();
             let limits = Worker {
                 terminal,
+                desktop,
+                shared,
+                relay: match source {
+                    Incoming::Relay(value) if shared.is_some() => Some(value),
+                    _ => None,
+                },
+                forwarded: &forwarded,
                 pool: (relayed || terminal).then_some(&reusable),
                 media: &media,
+                shared_workers: &shared_workers,
             };
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -261,10 +292,13 @@ fn serve_owner(
             });
         }
         drop(send);
-        let result = dispatch(&receive, &mut session, stop);
-        stop.store(true, Ordering::Relaxed);
+        let result = dispatch(&receive, &mut session, shared, stop);
+        stop.store(true, Ordering::Release);
         drop(receive);
         drop(session); // release any held buttons before waiting for TLS shutdown
+        if let Incoming::Relay(relay) = &incoming {
+            relay.cancel_pending_registration();
+        }
         result
     })?;
     failure.into_inner().map_or(Ok(()), Err)
@@ -273,19 +307,20 @@ fn serve_owner(
 fn dispatch(
     receive: &mpsc::Receiver<Exchange>,
     session: &mut Handler,
+    shared: Option<&Frontend>,
     stop: &AtomicBool,
 ) -> RemoteResult<()> {
-    while !stop.load(Ordering::Relaxed) && !exit_requested() && session.active()? {
+    while !stop.load(Ordering::Relaxed) && !exit_requested() && session.active(shared)? {
         match receive.recv_timeout(Duration::from_millis(100)) {
             Ok(Exchange {
                 queued,
                 request,
                 reply,
             }) => {
-                if stop.load(Ordering::Relaxed) || exit_requested() || !session.active()? {
+                if stop.load(Ordering::Relaxed) || exit_requested() || !session.active(shared)? {
                     break;
                 }
-                let response = session.answer(request, queued)?;
+                let response = session.answer(request, queued, shared)?;
                 let _ = reply.send(response);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -306,6 +341,7 @@ fn dispatch(
 // A per-read timeout alone would allow a partial request to occupy a worker
 // indefinitely. Bound the complete handshake and request, then the response.
 const IO_LIMIT: Duration = Duration::from_secs(4);
+const BORROWED_IDLE: Duration = Duration::from_millis(1500);
 const MAX_REQUESTS: usize = 128;
 
 struct Socket<'a> {
@@ -356,14 +392,23 @@ impl Write for Socket<'_> {
 }
 
 // Some browsers open a fresh connection for every request even when the
-// previous stream is reusable. Leave two relay workers for new requests.
+// previous stream is reusable. Limit persistent connections and active RPCs
+// independently, and always return their slots on failure.
 struct Persistent<'a>(&'a AtomicUsize);
 
 impl<'a> Persistent<'a> {
+    // A landing page may borrow one unused connection. Only do this
+    // when no other request is keeping an API connection warm.
+    fn when_idle(pool: &'a AtomicUsize) -> Option<Self> {
+        pool.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(pool))
+    }
+
     fn acquire(pool: &'a AtomicUsize) -> Option<Self> {
         let mut active = pool.load(Ordering::Relaxed);
         loop {
-            if active >= 2 {
+            if active >= PAIR_LIMIT {
                 return None;
             }
             match pool.compare_exchange_weak(
@@ -385,10 +430,47 @@ impl Drop for Persistent<'_> {
     }
 }
 
+// Two live desktop streams can both keep a control connection warm with
+// video feedback. In that case only, let a signed-in terminal reuse one of
+// the remaining workers briefly. Yield it when the last worker is in use,
+// including when the browser has started a speculative TLS handshake.
+#[derive(Default)]
+struct SharedWorkers {
+    occupied: AtomicUsize,
+    borrowed: AtomicUsize,
+}
+
+impl SharedWorkers {
+    fn enter(&self) -> Persistent<'_> {
+        self.occupied.fetch_add(1, Ordering::Relaxed);
+        Persistent(&self.occupied)
+    }
+
+    fn has_room(&self) -> bool {
+        self.occupied.load(Ordering::Relaxed) < WORKERS
+    }
+
+    fn can_wait_for_document(&self, number: usize, path: &str) -> bool {
+        matches!((number, path), (1, "/" | "/connect")) && self.has_room()
+    }
+
+    fn borrow(&self, media: &AtomicUsize) -> Option<Persistent<'_>> {
+        if media.load(Ordering::Relaxed) != PAIR_LIMIT || !self.has_room() {
+            return None;
+        }
+        Persistent::when_idle(&self.borrowed)
+    }
+}
+
 struct Worker<'a> {
     terminal: bool,
+    desktop: bool,
+    shared: Option<&'a Frontend>,
+    relay: Option<&'a PhoneRelay>,
+    forwarded: &'a AtomicUsize,
     pool: Option<&'a AtomicUsize>,
     media: &'a AtomicUsize,
+    shared_workers: &'a SharedWorkers,
 }
 
 fn exchange(
@@ -401,6 +483,7 @@ fn exchange(
 ) -> RemoteResult<()> {
     use std::io::BufRead;
 
+    let _active = worker.shared.map(|_| worker.shared_workers.enter());
     socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
     // StreamOwned implements BufRead. Keep the same TLS buffer throughout
@@ -414,33 +497,114 @@ fn exchange(
         },
     );
     let mut persistent = None;
+    let mut after_document = false;
+    let mut borrowed = false;
     for number in 1..=MAX_REQUESTS {
-        stream.sock.deadline = Instant::now() + IO_LIMIT;
+        // Reusing the first TLS connection saves a relay registration for
+        // the next resource. Wait at most one second for it to start. Every
+        // request still passes through the full parser and origin checks.
+        let started = Instant::now();
+        stream.sock.deadline = started
+            + if after_document {
+                Duration::from_secs(1)
+            } else if borrowed {
+                BORROWED_IDLE
+            } else {
+                IO_LIMIT
+            };
         if stop.load(Ordering::Relaxed) || stream.fill_buf()?.is_empty() {
             break;
         }
-        let request = if worker.terminal {
-            http::read_terminal_request(&mut stream, authority)
+        stream.sock.deadline = started + IO_LIMIT;
+        let request = if worker.shared.is_some() {
+            http::read_shared_request(&mut stream, authority, worker.desktop)
+        } else if worker.terminal {
+            http::read_terminal_request(&mut stream, authority).map(|request| (request, true))
         } else {
-            http::read_request(&mut stream, authority)
+            http::read_request(&mut stream, authority).map(|request| (request, false))
         };
         stream.sock.deadline = Instant::now() + IO_LIMIT;
-        let request = match request {
+        let (request, terminal) = match request {
             Ok(request) => request,
             Err(rejection) => {
                 rejection.respond(&mut stream)?;
                 break;
             }
         };
-        if number == 1 && request.keep_alive && request.path != "/challenge" {
-            persistent = worker.pool.and_then(Persistent::acquire);
-        }
-        let keep = persistent.is_some() && number < MAX_REQUESTS && request.keep_alive;
-        let reply;
-        let mut frame_id = None;
-        let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" && worker.terminal
+        // Only a successful authenticated response can keep this extra
+        // connection. A later request always gets its own origin, path,
+        // bearer and admission checks, even on an already-open TLS stream.
+        let terminal_api = terminal
+            && worker.shared.is_some()
+            && request.bearer.is_some()
+            && matches!(
+                request.path.as_str(),
+                "/list" | "/frame" | "/history" | "/input"
+            );
+        // The catalog can be opened before either desktop starts streaming.
+        // Yield its ordinary slot on the next authenticated request so both
+        // desktops can renew feedback connections, including at MAX_REQUESTS.
+        if terminal_api
+            && request.keep_alive
+            && !borrowed
+            && worker.media.load(Ordering::Relaxed) == PAIR_LIMIT
         {
-            super::terminal::asset(&request.path)
+            persistent = worker.shared_workers.borrow(worker.media);
+            borrowed = persistent.is_some();
+        } else if number == 1 && request.keep_alive && request.path != "/challenge" {
+            persistent = match request.method.as_str() {
+                "GET" if worker.media.load(Ordering::Relaxed) == 0 => {
+                    worker.pool.and_then(Persistent::when_idle)
+                }
+                "GET" => None,
+                _ => worker.pool.and_then(Persistent::acquire),
+            };
+        }
+        let keep = !after_document
+            && persistent.is_some()
+            && number < MAX_REQUESTS
+            && request.keep_alive
+            && (!borrowed || terminal_api && worker.shared_workers.has_room());
+        let reply;
+        // Advertise only this connection's idle budget on a successful
+        // authenticated terminal frame. No desktop or device details.
+        let mut hint = (keep && borrowed && terminal_api && request.path == "/frame")
+            .then_some(http::ResponseHint::TerminalIdle(BORROWED_IDLE));
+        let (status, mime, body): (u16, &str, &[u8]) = if request.method == "GET" && terminal {
+            if worker.shared.is_some_and(|frontend| !frontend.available()) {
+                http::terminal_unavailable(&mut stream, &request.path)?;
+                break;
+            }
+            if request.path == "/connect/" {
+                http::redirect_terminal(&mut stream, worker.shared.is_some())?;
+                break;
+            }
+            // Only a new TLS connection measures the current path. A
+            // keep-alive request may have been buffered before a handoff.
+            if let Some(relay) = worker.relay {
+                let latency = started.elapsed();
+                if number == 1 {
+                    relay.observe_page_request(latency);
+                }
+                if worker
+                    .shared_workers
+                    .can_wait_for_document(number, &request.path)
+                    && !relay.wait_for_page_refill(latency, stop)
+                {
+                    break;
+                }
+            }
+            stream.sock.deadline = Instant::now() + IO_LIMIT;
+            if http::respond_terminal_asset(
+                &mut stream,
+                &request.path,
+                request.accept_gzip,
+                keep && number == 1,
+            )? {
+                after_document = true;
+                continue;
+            }
+            break;
         } else if request.method == "GET" {
             match request.path.as_str() {
                 "/" | "/connect" => (
@@ -486,8 +650,16 @@ fn exchange(
         } else {
             // Even two streaming clients must leave room for input and
             // revocation. Other clients can still poll JPEG.
-            let _slot = if matches!(request.path.as_str(), "/stream" | "/direct") {
-                let Some(slot) = Persistent::acquire(worker.media) else {
+            let bridge = worker.shared.filter(|_| terminal);
+            let budget = if bridge.is_some() {
+                Some(worker.forwarded)
+            } else if matches!(request.path.as_str(), "/stream" | "/direct") {
+                Some(worker.media)
+            } else {
+                None
+            };
+            let _slot = if let Some(budget) = budget {
+                let Some(slot) = Persistent::acquire(budget) else {
                     http::respond(&mut stream, 429, "text/plain", &[], false, None)?;
                     break;
                 };
@@ -495,7 +667,13 @@ fn exchange(
             } else {
                 None
             };
-            reply = match dispatch_one(send, Action::Api(request))? {
+            // A slow remote PTY must not block desktop lock monitoring,
+            // revocation, release of held buttons or video processing.
+            let response = match bridge {
+                Some(frontend) => frontend.forward(authority, &request, stop),
+                None => dispatch_one(send, Action::Api(request))?,
+            };
+            reply = match response {
                 Reply::Service(services, path, body) => services.handle(&path, &body),
                 Reply::Claim(socket) => {
                     let invite = super::join::collect(socket)?;
@@ -510,7 +688,7 @@ fn exchange(
                 Reply::Status(status) => (*status, "text/plain", &[]),
                 Reply::Json(data) => (200, "application/json", data),
                 Reply::Jpeg(id, data) => {
-                    frame_id = Some(*id);
+                    hint = Some(http::ResponseHint::DesktopFrame(*id));
                     (200, "image/jpeg", data)
                 }
                 Reply::Stream(subscription) => {
@@ -546,11 +724,11 @@ fn exchange(
                 }
             }
         };
-        if worker.terminal {
+        if terminal {
             // Terminal RPCs have their own bounded round-trip budget.
             stream.sock.deadline = Instant::now() + IO_LIMIT;
         }
-        if !http::respond(&mut stream, status, mime, body, keep, frame_id)? {
+        if !http::respond(&mut stream, status, mime, body, keep, hint)? {
             break;
         }
     }
@@ -643,6 +821,65 @@ fn stream_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_first_document_with_a_free_worker_can_wait_for_assets() {
+        let workers = SharedWorkers::default();
+        for path in ["/", "/connect"] {
+            assert!(workers.can_wait_for_document(1, path));
+            assert!(!workers.can_wait_for_document(2, path));
+        }
+        for path in [
+            "/terminal.js",
+            "/terminal.css",
+            "/icon.svg",
+            "/pair",
+            "/frame",
+            "/input",
+        ] {
+            assert!(!workers.can_wait_for_document(1, path));
+        }
+        let _active: Vec<_> = (0..WORKERS).map(|_| workers.enter()).collect();
+        assert!(!workers.can_wait_for_document(1, "/connect"));
+    }
+
+    #[test]
+    fn extra_terminal_reuse_is_bounded_and_yields_to_a_new_tab() {
+        let workers = SharedWorkers::default();
+        let media = AtomicUsize::new(0);
+        let _first = Persistent::acquire(&media).unwrap();
+        assert!(workers.borrow(&media).is_none());
+        let second = Persistent::acquire(&media).unwrap();
+        let active: Vec<_> = (0..WORKERS - 1).map(|_| workers.enter()).collect();
+        let borrowed = workers.borrow(&media).unwrap();
+        assert!(workers.borrow(&media).is_none());
+        let tab = workers.enter();
+        assert!(!workers.has_room());
+        drop(borrowed);
+        assert!(workers.borrow(&media).is_none());
+        drop(tab);
+        assert!(workers.has_room());
+        assert!(workers.borrow(&media).is_some());
+        drop(second);
+        assert!(workers.borrow(&media).is_none());
+        drop(active);
+        assert_eq!(workers.occupied.load(Ordering::Relaxed), 0);
+        assert_eq!(workers.borrowed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_terminal_document_borrows_one_idle_slot_and_leaves_room_for_an_api() {
+        let pool = AtomicUsize::new(0);
+        let page = Persistent::when_idle(&pool).unwrap();
+        assert!(Persistent::when_idle(&pool).is_none());
+        let api = Persistent::acquire(&pool).unwrap();
+        assert!(Persistent::acquire(&pool).is_none());
+        drop(page);
+        assert!(Persistent::when_idle(&pool).is_none());
+        assert!(Persistent::acquire(&pool).is_some());
+        drop(api);
+        assert_eq!(pool.load(Ordering::Relaxed), 0);
+    }
 
     #[derive(Default)]
     struct ChunkSink {

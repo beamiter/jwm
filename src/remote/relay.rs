@@ -370,7 +370,16 @@ struct Control {
 }
 
 impl Control {
-    fn register(mut stream: TcpStream, key: &[u8], request: &[u8]) -> RemoteResult<Self> {
+    fn register(stream: TcpStream, key: &[u8], request: &[u8]) -> RemoteResult<Self> {
+        Self::register_with(stream, key, request, || {})
+    }
+
+    fn register_with(
+        mut stream: TcpStream,
+        key: &[u8],
+        request: &[u8],
+        before_registration: impl FnOnce(),
+    ) -> RemoteResult<Self> {
         configure(&stream)?;
         let _deadline = TcpStreamDeadline::arm(&stream, SETUP_TIMEOUT)?;
         let keys = relay_client_handshake(&mut stream, key).map_err(|error| {
@@ -381,6 +390,9 @@ impl Control {
             io::Error::new(kind, format!("relay authentication failed; check the relay address and --relay-key-file: {error}"))
         })?;
         let mut control = Self::new(stream, keys.into_client())?;
+        // A slot can be paired as soon as the relay receives its role,
+        // before the host reads WAITING. Disable recovery before writing.
+        before_registration();
         control.send(MessageKind::Hello, request)?;
         Ok(control)
     }

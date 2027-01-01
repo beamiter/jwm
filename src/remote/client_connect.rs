@@ -9,14 +9,38 @@ use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, SockaddrStorage}
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsFd, AsRawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub(in crate::remote) fn connect_with_timeout(
     address: &str,
     timeout: Duration,
 ) -> RemoteResult<TcpStream> {
-    connect_for_viewer(address, timeout, None)
+    connect(address, timeout, None, io::ErrorKind::InvalidData)
+}
+
+/// Phone relay replacements must stop promptly during a lock-screen handoff,
+/// even if the network disappeared during DNS resolution or the TCP dial.
+pub(in crate::remote) fn connect_until_shutdown(
+    address: &str,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> RemoteResult<TcpStream> {
+    let check = || {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    };
+    // Only an already registered phone route uses this path. A network
+    // change can interrupt DNS. Retry with a fresh lookup within the
+    // existing replacement budget, without caching an address.
+    connect(
+        address,
+        timeout,
+        Some(&check),
+        io::ErrorKind::HostUnreachable,
+    )
 }
 
 pub(super) fn connect_for_viewer(
@@ -24,21 +48,48 @@ pub(super) fn connect_for_viewer(
     timeout: Duration,
     startup: Option<&Startup>,
 ) -> RemoteResult<TcpStream> {
-    let resolved = match startup {
-        Some(progress) => resolve_for_picker(address, progress),
+    match startup {
+        Some(progress) => connect(
+            address,
+            timeout,
+            Some(&|| progress.check_cancelled()),
+            io::ErrorKind::InvalidData,
+        ),
+        None => connect_with_timeout(address, timeout),
+    }
+}
+
+fn connect(
+    address: &str,
+    timeout: Duration,
+    check: Option<&dyn Fn() -> io::Result<()>>,
+    lookup_failure: io::ErrorKind,
+) -> RemoteResult<TcpStream> {
+    let resolved = match check {
+        Some(check) => resolve_cancellable(address, check),
         None => resolve_address(address),
     }
-    .map_err(|error| super::invalid_data(format!("cannot resolve {address}: {error}")))?;
+    .map_err(|error| {
+        let kind = match error.kind() {
+            io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => io::ErrorKind::InvalidData,
+            _ => lookup_failure,
+        };
+        io::Error::new(kind, format!("cannot resolve {address}: {error}"))
+    })?;
     if resolved.is_empty() {
-        return Err(super::invalid_data(format!("{address} resolved to no addresses")).into());
+        return Err(io::Error::new(
+            lookup_failure,
+            format!("{address} resolved to no addresses"),
+        )
+        .into());
     }
     let started = Instant::now();
     connect_resolved(
         &resolved,
         timeout,
         || started.elapsed(),
-        |address, allowance| match startup {
-            Some(progress) => connect_for_picker(address, allowance, progress),
+        |address, allowance| match check {
+            Some(check) => connect_cancellable(address, allowance, check),
             None => TcpStream::connect_timeout(address, allowance),
         },
     )
@@ -53,8 +104,11 @@ pub(super) fn connect_for_viewer(
 
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
-fn resolve_for_picker(address: &str, progress: &Startup) -> io::Result<Vec<SocketAddr>> {
-    progress.check_cancelled()?;
+fn resolve_cancellable(
+    address: &str,
+    check: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Vec<SocketAddr>> {
+    check()?;
     if let Ok(address) = address.parse() {
         return Ok(vec![address]);
     }
@@ -86,7 +140,7 @@ fn resolve_for_picker(address: &str, progress: &Startup) -> io::Result<Vec<Socke
             let _ = sender.send(result);
         })?;
     loop {
-        progress.check_cancelled()?;
+        check()?;
         match receiver.recv_timeout(CANCEL_POLL) {
             Ok(result) => return result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -97,12 +151,12 @@ fn resolve_for_picker(address: &str, progress: &Startup) -> io::Result<Vec<Socke
 
 /// Poll a single connection, never redial in slices. Hosts may accept just
 /// one session. Keep the same per-address and overall budgets as the CLI.
-fn connect_for_picker(
+fn connect_cancellable(
     address: &SocketAddr,
     allowance: Duration,
-    progress: &Startup,
+    check: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<TcpStream> {
-    progress.check_cancelled()?;
+    check()?;
     let deadline = Instant::now() + allowance;
     let family = if address.is_ipv4() {
         AddressFamily::Inet
@@ -119,7 +173,7 @@ fn connect_for_picker(
     match socket::connect(stream.as_raw_fd(), &SockaddrStorage::from(*address)) {
         Ok(()) => {}
         Err(Errno::EINPROGRESS) => loop {
-            progress.check_cancelled()?;
+            check()?;
             let now = Instant::now();
             if now >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -222,6 +276,73 @@ mod tests {
         (1..=count)
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
             .collect()
+    }
+
+    #[test]
+    fn only_a_registered_phone_retries_a_missing_network_interface() {
+        // A scoped address on a disappeared interface fails during name
+        // resolution without contacting a relay or requiring a DNS server.
+        let missing = "[fe80::1%jwm-no-such-interface]:1234";
+        let stop = AtomicBool::new(false);
+        let budget = Duration::from_secs(1);
+        let kind = |result: RemoteResult<TcpStream>| {
+            result
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind()
+        };
+        assert_eq!(
+            kind(connect_with_timeout(missing, budget)),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            kind(connect_until_shutdown(missing, budget, &stop)),
+            io::ErrorKind::HostUnreachable
+        );
+        assert_eq!(
+            kind(connect_until_shutdown(
+                "[fe80::1%lo]:no-port",
+                budget,
+                &stop
+            )),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn relay_shutdown_prevents_a_new_dial_and_leaves_existing_connections_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stop = AtomicBool::new(false);
+        let dial = || connect_until_shutdown(&address, Duration::from_secs(2), &stop);
+        let mut client = dial().unwrap();
+        let mut server = listener.accept().unwrap().0;
+        listener.set_nonblocking(true).unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(dial().is_err());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        server.write_all(b"ok").unwrap();
+        let mut bytes = [0; 2];
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ok");
+    }
+
+    #[test]
+    fn cancellation_after_starting_resolution_prevents_a_connect() {
+        let first = Cell::new(true);
+        let check = || {
+            if first.replace(false) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        };
+        let error = resolve_cancellable("localhost:1234", &check).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

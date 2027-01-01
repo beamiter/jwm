@@ -2,6 +2,9 @@
 //! supplied by the listener and is never inferred from client headers.
 use std::io::{self, BufRead, Read, Write};
 
+mod assets;
+pub(super) use assets::respond_terminal_asset;
+
 const MAX_HEADERS: u64 = 8192;
 pub(super) const MAX_BODY: usize = 1024;
 
@@ -19,6 +22,7 @@ pub(super) struct Request {
     pub(super) check_layout: bool,
     pub(super) body: Vec<u8>,
     pub(super) keep_alive: bool,
+    pub(super) accept_gzip: bool,
 }
 
 #[derive(Debug)]
@@ -61,33 +65,81 @@ impl Rejection {
     }
 }
 
+// A valid terminal bookmark can be briefly unavailable during startup. The
+// desktop's "wrong address" hint would prompt users to edit a correct URL.
+// Never echo a link or QR fragment supplied by the browser.
+pub(super) fn terminal_unavailable(stream: &mut impl Write, path: &str) -> io::Result<()> {
+    let page = r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>五终端 · 暂时无法连接</title>
+<main><h1>五终端暂时无法连接</h1>
+<p>电脑刚启动或网络正在恢复时，请稍等片刻。已配对的手机请用原来的浏览器打开书签。</p>
+<p><a href="/terminal/connect">重新连接五终端</a></p>
+<h2>首次配对</h2>
+<ol>
+<li>先断开手机正在查看的远程桌面。</li>
+<li>在电脑上打开「五终端手机远控」，选择权限，确认后点「显示二维码」。</li>
+<li>两分钟内扫码，用常用浏览器打开。手机桌面和终端分别配对。</li>
+</ol>
+<details><summary>之前能用，现在连不上</summary>
+<p>确认电脑仍已登录、联网且未休眠。打开电脑上的「五终端手机远控」，查看连接信息。</p>
+<p>如果已暂停，选择「按原权限恢复」。开启后可以运行 <code>jterm-phone check</code> 检查公网入口。</p>
+</details></main></html>"#;
+    if matches!(path, "/" | "/connect" | "/connect/") {
+        respond(
+            stream,
+            404,
+            "text/html; charset=utf-8",
+            page.as_bytes(),
+            false,
+            None,
+        )?;
+    } else {
+        respond(stream, 404, "text/plain", &[], false, None)?;
+    }
+    Ok(())
+}
+
 // The caller owns a single buffered reader for the connection. A new one for
 // each request could discard the start of the next request after read-ahead.
 pub(super) fn read_request(
     stream: &mut impl BufRead,
     authority: &str,
 ) -> Result<Request, Rejection> {
-    read_for(stream, authority, Surface::Desktop)
+    read_for(stream, authority, Surface::Desktop).map(|(request, _)| request)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Surface {
     Desktop,
     Terminal,
+    Shared { desktop: bool },
 }
 
 pub(super) fn read_terminal_request(
     stream: &mut impl BufRead,
     authority: &str,
 ) -> Result<Request, Rejection> {
-    read_for(stream, authority, Surface::Terminal)
+    read_for(stream, authority, Surface::Terminal).map(|(request, _)| request)
+}
+
+/// The desktop owner can opt in to a second application below /terminal/.
+/// Every HTTP request is routed separately, including keep-alive requests.
+/// A terminal-only lock-screen worker must not serve desktop documents.
+pub(super) fn read_shared_request(
+    stream: &mut impl BufRead,
+    authority: &str,
+    desktop: bool,
+) -> Result<(Request, bool), Rejection> {
+    read_for(stream, authority, Surface::Shared { desktop })
 }
 
 fn read_for(
     stream: &mut impl BufRead,
     authority: &str,
     surface: Surface,
-) -> Result<Request, Rejection> {
+) -> Result<(Request, bool), Rejection> {
     let mut head = Vec::new();
     parse_request(stream, authority, &mut head, surface).map_err(|status| Rejection {
         status,
@@ -100,7 +152,7 @@ fn parse_request(
     authority: &str,
     head: &mut Vec<u8>,
     surface: Surface,
-) -> Result<Request, u16> {
+) -> Result<(Request, bool), u16> {
     let mut bounded = stream.by_ref().take(MAX_HEADERS);
     loop {
         let n = bounded.read_until(b'\n', head).map_err(|_| 400u16)?;
@@ -120,16 +172,27 @@ fn parse_request(
         _ => return Err(400),
     }
     let method = request.method.ok_or(400u16)?;
-    let path = match request.path.ok_or(400u16)? {
-        "/connect/" => "/connect",
+    let path = request.path.ok_or(400u16)?;
+    let (path, terminal) = match surface {
+        Surface::Desktop => (path, false),
+        Surface::Terminal => (path, true),
+        Surface::Shared { desktop } => match path.strip_prefix("/terminal") {
+            Some(child) if child.starts_with('/') => (child, true),
+            _ if desktop => (path, false),
+            _ => return Err(404),
+        },
+    };
+    let path = match path {
+        "/connect/" if !terminal => "/connect",
         path => path,
     };
-    let terminal = surface == Surface::Terminal;
     let expected = if terminal {
         match path {
-            "/" | "/connect" | "/terminal.js" | "/terminal.css" | "/icon.svg"
+            "/" | "/connect" | "/connect/" | "/terminal.js" | "/terminal.css" | "/icon.svg"
             | "/app.webmanifest" => "GET",
-            "/challenge" | "/pair" | "/list" | "/frame" | "/input" | "/disconnect" => "POST",
+            "/challenge" | "/pair" | "/list" | "/frame" | "/history" | "/input" | "/disconnect" => {
+                "POST"
+            }
             _ => return Err(404),
         }
     } else {
@@ -181,7 +244,7 @@ fn parse_request(
         None | Some(b"same-origin" | b"none") => true,
         Some(b"cross-site" | b"same-site") => {
             method == "GET"
-                && matches!(path, "/" | "/connect")
+                && matches!(path, "/" | "/connect" | "/connect/")
                 && header("Sec-Fetch-Mode") == Some(b"navigate")
                 && header("Sec-Fetch-Dest") == Some(b"document")
                 && header("Authorization").is_none()
@@ -304,13 +367,13 @@ fn parse_request(
             | "/files"
             | "/wake"
             | "/direct"
-    ) || (terminal && path == "/frame");
+    ) || (terminal && matches!(path, "/frame" | "/history"));
     if (length > 0) != body_required {
         return Err(400);
     }
     let mut body = vec![0; length];
     stream.read_exact(&mut body).map_err(|_| 400u16)?;
-    Ok(Request {
+    let request = Request {
         method: method.into(),
         path: path.into(),
         bearer,
@@ -320,16 +383,41 @@ fn parse_request(
         detail,
         check_layout,
         body,
-        // WebKit can use a separate connection for each asset and the first
-        // frame. Release static GETs promptly on the relay. Keep
-        // API connections warm unless the client asks to close or disconnects.
-        keep_alive: method == "POST"
-            && !matches!(
+        accept_gzip: terminal
+            && method == "GET"
+            && header("Accept-Encoding").is_some_and(assets::accepts_gzip),
+        // Release static GETs promptly. Only a terminal landing page can
+        // offer its stream for one more request, on explicit browser opt-in.
+        keep_alive: if method == "GET" {
+            terminal
+                && matches!(path, "/" | "/connect")
+                && header("Connection").is_some_and(|v| v.eq_ignore_ascii_case(b"keep-alive"))
+        } else {
+            !matches!(
                 path,
                 "/disconnect" | "/lock-keys" | "/stream" | "/audio" | "/join" | "/direct"
-            )
-            && header("Connection").is_none_or(|value| value.eq_ignore_ascii_case(b"keep-alive")),
-    })
+            ) && header("Connection").is_none_or(|v| v.eq_ignore_ascii_case(b"keep-alive"))
+        },
+    };
+    Ok((request, terminal))
+}
+
+// Relative CSS, JS and manifest paths must resolve next to the canonical
+// document. Never derive the Location header from a client-supplied string.
+pub(super) fn redirect_terminal(stream: &mut impl Write, shared: bool) -> io::Result<()> {
+    let location = if shared {
+        "/terminal/connect"
+    } else {
+        "/connect"
+    };
+    write!(
+        stream,
+        "HTTP/1.1 308 Permanent Redirect\r\nLocation: {location}\r\n\
+         Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()
 }
 
 /// A stream occupies this TLS connection until the subscriber cancels or
@@ -344,6 +432,11 @@ pub(super) fn start_stream(stream: &mut impl Write) -> io::Result<()> {
     stream.flush()
 }
 
+pub(super) enum ResponseHint {
+    DesktopFrame(u32),
+    TerminalIdle(std::time::Duration),
+}
+
 /// Returns whether another request can be served on this connection.
 pub(super) fn respond(
     stream: &mut impl Write,
@@ -351,7 +444,24 @@ pub(super) fn respond(
     content_type: &str,
     body: &[u8],
     allow_reuse: bool,
-    frame_id: Option<u32>,
+    hint: Option<ResponseHint>,
+) -> io::Result<bool> {
+    write_reply(stream, status, content_type, body, allow_reuse, hint, None)
+}
+
+enum AssetEncoding {
+    Identity,
+    Gzip,
+}
+
+fn write_reply(
+    stream: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    allow_reuse: bool,
+    hint: Option<ResponseHint>,
+    encoding: Option<AssetEncoding>,
 ) -> io::Result<bool> {
     let reuse = allow_reuse && matches!(status, 200 | 204);
     let connection = if reuse { "keep-alive" } else { "close" };
@@ -378,14 +488,23 @@ pub(super) fn respond(
         405 => "Allow: GET, POST\r\n",
         _ => "",
     };
+    let coding = match encoding {
+        None => "",
+        Some(AssetEncoding::Identity) => "Vary: Accept-Encoding\r\n",
+        Some(AssetEncoding::Gzip) => "Vary: Accept-Encoding\r\nContent-Encoding: gzip\r\n",
+    };
+    let details = match hint {
+        Some(ResponseHint::DesktopFrame(id)) if status != 204 => format!("X-JWM-Frame: {id}\r\n"),
+        Some(ResponseHint::TerminalIdle(idle)) if reuse => {
+            format!("X-JTerm-Idle: {}\r\n", idle.as_millis())
+        }
+        _ => String::new(),
+    };
     let content = if status == 204 {
-        String::new()
+        details
     } else {
-        let revision = frame_id
-            .map(|id| format!("X-JWM-Frame: {id}\r\n"))
-            .unwrap_or_default();
         format!(
-            "Content-Type: {content_type}\r\n{revision}Content-Length: {}\r\n",
+            "Content-Type: {content_type}\r\n{details}Content-Length: {}\r\n",
             body.len()
         )
     };
@@ -401,7 +520,7 @@ pub(super) fn respond(
          Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; \
          img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; \
          frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\
-         {extra}{content}\r\n"
+         {extra}{coding}{content}\r\n"
     );
     stream.write_all(headers.as_bytes())?;
     if status != 204 {
@@ -426,6 +545,184 @@ mod tests {
 
     fn parse(raw: &str) -> Result<Request, u16> {
         read_request(&mut raw.as_bytes(), AUTHORITY).map_err(|err| err.status)
+    }
+
+    fn shared(raw: &str, desktop: bool) -> Result<(Request, bool), u16> {
+        read_shared_request(&mut raw.as_bytes(), AUTHORITY, desktop).map_err(|err| err.status)
+    }
+
+    #[test]
+    fn history_uses_only_the_terminal_post_contract() {
+        let body = r#"{"machine":"pc","pane":"a","view":1,"generation":1,"cursor":"a"}"#;
+        let header = format!("Content-Length: {}\r\n", body.len());
+        let read = |raw: &str| {
+            read_terminal_request(&mut raw.as_bytes(), AUTHORITY).map_err(|err| err.status)
+        };
+        let raw = post("/history", &header, body);
+        assert_eq!(parse(&raw).err(), Some(404));
+        assert_eq!(read(&raw).unwrap().body, body.as_bytes());
+        assert_eq!(read(&post("/history", "", "")).err(), Some(400));
+        assert_eq!(
+            read(&post("/history", "Content-Length: 1025\r\n", "")).err(),
+            Some(413)
+        );
+        assert_eq!(read(&raw.replace("POST", "GET")).err(), Some(405));
+        for field in ["X-JWM-Frame", "X-JTerm-Catalog", "X-JWM-Layout"] {
+            let extra = format!("{field}: 1\r\n{header}");
+            assert_eq!(read(&post("/history", &extra, body)).err(), Some(400));
+        }
+    }
+
+    #[test]
+    fn unavailable_terminal_has_a_credential_free_retry_link_only_on_documents() {
+        for path in [
+            "/",
+            "/connect",
+            "/connect/",
+            "/terminal.js",
+            "/app.webmanifest",
+        ] {
+            let mut out = Vec::new();
+            terminal_unavailable(&mut out, path).unwrap();
+            let response = String::from_utf8(out).unwrap();
+            let (headers, page) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 404"));
+            assert!(headers.contains("Cache-Control: no-store"));
+            if matches!(path, "/" | "/connect" | "/connect/") {
+                assert!(page.contains(r#"href="/terminal/connect""#));
+                assert_eq!(page.matches("href=").count(), 1);
+                assert!(page.contains("首次配对") && page.contains("按原权限恢复"));
+                assert!(page.contains("jterm-phone check"));
+                assert!(
+                    !page.contains("#pair") && !page.contains("<script") && !page.contains("src=")
+                );
+            } else {
+                assert!(page.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_subroute_is_explicit_and_never_grants_desktop_apis() {
+        let get = |path| format!("GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\n\r\n");
+        for path in [
+            "/terminal/",
+            "/terminal/connect",
+            "/terminal/connect/",
+            "/terminal/icon.svg",
+        ] {
+            let raw = get(path);
+            assert_eq!(parse(&raw).err(), Some(404));
+            for desktop in [false, true] {
+                let (request, terminal) = shared(&raw, desktop).unwrap();
+                assert!(terminal);
+                assert_eq!(request.path, &path["/terminal".len()..]);
+            }
+        }
+        for path in [
+            "/terminal",
+            "/terminals/",
+            "/terminal//",
+            "/terminal/../phone.js",
+            "/terminal/phone.js",
+            "/terminal/connect?bad=1",
+            "/terminal%2fconnect",
+        ] {
+            assert_eq!(shared(&get(path), true).err(), Some(404));
+        }
+        for path in [
+            "/terminal/join",
+            "/terminal/lock-keys",
+            "/terminal/clipboard",
+            "/terminal/files",
+            "/terminal/audio",
+            "/terminal/direct",
+            "/terminal/stream",
+        ] {
+            assert_eq!(shared(&post(path, "", ""), true).err(), Some(404));
+        }
+        for raw in [
+            get("/connect"),
+            get("/phone.js"),
+            post("/challenge", "", ""),
+        ] {
+            assert!(!shared(&raw, true).unwrap().1);
+            assert_eq!(shared(&raw, false).err(), Some(404));
+        }
+        let history = post("/terminal/history", "Content-Length: 2\r\n", "{}");
+        assert_eq!(shared(&history, true).unwrap().0.path, "/history");
+        assert_eq!(
+            shared(&history.replace("https://", "http://"), true).err(),
+            Some(403)
+        );
+        assert_eq!(
+            shared(&history.replace("Origin:", "Other:"), true).err(),
+            Some(403)
+        );
+        assert_eq!(
+            shared(&history.replace("Host: ", "Host: other."), true).err(),
+            Some(403)
+        );
+    }
+
+    #[test]
+    fn only_a_terminal_document_can_offer_static_connection_reuse() {
+        let get = |path, extra| {
+            let raw = format!("GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\n{extra}\r\n");
+            shared(&raw, true).unwrap().0.keep_alive
+        };
+        let explicit = "Connection: Keep-Alive\r\n";
+        for path in ["/terminal/", "/terminal/connect"] {
+            assert!(get(path, explicit));
+            assert!(!get(path, ""));
+            assert!(!get(path, "Connection: close\r\n"));
+        }
+        for path in [
+            "/connect",
+            "/terminal/connect/",
+            "/terminal/terminal.js",
+            "/terminal/terminal.css",
+            "/terminal/icon.svg",
+        ] {
+            assert!(!get(path, explicit));
+        }
+    }
+
+    #[test]
+    fn keep_alive_rechecks_the_application_and_origin_for_every_request() {
+        let mut wire = post(
+            "/terminal/list",
+            "X-JTerm-Catalog: 1\r\nAuthorization: Bearer abc\r\n",
+            "",
+        );
+        wire += &post("/frame", "", "");
+        wire += &post("/terminal/frame", "Content-Length: 2\r\n", "{}");
+        wire += &post("/terminal/disconnect", "Sec-Fetch-Site: cross-site\r\n", "");
+        let mut input = io::BufReader::new(wire.as_bytes());
+        let mut next = || read_shared_request(&mut input, AUTHORITY, true);
+        let (first, terminal) = next().unwrap();
+        assert!(terminal);
+        assert_eq!(first.catalog, Some(1));
+        let (second, terminal) = next().unwrap();
+        assert!(!terminal);
+        assert!(second.bearer.is_none() && second.body.is_empty());
+        let (third, terminal) = next().unwrap();
+        assert!(terminal);
+        assert_eq!(third.body, b"{}");
+        assert_eq!(next().err().unwrap().status, 403);
+    }
+
+    #[test]
+    fn canonical_terminal_redirect_never_includes_browser_credentials() {
+        for (combined, target) in [(true, "/terminal/connect"), (false, "/connect")] {
+            let mut wire = Vec::new();
+            redirect_terminal(&mut wire, combined).unwrap();
+            let response = String::from_utf8(wire).unwrap();
+            assert!(response.starts_with(&format!(
+                "HTTP/1.1 308 Permanent Redirect\r\nLocation: {target}\r\n"
+            )));
+            assert!(response.contains("Cache-Control: no-store"));
+        }
     }
 
     #[test]
@@ -685,9 +982,31 @@ mod tests {
     }
 
     #[test]
+    fn terminal_idle_hints_require_reuse_and_success() {
+        let idle = std::time::Duration::from_millis(1500);
+        for keep in [true, false] {
+            for status in [200, 204, 400, 401, 403, 404, 409, 429, 503] {
+                let mut data = Vec::new();
+                let hint = Some(ResponseHint::TerminalIdle(idle));
+                let reused =
+                    respond(&mut data, status, "application/json", b"{}", keep, hint).unwrap();
+                let reply = String::from_utf8(data).unwrap();
+                assert_eq!(reused, keep && matches!(status, 200 | 204));
+                assert_eq!(reply.contains("\r\nX-JTerm-Idle: 1500\r\n"), reused);
+                assert!(!reply.contains("X-JWM-Frame"));
+                if status == 204 {
+                    assert!(!reply.contains("Content-Length"));
+                    assert!(reply.ends_with("\r\n\r\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn responses_deny_caching_embedding_and_extra_content() {
         let mut data = Vec::new();
-        assert!(!respond(&mut data, 200, "image/jpeg", b"jpg", false, Some(17)).unwrap());
+        let hint = ResponseHint::DesktopFrame(17);
+        assert!(!respond(&mut data, 200, "image/jpeg", b"jpg", false, Some(hint)).unwrap());
         assert!(
             std::str::from_utf8(&data)
                 .unwrap()
@@ -703,6 +1022,7 @@ mod tests {
         assert!(respond(&mut empty, 204, "application/json", b"ignored", true, None).unwrap());
         let output = String::from_utf8(empty).unwrap();
         assert!(output.contains("Connection: keep-alive\r\n"));
+        assert!(!output.contains("X-JTerm-Idle"));
         assert!(!output.contains("Content-Length"));
         assert!(output.ends_with("\r\n\r\n"));
     }

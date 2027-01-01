@@ -14,11 +14,25 @@ pub const MAX_PANES: usize = 128;
 pub const MAX_ROWS: usize = 160;
 pub const MAX_COLS: usize = 512;
 pub const HISTORY: usize = 48;
+/// Live snapshots keep the original small tail. Additional scrollback is a
+/// separate, read-only exchange, bounded independently of the retained log.
+pub const PAGE_ROWS: usize = 96;
 pub const MAX_TEXT: usize = 128 * 1024;
 pub const MAX_RUNS: usize = 4096;
 pub const CARD_BYTES: usize = 32 * 1024;
 pub const CARD_RUNS: usize = 768;
 pub const SOCKET_DIR: &str = "jterm-remote-v1";
+
+// Old v1 peers reject an empty pane with Invalid, without closing the channel
+// or looking up any terminal. A positive response replaces the initial List.
+const PAGED_CATALOG: &str = "jterm-history-v1";
+
+pub fn valid_cursor(cursor: &str) -> bool {
+    (1..=64).contains(&cursor.len())
+        && cursor
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +75,13 @@ pub enum Request {
         pane: String,
         #[serde(default)]
         known: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pages: bool,
+    },
+    History {
+        pane: String,
+        generation: u32,
+        cursor: String,
     },
     Write {
         pane: String,
@@ -70,10 +91,32 @@ pub enum Request {
 }
 
 impl Request {
+    #[allow(dead_code)] // Only brokers initiate capability negotiation.
+    pub fn paged_catalog() -> Self {
+        Self::Read {
+            pane: String::new(),
+            known: PAGED_CATALOG.into(),
+            pages: false,
+        }
+    }
+
+    pub fn is_catalog(&self) -> bool {
+        matches!(self, Self::List)
+            || matches!(self, Self::Read { pane, known, pages: false }
+                if pane.is_empty() && known == PAGED_CATALOG)
+    }
+
     pub fn valid(&self) -> bool {
+        if self.is_catalog() {
+            return true;
+        }
         let id = match self {
-            Self::List => return true,
-            Self::Read { pane, known } if known.len() <= 32 => pane,
+            Self::Read { pane, known, .. } if known.len() <= 32 => pane,
+            Self::History {
+                pane,
+                generation,
+                cursor,
+            } if *generation != 0 && valid_cursor(cursor) => pane,
             Self::Write { pane, input, .. } if input.valid() => pane,
             _ => return false,
         };
@@ -152,6 +195,48 @@ pub struct Frame {
     pub writable: bool,
     pub revision: String,
     pub clipped: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub history_cursor: String,
+}
+
+/// A page has neither a cursor glyph nor input authority. Its continuation
+/// names the next older physical rows, independently of the live revision.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryPage {
+    pub rows: Vec<Vec<Run>>,
+    pub cols: usize,
+    pub cursor: String,
+    pub clipped: bool,
+}
+
+fn valid_rows(rows: &[Vec<Run>], allow_cursor: bool) -> bool {
+    let color = |value| matches!(value, -1..=255 | 0x1000000..=0x1ffffff);
+    let mut bytes = 0;
+    // A decoration-limited row can still have plain text either side of the cursor.
+    for (index, Run(text, fg, bg, flags)) in rows.iter().flatten().enumerate() {
+        bytes += text.len();
+        if index >= MAX_RUNS + 3 * MAX_ROWS + CARD_RUNS
+            || bytes > MAX_TEXT + CARD_BYTES
+            || *flags > 63
+            || (!allow_cursor && flags & 16 != 0)
+            || !color(*fg)
+            || !color(*bg)
+            || text.chars().any(unsafe_character)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+impl HistoryPage {
+    pub fn valid(&self) -> bool {
+        (1..=MAX_COLS).contains(&self.cols)
+            && (1..=PAGE_ROWS).contains(&self.rows.len())
+            && (self.cursor.is_empty() || valid_cursor(&self.cursor))
+            && valid_rows(&self.rows, false)
+    }
 }
 
 impl Frame {
@@ -162,27 +247,14 @@ impl Frame {
             || !(1..=MAX_ROWS).contains(&self.rows.len())
             || self.history >= self.rows.len()
             || self.history > HISTORY
+            || (self.alternate && self.history != 0)
             || self.revision.len() != 16
             || !self.revision.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return false;
         }
-        let color = |value| matches!(value, -1..=255 | 0x1000000..=0x1ffffff);
-        let mut bytes = 0;
-        // A decoration-limited row can still have plain text either side of the cursor.
-        for (index, Run(text, fg, bg, flags)) in self.rows.iter().flatten().enumerate() {
-            bytes += text.len();
-            if index >= MAX_RUNS + 3 * MAX_ROWS + CARD_RUNS
-                || bytes > MAX_TEXT + CARD_BYTES
-                || *flags > 63
-                || !color(*fg)
-                || !color(*bg)
-                || text.chars().any(unsafe_character)
-            {
-                return false;
-            }
-        }
-        true
+        (self.history_cursor.is_empty() || (!self.alternate && valid_cursor(&self.history_cursor)))
+            && valid_rows(&self.rows, true)
     }
 }
 
@@ -191,6 +263,8 @@ impl Frame {
 pub enum Reply {
     Catalog { panes: Vec<Pane> },
     Frame { frame: Frame },
+    History(HistoryPage),
+    Expired,
     Unchanged,
     Accepted,
     ReadOnly,
@@ -256,6 +330,84 @@ pub fn peer(stream: &std::os::unix::net::UnixStream) -> io::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_never_changes_a_legacy_request_or_unadvertised_frame() {
+        let legacy = format!(
+            r#"{{"op":"read","pane":"{}","known":"abc"}}"#,
+            "a".repeat(32)
+        );
+        let request: Request = serde_json::from_str(&legacy).unwrap();
+        assert!(request.valid());
+        assert!(!request.is_catalog());
+        assert_eq!(serde_json::to_string(&request).unwrap(), legacy);
+        let probe = Request::paged_catalog();
+        assert!(probe.valid() && probe.is_catalog());
+        assert_eq!(
+            serde_json::to_string(&probe).unwrap(),
+            r#"{"op":"read","pane":"","known":"jterm-history-v1"}"#
+        );
+        for known in ["", "jterm-history", "jterm-history-v2"] {
+            let other = Request::Read {
+                pane: String::new(),
+                known: known.into(),
+                pages: false,
+            };
+            assert!(!other.valid());
+        }
+        let encoded = r#"{"rows":[[]],"cols":20,"history":0,"alternate":false,"generation":1,"writable":false,"revision":"aaaaaaaaaaaaaaaa","clipped":false}"#;
+        let mut frame: Frame = serde_json::from_str(encoded).unwrap();
+        assert!(frame.valid());
+        assert_eq!(serde_json::to_string(&frame).unwrap(), encoded);
+        frame.history_cursor = "h1234567890abcdef0".into();
+        assert!(frame.valid());
+        frame.alternate = true;
+        assert!(!frame.valid());
+        frame.history_cursor.clear();
+        frame.rows.push(vec![]);
+        frame.history = 1;
+        assert!(!frame.valid());
+    }
+
+    #[test]
+    fn bounded_history_is_read_only_and_cannot_carry_cursor_paint() {
+        for cursor in ["", "a\n", "宽", "a/b", &"1".repeat(65)] {
+            let request = Request::History {
+                pane: "a".repeat(32),
+                generation: 1,
+                cursor: cursor.into(),
+            };
+            assert!(!request.valid());
+        }
+        let page = HistoryPage {
+            rows: vec![vec![Run("e\u{301}宽".into(), 5, -1, 0)]],
+            cols: 40,
+            cursor: String::new(),
+            clipped: false,
+        };
+        assert!(page.valid());
+        let mut data = serde_json::to_value(Reply::History(page)).unwrap();
+        assert_eq!(data["status"], "history");
+        assert_eq!(data["cursor"], "");
+        assert!(data.get("frame").is_none());
+        let Reply::History(mut page) = serde_json::from_value(data.clone()).unwrap() else {
+            panic!()
+        };
+        data["writable"] = true.into();
+        assert!(serde_json::from_value::<Reply>(data).is_err());
+        page.rows[0][0].3 = 16;
+        assert!(!page.valid());
+        page.rows[0][0].3 = 0;
+        page.rows[0][0].0 = "\x1b[31m".into();
+        assert!(!page.valid());
+        page.rows.clear();
+        assert!(!page.valid());
+        page.rows.resize(PAGE_ROWS, Vec::new());
+        assert!(page.valid());
+        page.rows.push(Vec::new());
+        assert!(!page.valid());
+    }
+
     #[test]
     fn text_cannot_smuggle_a_key_or_change_visual_order() {
         for text in [

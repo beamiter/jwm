@@ -51,6 +51,66 @@ pub fn choose(title: &str, rows: &[String]) -> RemoteResult<Option<usize>> {
     choose_at(title, rows, 0)
 }
 
+/// Copy for choice, confirmation and notice dialogs. Selection, hit testing and
+/// shortcuts always use stable row indices, independent of the labels.
+pub(crate) struct DialogLabels {
+    search: &'static [&'static str],
+    no_matches: &'static str,
+    navigation: &'static str,
+    scroll: &'static str,
+    done: &'static str,
+}
+
+pub(crate) const DEFAULT_LABELS: DialogLabels = DialogLabels {
+    search: &["Search"],
+    no_matches: "No matches",
+    navigation: "↑ ↓  Navigate    Enter  Select    Esc  Close",
+    scroll: "PgUp / PgDn or wheel  Scroll",
+    done: "Enter  Done",
+};
+
+pub(crate) const ZH_CN: DialogLabels = DialogLabels {
+    search: &["搜索选项", "搜索"],
+    no_matches: "没有匹配的选项",
+    navigation: "↑ ↓  移动    Enter  选择    Esc  关闭",
+    scroll: "PgUp / PgDn 或滚轮翻页",
+    done: "Enter  完成",
+};
+
+impl DialogLabels {
+    pub(crate) fn choose(
+        &'static self,
+        title: &str,
+        rows: &[String],
+    ) -> RemoteResult<Option<usize>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut dialog = choices(title, rows, 0, false)?;
+        dialog.labels = self;
+        dialog.run_choice()
+    }
+
+    pub(crate) fn notice(&'static self, title: &str, message: &str) -> RemoteResult<()> {
+        let mut dialog = Dialog::new(title, Mode::Notice(message))?;
+        dialog.labels = self;
+        dialog.run(&[])?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_choice(
+        &'static self,
+        title: &str,
+        message: &str,
+        back: &str,
+        action: &str,
+    ) -> RemoteResult<bool> {
+        let mut dialog = Dialog::new(title, Mode::Confirm(message, back, action))?;
+        dialog.labels = self;
+        Ok(matches!(dialog.run(&[])?, Answer::Confirmed))
+    }
+}
+
 pub fn choose_at(title: &str, rows: &[String], selected: usize) -> RemoteResult<Option<usize>> {
     choose_with_shortcuts(title, rows, selected, vec![])
 }
@@ -184,15 +244,11 @@ pub fn confirm_action(title: &str, message: &str, action: &str) -> RemoteResult<
 }
 
 pub fn confirm_choice(title: &str, message: &str, back: &str, action: &str) -> RemoteResult<bool> {
-    Ok(matches!(
-        Dialog::new(title, Mode::Confirm(message, back, action))?.run(&[])?,
-        Answer::Confirmed
-    ))
+    DEFAULT_LABELS.confirm_choice(title, message, back, action)
 }
 
 pub fn notice(title: &str, message: &str) -> RemoteResult<()> {
-    Dialog::new(title, Mode::Notice(message))?.run(&[])?;
-    Ok(())
+    DEFAULT_LABELS.notice(title, message)
 }
 
 /// Display a cancellable check without grabbing the keyboard while the network
@@ -338,6 +394,7 @@ enum Answer {
 
 struct Dialog<'a> {
     surface: Box<dyn canvas::Window>,
+    labels: &'static DialogLabels,
     width: usize,
     height: usize,
     title: &'a str,
@@ -451,6 +508,7 @@ impl<'a> Dialog<'a> {
         };
         Self {
             surface,
+            labels: &DEFAULT_LABELS,
             width,
             height,
             title,
@@ -920,7 +978,7 @@ impl<'a> Dialog<'a> {
             canvas.text(
                 PAD,
                 bottom - 20,
-                "PgUp / PgDn or wheel  Scroll",
+                self.labels.scroll,
                 12.0,
                 self.palette.muted_ink,
                 available,

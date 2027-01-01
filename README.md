@@ -581,9 +581,11 @@ report to a public issue.
 A single mobile page can list live Anvil, Forge, Ember, Frost and Aether
 tabs on multiple Linux machines. The phone receives a bounded text grid.
 Input targets the selected PTY even when another desktop window has focus.
-Tap the magnifier in read-only mode to pause and search the visible grid
-and its recent history. Close search to fetch a fresh frame. The keyboard
-menu can pin arrows and paging controls while input is enabled.
+Scroll away from the latest output or tap **历史** to browse the terminal's
+retained history. New output won't move your reading position. Tap the
+magnifier to search the loaded rows, then **回到实时** for a fresh frame.
+Review the live target before enabling input. The keyboard menu can pin
+arrows and paging controls.
 Use updated terminal binaries. Start with read-only access on trusted Wi-Fi.
 
 ```bash
@@ -597,6 +599,21 @@ across several machines, use `terminal invite` and `terminal host` with a
 dedicated JWM phone route. See [五终端手机遥控](docs/terminal-remote.zh-CN.md).
 With the updated binary on your PATH, `scripts/jterm-phone` guides you
 through sharing, invitations and revocation in Chinese.
+
+On a JWM X11 desktop with automatic phone access already enabled, use the
+existing relay and HTTPS port with a second, terminal-only browser pairing.
+Run the upgraded desktop service, then open the local management window.
+
+```bash
+jwm-remote terminal access manage
+```
+
+The phone bookmarks `/terminal/connect` on the same origin as the desktop
+bookmark `/connect`. The terminal service starts at login after pairing.
+`terminal access status` shows the address and permissions. `disable` stops
+automatic sharing and retains the pairing. `forget` removes it. To allow
+terminals while JWM stays locked, explicitly choose that permission during
+setup. The PC must stay awake, signed in and online.
 
 ## Control JWM from a phone
 

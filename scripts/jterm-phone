@@ -13,6 +13,29 @@ if [[ -z "$remote" ]] || ! "$remote" terminal --help >/dev/null 2>&1; then
     exit 1
 fi
 if (( $# )); then
+    case "$1" in
+        manage) shift; exec "$remote" terminal access manage "$@" ;;
+        check) shift; exec "$remote" terminal access check --zh "$@" ;;
+        pause) shift; exec "$remote" terminal access disable "$@" ;;
+        resume) shift; exec "$remote" terminal access resume "$@" ;;
+        status)
+            shift
+            if (( $# == 0 )); then
+                exec "$remote" terminal access status --zh
+            fi
+            exec "$remote" terminal access status "$@"
+            ;;
+        --help|-h)
+            printf '%s\n' '五终端手机远控' \
+                '  jterm-phone           打开中文向导' \
+                '  jterm-phone manage    选择权限、扫码配对、暂停或撤销' \
+                '  jterm-phone status    查看连接状态和固定地址' \
+                '  jterm-phone check     出门前检查公网书签能否打开' \
+                '  jterm-phone pause     暂停远控并保留配对' \
+                '  jterm-phone resume    按原来的应用和权限恢复' \
+                '  jterm-phone status --json    输出可供程序读取的状态' ''
+            ;;
+    esac
     exec "$remote" terminal "$@"
 fi
 if [[ ! -t 0 || ! -t 2 ]]; then
@@ -65,6 +88,9 @@ cat >&2 <<'END'
   3  网关 · 生成一台目标机的邀请
   4  目标机 · 使用邀请加入网关
   5  网关 · 撤销已配对的手机
+  6  五终端手机远控 · 使用已有 JWM 公网入口配对、暂停或撤销
+  7  查看五终端的固定网址和连接状态
+  8  出门前自检 · 通过公网中继打开五终端入口页
   0  退出
 END
 choice=0
@@ -129,7 +155,10 @@ case "$choice" in
             exit 0
         fi
         ;;
+    6) args=(access manage) ;;
+    7) args=(access status --zh) ;;
+    8) args=(access check --zh) ;;
     0) exit 0 ;;
-    *) echo "请选择 0 到 5。" >&2; exit 2 ;;
+    *) echo "请选择 0 到 8。" >&2; exit 2 ;;
 esac
 exec "$remote" terminal "${args[@]}"

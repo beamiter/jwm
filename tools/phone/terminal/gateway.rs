@@ -1,6 +1,6 @@
 //! Single-owner API. A fresh, acknowledged view of the same PTY is required
 //! for every input sequence. Neither the gateway nor the browser retries input.
-use super::{Directory, device, wire};
+use super::{Directory, access, device, wire};
 use crate::phone::{
     http::Request,
     session::{Grant, IDLE, Pair, Reply, SESSION_LIMIT},
@@ -9,7 +9,7 @@ use crate::picker_ui::PhoneWindow;
 use jwm::remote::RemoteResult;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -30,12 +30,25 @@ struct Read {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct History {
+    machine: String,
+    pane: String,
+    view: u32,
+    generation: u32,
+    cursor: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Write {
     machine: String,
     pane: String,
     view: u32,
     seq: u32,
     generation: u32,
+    // Older clients omit this hint. The terminal owner independently
+    // checks the last frame against the buffer still attached at dispatch.
+    alternate: Option<bool>,
     input: wire::Input,
 }
 
@@ -60,18 +73,74 @@ struct CatalogCursor {
     stamps: Vec<u64>,
 }
 
+#[derive(PartialEq, Eq)]
+enum ViewState {
+    Active,
+    Interrupted,
+    Retired,
+}
+
 struct View {
     id: u32,
     machine: String,
     pane: String,
-    retired: bool,
+    state: ViewState,
     owner: Option<u64>,
     frame: Option<Seen>,
+    history: HistoryWalk,
+}
+
+impl View {
+    fn retire(&mut self) {
+        self.state = ViewState::Retired;
+        self.frame = None;
+        self.history = HistoryWalk::default();
+    }
+}
+
+// Only retain continuation tokens issued to this view and generation, never
+// the contents. A bounded set lets a small phone discard and re-fetch pages.
+#[derive(Default)]
+struct HistoryWalk {
+    generation: u32,
+    cursors: VecDeque<String>,
+    reviewing: bool,
+}
+
+impl HistoryWalk {
+    fn live(&mut self, frame: &wire::Frame) {
+        if self.generation != frame.generation || frame.history_cursor.is_empty() {
+            self.cursors.clear();
+        }
+        self.generation = frame.generation;
+        if self.cursors.back() != Some(&frame.history_cursor) {
+            self.remember(&frame.history_cursor);
+        }
+        // A visible phone frame may have one newer poll already in flight
+        // as the user begins scrolling. Allow either continuation.
+        while self.cursors.len() > 2 {
+            self.cursors.pop_front();
+        }
+    }
+
+    fn remember(&mut self, cursor: &str) {
+        if cursor.is_empty() {
+            return;
+        }
+        if let Some(i) = self.cursors.iter().position(|old| old == cursor) {
+            self.cursors.remove(i);
+        }
+        if self.cursors.len() == 1024 {
+            self.cursors.pop_front();
+        }
+        self.cursors.push_back(cursor.into());
+    }
 }
 
 struct Seen {
     rows: RowIndex,
     generation: u32,
+    alternate: bool,
     revision: String,
     writable: bool,
     updated: Instant,
@@ -98,6 +167,8 @@ struct DeltaFrame<'a> {
     writable: bool,
     revision: &'a str,
     clipped: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    history_cursor: &'a str,
 }
 
 #[derive(Serialize)]
@@ -142,6 +213,7 @@ fn index_rows(frame: &wire::Frame, base: Option<&Seen>) -> Result<(RowIndex, Opt
                 writable: frame.writable,
                 revision: &frame.revision,
                 clipped: frame.clipped,
+                history_cursor: &frame.history_cursor,
             },
         })?)
     } else {
@@ -152,6 +224,8 @@ fn index_rows(frame: &wire::Frame, base: Option<&Seen>) -> Result<(RowIndex, Opt
 
 pub(in crate::phone) struct Gateway {
     pub(super) window: Option<PhoneWindow>,
+    pub(super) relayed: bool,
+    pub(super) automatic: Option<access::Service>,
     pub(in crate::phone) interrupted: Arc<AtomicBool>,
     grant: Grant,
     device: Option<device::Device>,
@@ -186,6 +260,8 @@ impl Gateway {
         };
         Self {
             window: None,
+            relayed: false,
+            automatic: None,
             interrupted: Arc::new(AtomicBool::new(false)),
             grant,
             device,
@@ -198,7 +274,7 @@ impl Gateway {
         }
     }
 
-    fn trusted(&self) -> bool {
+    pub(in crate::phone) fn trusted(&self) -> bool {
         self.device.as_ref().is_some_and(device::Device::trusted)
     }
 
@@ -217,17 +293,29 @@ impl Gateway {
         let now = Instant::now();
         if self.interrupted.swap(false, Ordering::AcqRel)
             && let Some(view) = &mut self.view
+            && view.state == ViewState::Active
         {
             // A new connection can keep an unexpired login. A prior write
             // lease cannot survive, even when the target PTY is local.
-            view.retired = true;
-            view.frame = None;
+            let was_live = view.frame.is_some();
+            view.retire();
+            if was_live {
+                view.state = ViewState::Interrupted;
+            }
         }
         if self.grant.expired(now) {
             self.disconnect();
         }
         if matches!(self.grant, Grant::Closed) {
             return Ok(false);
+        }
+        if let Some(service) = &mut self.automatic {
+            let Some(device) = &self.device else {
+                return Ok(false);
+            };
+            if !service.active(device, matches!(self.grant, Grant::Paired { .. }))? {
+                return Ok(false);
+            }
         }
         if let Some(window) = &mut self.window {
             let (paired, seconds, attempts) = self.grant.progress(now);
@@ -263,21 +351,53 @@ impl Gateway {
         match request.path.as_str() {
             "/challenge" => {
                 return match &mut self.device {
-                    Some(device) => json(device.challenge(now)),
+                    Some(device) => {
+                        let mut challenge = device.challenge(now);
+                        if self.automatic.is_some() {
+                            challenge["qr_only"] = true.into();
+                        }
+                        json(challenge)
+                    }
                     None => json(json!({"temporary":true})),
                 };
             }
             "/pair" => {
                 let token = match parse::<Pair>(&request.body)? {
                     Pair::Pin { pin } => {
+                        if self.automatic.is_some() {
+                            return Err(403);
+                        }
                         let token = self.grant.pair(&pin, now)?.to_owned();
                         // A PIN never persists a browser or leaves the QR usable.
                         self.device = None;
                         token
                     }
                     Pair::Device(proof) => {
+                        if let Some(service) = &mut self.automatic
+                            && !service.current().unwrap_or(false)
+                        {
+                            self.grant = Grant::Closed;
+                            return Err(401);
+                        }
                         let device = self.device.as_mut().ok_or(401u16)?;
-                        if !device.verify(proof, now).map_err(|_| 503u16)? {
+                        if let Some(service) = &mut self.automatic {
+                            let verified = device
+                                .verify_with(proof, now, |binding| service.prepare(binding))
+                                .and_then(|ok| {
+                                    if ok {
+                                        service.approve(device)?;
+                                    }
+                                    Ok(ok)
+                                });
+                            match verified {
+                                Ok(true) => {}
+                                Ok(false) => return Err(401),
+                                Err(_) => {
+                                    self.grant = Grant::Closed;
+                                    return Err(503);
+                                }
+                            }
+                        } else if !device.verify(proof, now).map_err(|_| 503u16)? {
                             return Err(401);
                         }
                         self.grant.issue(now).to_owned()
@@ -290,7 +410,9 @@ impl Gateway {
                 return json(
                     json!({"token":token, "remembered":self.trusted(), "control":self.allow_input,
                         "lifetime": SESSION_LIMIT.as_secs(), "idle": IDLE.as_secs(),
-                        "delta":true, "catalog":true, "max_input":wire::MAX_INPUT_TEXT}),
+                        "relayed": self.relayed, "automatic": self.automatic.is_some(),
+                        "delta":true, "catalog":true, "history":true, "screen_bound":true,
+                        "max_input":wire::MAX_INPUT_TEXT}),
                 );
             }
             _ => (),
@@ -306,6 +428,7 @@ impl Gateway {
             }
             "/list" => self.list(request.catalog),
             "/frame" => self.frame(parse(&request.body)?),
+            "/history" => self.history(parse(&request.body)?),
             "/input" => self.input(parse(&request.body)?, now),
             _ => Err(404),
         }
@@ -374,27 +497,40 @@ impl Gateway {
                 id: view,
                 machine,
                 pane: pane.clone(),
-                retired: false,
+                state: ViewState::Active,
                 owner: None,
                 frame: None,
+                history: HistoryWalk::default(),
             });
         }
         let current = self.view.as_mut().unwrap();
-        if current.retired {
-            return json(wire::Reply::Gone);
-        }
         let Some(owner) = dir.owner(&pane) else {
-            current.frame = None;
-            current.retired = true;
+            current.retire();
             return json(wire::Reply::Gone);
         };
+        if current.state != ViewState::Active {
+            // After a transport interruption only, offer one immediate
+            // full read on a *new* view if this registration still owns
+            // the same PTY. Old clients can handle the usual gone status.
+            let retry = current.state == ViewState::Interrupted && current.owner == Some(owner);
+            current.retire();
+            if retry {
+                return json(json!({"status":"gone", "retry_view":true}));
+            }
+            return json(wire::Reply::Gone);
+        }
         // A silent broker reconnect can occur between heartbeats. Require
         // a new phone view and local unlock even if the PTY survived it.
         // Busy and rejected writes invalidate the frame, not the owner binding.
         if *current.owner.get_or_insert(owner) != owner {
-            current.frame = None;
-            current.retired = true;
+            current.retire();
             return json(wire::Reply::Gone);
+        }
+        // A canceled live poll can cross the first history page in transit.
+        // It must neither erase issued continuations nor restore input. An
+        // explicit full read or a new view can resume live output.
+        if current.history.reviewing && !known.is_empty() {
+            return json(wire::Reply::Busy);
         }
         if current
             .frame
@@ -404,10 +540,24 @@ impl Gateway {
             known.clear();
         }
         let full = known.is_empty();
-        let mut reply = dir.bound(wire::Request::Read { pane, known }, Some(owner));
+        let mut reply = dir.bound(
+            wire::Request::Read {
+                pane,
+                known,
+                pages: true,
+            },
+            Some(owner),
+        );
         match &mut reply {
             wire::Reply::Frame { frame } => {
                 frame.writable &= self.allow_input;
+                if current.frame.is_none() {
+                    // A fresh live frame after a historical read or an
+                    // interrupted view starts a new walk, even if a client
+                    // elects to reuse its existing numeric view.
+                    current.history = HistoryWalk::default();
+                }
+                current.history.live(frame);
                 let (rows, patch) = if delta {
                     let base = current
                         .frame
@@ -420,6 +570,7 @@ impl Gateway {
                 current.frame = Some(Seen {
                     rows,
                     generation: frame.generation,
+                    alternate: frame.alternate,
                     revision: frame.revision.clone(),
                     writable: frame.writable && self.allow_input,
                     updated: Instant::now(),
@@ -433,7 +584,54 @@ impl Gateway {
                     seen.updated = Instant::now();
                 }
             }
+            wire::Reply::Gone => current.retire(),
             _ => current.frame = None,
+        }
+        json(reply)
+    }
+
+    fn history(&mut self, read: History) -> Result<Reply, u16> {
+        if read.view == 0 || read.generation == 0 || !wire::valid_cursor(&read.cursor) {
+            return Err(400);
+        }
+        let current = self.view.as_mut().ok_or(409u16)?;
+        if current.id != read.view || current.machine != read.machine || current.pane != read.pane {
+            return Err(409);
+        }
+        let dir = self.machines.get(&read.machine).ok_or(404u16)?;
+        let owner = current.owner.ok_or(409u16)?;
+        if current.state != ViewState::Active || dir.owner(&read.pane) != Some(owner) {
+            current.retire();
+            return json(wire::Reply::Gone);
+        }
+        if current.history.generation != read.generation
+            || !current.history.cursors.contains(&read.cursor)
+        {
+            return json(wire::Reply::Expired);
+        }
+        // Keep the view and owner, but not its write lease. A user reading
+        // slowly can request another page without polling or renewing a live
+        // frame. Returning to input always requires a fresh full live frame.
+        current.frame = None;
+        current.history.reviewing = true;
+        let reply = dir.bound(
+            wire::Request::History {
+                pane: read.pane,
+                generation: read.generation,
+                cursor: read.cursor.clone(),
+            },
+            Some(owner),
+        );
+        match &reply {
+            wire::Reply::History(page) => {
+                if page.cursor == read.cursor {
+                    return json(wire::Reply::Expired);
+                }
+                current.history.remember(&read.cursor);
+                current.history.remember(&page.cursor);
+            }
+            wire::Reply::Gone => current.retire(),
+            _ => {}
         }
         json(reply)
     }
@@ -441,6 +639,12 @@ impl Gateway {
     fn input(&mut self, write: Write, now: Instant) -> Result<Reply, u16> {
         if !self.allow_input {
             return Err(403);
+        }
+        if let Some(service) = &mut self.automatic
+            && !service.current().unwrap_or(false)
+        {
+            self.grant = Grant::Closed;
+            return Err(401);
         }
         if let Some(device) = &mut self.device
             && !device.refresh().unwrap_or(false)
@@ -462,6 +666,7 @@ impl Gateway {
             || current.machine != write.machine
             || current.pane != write.pane
             || seen.generation != write.generation
+            || write.alternate.is_some_and(|shown| shown != seen.alternate)
             || now.saturating_duration_since(seen.updated) > VIEW_LEASE
         {
             return Err(409);
@@ -478,7 +683,9 @@ impl Gateway {
             },
             Some(current.owner.ok_or(409u16)?),
         );
-        if !matches!(reply, wire::Reply::Accepted) {
+        if matches!(reply, wire::Reply::Gone) {
+            current.retire();
+        } else if !matches!(reply, wire::Reply::Accepted) {
             current.frame = None;
         }
         json(reply)
@@ -497,6 +704,42 @@ mod tests {
     }
 
     #[test]
+    fn history_retains_visible_and_in_flight_cursors_then_bounded_pages() {
+        let mut frame = wire::Frame {
+            rows: vec![vec![]],
+            cols: 40,
+            history: 0,
+            alternate: false,
+            generation: 7,
+            writable: false,
+            revision: "a".repeat(16),
+            clipped: false,
+            history_cursor: String::new(),
+        };
+        let mut walk = HistoryWalk::default();
+        for id in ["one", "two", "three", "three"] {
+            frame.history_cursor = id.into();
+            walk.live(&frame);
+        }
+        assert_eq!(walk.cursors, ["two", "three"]);
+        for n in 0..1100 {
+            walk.remember(&format!("row{n}"));
+        }
+        assert_eq!(walk.cursors.len(), 1024);
+        assert_eq!(walk.cursors.front().unwrap(), "row76");
+        walk.remember("row76");
+        assert_eq!(walk.cursors.len(), 1024);
+        assert_eq!(walk.cursors.back().unwrap(), "row76");
+        frame.generation += 1;
+        walk.live(&frame);
+        assert_eq!(walk.cursors, ["three"]);
+        frame.history_cursor.clear();
+        frame.alternate = true;
+        walk.live(&frame);
+        assert!(walk.cursors.is_empty());
+    }
+
+    #[test]
     fn delta_round_trip_preserves_scrolling_styles_and_metadata() {
         let mut frame = wire::Frame {
             rows: (0..72)
@@ -509,6 +752,7 @@ mod tests {
             writable: true,
             revision: "1234567890abcdef".into(),
             clipped: false,
+            history_cursor: "h1234567890abcdef0".into(),
         };
         let (rows, patch) = index_rows(&frame, None).unwrap();
         assert!(patch.is_none());
@@ -516,6 +760,7 @@ mod tests {
         let seen = Seen {
             rows,
             generation: frame.generation,
+            alternate: frame.alternate,
             revision: frame.revision.clone(),
             writable: true,
             updated: Instant::now(),
@@ -524,6 +769,7 @@ mod tests {
         frame.rows[1][0].3 = 16;
         frame.rows.push(vec![]);
         frame.revision = "abcdef1234567890".into();
+        frame.history_cursor = "h1234567890abcdf00".into();
         frame.writable = false;
         frame.clipped = true;
         let (_, Some(Reply::Json(payload))) = index_rows(&frame, Some(&seen)).unwrap() else {
