@@ -409,7 +409,7 @@ fn open_member_from(
     root: &Path,
     identity: (u64, u64),
     path: &Path,
-    mut parent: File,
+    parent: File,
 ) -> Result<File, String> {
     let relative = path
         .strip_prefix(root)
@@ -417,6 +417,82 @@ fn open_member_from(
     if FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?).identity() != identity {
         return Err("搜索结果所属目录已被替换。".into());
     }
+    // Canonical nested paths can be resolved in one kernel walk. Keep
+    // the per-component fallback for older kernels and paths whose spelling
+    // Path::components would normalize (or whose length is excessive).
+    if let Some(file) = open_nested_member(&parent, relative)? {
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("搜索结果不是普通笔记文件。".into());
+        }
+        check_root(root, identity)?;
+        return Ok(file);
+    }
+    open_member_components(root, identity, relative, parent)
+}
+
+#[cfg(test)]
+thread_local! {
+    static NESTED_OPEN_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn open_nested_member(parent: &File, relative: &Path) -> Result<Option<File>, String> {
+    #[cfg(test)]
+    if NESTED_OPEN_BASELINE.get() {
+        return Ok(None);
+    }
+    let bytes = relative.as_os_str().as_bytes();
+    if bytes.len() > 2048
+        || !bytes.contains(&b'/')
+        || bytes
+            .split(|&b| b == b'/')
+            .any(|part| part.is_empty() || part == b"." || part == b".." || part.contains(&0))
+    {
+        return Ok(None);
+    }
+    let name = std::ffi::CString::new(bytes).map_err(|_| "无效的笔记路径。")?;
+    // Linux open_how ABI: three u64 fields; no creation mode.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64,
+        mode: 0,
+        resolve: libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH,
+    };
+    // SAFETY: the live dirfd, NUL-terminated path and fixed ABI struct
+    // outlive the syscall. No creation flag is set.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        // Only lack of syscall support permits the existing component walk.
+        // A refusal, symlink, escape, or transient race is not retried.
+        if error.raw_os_error() == Some(libc::ENOSYS) {
+            return Ok(None);
+        }
+        return Err(error.to_string());
+    }
+    // SAFETY: a successful open returns a newly owned descriptor.
+    Ok(Some(unsafe {
+        <File as std::os::fd::FromRawFd>::from_raw_fd(fd as i32)
+    }))
+}
+
+fn open_member_components(
+    root: &Path,
+    identity: (u64, u64),
+    relative: &Path,
+    mut parent: File,
+) -> Result<File, String> {
     let mut parts = relative.components().peekable();
     if parts.peek().is_none() {
         return Err("搜索结果不是普通笔记文件。".into());
@@ -3640,6 +3716,78 @@ needle",
     }
 
     #[test]
+    fn nested_openat2_preserves_component_witnesses() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        let fixture = Fixture::new("openat2-exact");
+        let root = fixture.root();
+        let sub = root.join("中/sub");
+        fs::create_dir_all(&sub).unwrap();
+        let raw = sub.join(std::ffi::OsString::from_vec(b"raw-\xff.md".to_vec()));
+        fs::write(&raw, "exact").unwrap();
+        symlink(&raw, sub.join("alias.md")).unwrap();
+        symlink(&sub, root.join("link")).unwrap();
+        let fifo = sub.join("fifo.md");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let identity = FileVersion::from(&directory(&root).unwrap().metadata().unwrap()).identity();
+        for path in [
+            raw.clone(),
+            sub.join("alias.md"),
+            root.join("link").join(raw.file_name().unwrap()),
+            fifo,
+            sub.join("missing.md"),
+            sub.clone(),
+            sub.join("../sub").join(raw.file_name().unwrap()),
+            sub.join(std::ffi::OsString::from_vec(b"nul\0.md".to_vec())),
+        ] {
+            let relative = path.strip_prefix(&root).unwrap();
+            let a = open_member_components(&root, identity, relative, directory(&root).unwrap());
+            let b = open_member(&root, identity, &path);
+            assert_eq!(a.is_ok(), b.is_ok(), "{path:?}");
+            if let (Ok(a), Ok(b)) = (a, b) {
+                assert_eq!(
+                    FileVersion::from(&a.metadata().unwrap()),
+                    FileVersion::from(&b.metadata().unwrap())
+                );
+            }
+        }
+        let parent = directory(&root).unwrap();
+        let relative = raw.strip_prefix(&root).unwrap();
+        // If supported, the fast route itself is exercised, not just the
+        // compatibility fallback. A kernel without openat2 is still valid.
+        if let Some(file) = open_nested_member(&parent, relative).unwrap() {
+            assert_eq!(
+                FileVersion::from(&file.metadata().unwrap()),
+                FileVersion::from(&fs::metadata(&raw).unwrap())
+            );
+            let fd_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+            let status_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            assert!(fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC != 0);
+            assert!(status_flags >= 0 && status_flags & libc::O_NONBLOCK != 0);
+            assert_eq!(status_flags & libc::O_ACCMODE, libc::O_RDONLY);
+            println!("NOTES_OPENAT2_NATIVE=1");
+        } else {
+            println!("NOTES_OPENAT2_NATIVE=0");
+        }
+        for spelling in ["plain.md", "a/./b.md", "a//b.md", "a/../b.md", "a/b.md/"] {
+            assert!(
+                open_nested_member(&parent, Path::new(spelling))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let oversized = "a/".repeat(1025) + "x.md";
+        assert!(
+            open_nested_member(&parent, Path::new(&oversized))
+                .unwrap()
+                .is_none()
+        );
+        fs::rename(&root, fixture.0.join("retired")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(open_member_from(&root, identity, &raw, parent).is_err());
+    }
+
+    #[test]
     #[ignore = "paired opened-path verification, not GUI or complete search latency"]
     fn benchmark_descriptor_relative_member_open() {
         let fixture = Fixture::new("openat-bench");
@@ -3691,6 +3839,124 @@ needle",
                         "NOTES_OPEN_PAIR {depth},{aa},{trial},{:.6},{:.6}",
                         ms[0], ms[1]
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired opened-path verification, not GUI or complete search latency"]
+    fn benchmark_nested_openat2() {
+        let fixture = Fixture::new("openat-bench");
+        let root = fixture.root();
+        let identity = FileVersion::from(&directory(&root).unwrap().metadata().unwrap()).identity();
+        for depth in [0, 2, 8] {
+            let mut paths = Vec::new();
+            for i in 0..10_000 {
+                let mut path = root.clone();
+                for level in 0..depth {
+                    path.push(format!("dir-{level}-{}", i / 100));
+                }
+                fs::create_dir_all(&path).unwrap();
+                path.push(format!("note-{depth}-{i:05}.md"));
+                fs::write(&path, "# Exact\nneedle").unwrap();
+                paths.push(path);
+            }
+            let expected: Vec<_> = paths
+                .iter()
+                .map(|p| FileVersion::from(&fs::metadata(p).unwrap()))
+                .collect();
+            for aa in [false, true] {
+                for trial in 0..if aa { 6 } else { 14 } {
+                    let mut ms = [0.; 2];
+                    for arm in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        NESTED_OPEN_BASELINE.set(arm == 0 || aa);
+                        let start = Instant::now();
+                        let actual = paths
+                            .iter()
+                            .map(|p| {
+                                let file = open_member(&root, identity, p).unwrap();
+                                FileVersion::from(&file.metadata().unwrap())
+                            })
+                            .collect::<Vec<_>>();
+                        ms[arm] = start.elapsed().as_secs_f64() * 1000.;
+                        NESTED_OPEN_BASELINE.set(false);
+                        assert_eq!(actual, expected);
+                    }
+                    println!(
+                        "NOTES_OPENAT2_PAIR {depth},{aa},{trial},{:.6},{:.6}",
+                        ms[0], ms[1]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired full indexed scan, actual files and SQLite; not GUI"]
+    fn benchmark_nested_openat2_indexed() {
+        let fixture = Fixture::new("openat2-indexed");
+        let root = fixture.root();
+        let mut nested = root.clone();
+        for level in 0..8 {
+            nested.push(format!("directory-{level}-中文"));
+        }
+        fs::create_dir_all(&nested).unwrap();
+        for i in 0..20_000 {
+            fs::write(
+                nested.join(format!("{:05}.md", i * 7919 % 20_000)),
+                format!(
+                    "# Note {i}\nallnotes {}\n",
+                    if i % 10 == 0 {
+                        "sparsematch"
+                    } else {
+                        "ordinary"
+                    }
+                ),
+            )
+            .unwrap();
+        }
+        let cache = fixture.cache().join("shared");
+        let run = |cache: &Path, query: &str, old| {
+            NESTED_OPEN_BASELINE.set(old);
+            let _phases = PhaseGuard::enable();
+            let start = Instant::now();
+            let value = indexed_with_observed_layout(
+                &root,
+                None,
+                cache,
+                query,
+                Arc::new(AtomicBool::new(false)),
+                OBSERVED_ID_DDL,
+            )
+            .unwrap();
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            NESTED_OPEN_BASELINE.set(false);
+            assert!(value.index_error.is_none());
+            (value, ms)
+        };
+        let (x, _) = run(&cache, "allnotes", true);
+        let (y, _) = run(&cache, "allnotes", false);
+        assert_eq!(x.rows, y.rows);
+        assert_eq!(x.versions, y.versions);
+        for (query, expected) in [("sparsematch", 2000), ("allnotes", 20_000)] {
+            for aa in [true, false] {
+                for trial in 0..if aa { 4 } else { 12 } {
+                    let ((x, xms), (y, yms)) = if trial % 2 == 0 {
+                        (run(&cache, query, true), run(&cache, query, aa))
+                    } else {
+                        let y = run(&cache, query, aa);
+                        (run(&cache, query, true), y)
+                    };
+                    assert_eq!(x.rows.len(), expected);
+                    assert_eq!(x.rows, y.rows);
+                    assert_eq!(x.versions, y.versions);
+                    assert_eq!(x.metrics.observed, 20_000);
+                    assert_eq!(x.metrics.observed, y.metrics.observed);
+                    assert_eq!(x.metrics.read_files, 0);
+                    assert_eq!(y.metrics.read_files, 0);
+                    assert!(x.metrics.fts_used && y.metrics.fts_used);
+                    println!("NOTES_OPENAT2_INDEXED {query},{aa},{trial},{xms:.6},{yms:.6}");
                 }
             }
         }
