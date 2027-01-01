@@ -1654,6 +1654,48 @@ async function replacementDuringWrite(page, fixture) {
   console.log("ok  late, lost and rejected receipts keep a replacement terminal unselected");
 }
 
+async function firstHistoryPull(page, fixture) {
+  // A small desktop split fits in the phone viewport. When older rows
+  // arrive, the last frame still needs to overlap the first history page.
+  fixture.rows = logs(fixture.first, 13);
+  await connect(page, fixture);
+  await open(page);
+  for (const mode of ["fast", "delayed", "button"]) {
+    if (mode === "delayed") await page.tap("#wrap");
+    await arm(page);
+    const screen = page.locator("#screen");
+    assert(await screen.evaluate(s => s.clientHeight === s.scrollHeight));
+    const pending = fixture.arrival("history");
+    let resume;
+    if (mode === "delayed") fixture.holdHistory = new Promise(resolve => { resume = resolve; });
+    try {
+      if (mode === "button") await page.tap("#history");
+      else await pullScreen(page);
+      await pending;
+    } finally {
+      fixture.holdHistory = null;
+      resume?.();
+    }
+    await page.waitForFunction(() => document.getElementById("rows").childElementCount === 109);
+    await page.waitForFunction(() => document.getElementById("screen").scrollTop > 0);
+    const visible = await screen.evaluate(s => {
+      const area = s.getBoundingClientRect();
+      return Array.from(s.querySelectorAll("#rows > div")).filter(line => {
+        const rect = line.getBoundingClientRect();
+        return rect.top >= area.top - 1 && rect.bottom <= area.bottom + 1;
+      }).map(line => line.innerText.slice(3, 9));
+    });
+    assert(visible.includes("004607") && visible.includes("004608"),
+      mode + " first history boundary skipped, visible " + visible[0] + "–" + visible.at(-1));
+    assert(await page.isHidden("#text"));
+    await page.tap("#bottom");
+    await page.waitForSelector('#live[data-state="ok"]');
+  }
+  assert.equal(fixture.history.length, 3);
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  short live pane and first history page overlap on quick, delayed and explicit reads");
+}
+
 async function shortHistory(page, fixture) {
   fixture.pageRows = 3;
   fixture.rows = logs(fixture.first, 3);
@@ -2984,6 +3026,7 @@ async function run() {
     await new Fixture("", false).run(browser, draftSurface);
     await new Fixture("/terminal", true).run(browser, rejectedScreen);
     await new Fixture("/terminal", true).run(browser, replacementDuringWrite);
+    await new Fixture("/terminal", true).run(browser, firstHistoryPull);
     await new Fixture("", false).run(browser, shortHistory);
     await new Fixture("", false).run(browser, edges);
     await new Fixture("", false).run(browser, layout);

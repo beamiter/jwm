@@ -1289,13 +1289,20 @@
       rememberSpot(t.screenRead);
     }
   }
-  function restoreSpot(book, spot) {
+  function restoreSpot(book, spot, step = 0) {
+    let change = step;
     if (spot?.line.isConnected && spot.height) {
       const rect = spot.line.getBoundingClientRect();
       const offset = spot.offset < 0 ? spot.offset * rect.height / spot.height : spot.offset;
-      const change = rect.top - screen.getBoundingClientRect().top - offset;
-      if (Math.abs(change) >= .5) screen.scrollTop += change;
+      // The history header already pushed the first row down. Count that
+      // space toward the requested overlap, even on a short landscape pane.
+      if (step < 0 && offset > 0) change = Math.min(0, step + offset);
+      change += rect.top - screen.getBoundingClientRect().top - offset;
     }
+    // Apply the anchor and the gesture together. With a short live frame,
+    // a separate restore would hit the end of the scroll range first and
+    // the following relative scroll would skip part of the new page.
+    if (Math.abs(change) >= .5) screen.scrollTop += change;
     rememberSpot(book);
   }
   function displayRows(frame) {
@@ -1360,8 +1367,7 @@
     if (target.frame.codex && !target.fullOutput) decorateCodex(target, frozenRows(target));
     historyControls(book);
     const still = Math.abs(screen.scrollTop - origin) < 3;
-    restoreSpot(book, spot);
-    if (step && still) screen.scrollBy(0, step);
+    restoreSpot(book, spot, still ? step : 0);
     return true;
   }
   function edgeCursor(book, edge) {
@@ -1469,7 +1475,7 @@
     $("find").title = active ? "查找本段历史" : "暂停并查找画面";
     $("find").setAttribute("aria-label", $("find").title);
   }
-  function beginHistory(t, jump = false) {
+  function beginHistory(t, jump = 0) {
     if (!t?.ready || !t.frame || t.frame.alternate || t.browse || writing || composing || editor ||
         inactive() || !$("find-bar").hidden) return;
     const spot = readingSpot();
@@ -1489,7 +1495,7 @@
     if (jump) {
       // When the whole current frame fits, a swipe or History tap must
       // actually reveal an older passage, even on a slow first request.
-      const step = screen.scrollTop - Math.max(48, screen.clientHeight * .8);
+      const step = screen.scrollTop - jump;
       screen.scrollTop = Math.max(0, step);
       loadPage(t, "older", Math.min(0, step));
     } else nearEdge(t, "older");
@@ -1497,9 +1503,14 @@
   function returnLive(t) {
     restart(t, t.browse.draft);
   }
-  $("history").onclick = () => beginHistory(target, true);
-  $("older").onclick = () => loadPage(target, "older", -screen.clientHeight * .75);
-  $("newer").onclick = () => loadPage(target, "newer", screen.clientHeight * .75);
+  $("history").onclick = () => beginHistory(target, screen.clientHeight * .75);
+  function historyStep() {
+    // Leave two rows above the floating return button when paging by tap.
+    const bottom = $("bottom").getBoundingClientRect().top - screen.getBoundingClientRect().top;
+    return Math.max(screen.clientHeight / 2, bottom - font * 3);
+  }
+  $("older").onclick = () => loadPage(target, "older", -historyStep());
+  $("newer").onclick = () => loadPage(target, "newer", historyStep());
   // Let the browser pan long lines and move through the phone's own
   // viewport first. Only the unused part of an intentional vertical drag
   // can turn into a wheel gesture, never inertia, zoom or a programmatic
@@ -1514,7 +1525,7 @@
         window.visualViewport?.scale > 1.02 || hasSelection() || !$("find-bar").hidden) return;
     const touch = event.touches[0];
     const wheel = event.isTrusted && t.frame.codex?.mouse && codexReady(t) && !pageHold;
-    pull = {x:touch.clientX, y:touch.clientY, view:t.view, id:touch.identifier, wheel,
+    pull = {x:touch.clientX, y:touch.clientY, view:t.view, id:touch.identifier, wheel, reviewing:!!t.browse,
       older:Math.max(0, screen.scrollTop),
       newer:Math.max(0, screen.scrollHeight - screen.clientHeight - screen.scrollTop)};
   }, {passive:true});
@@ -1527,23 +1538,6 @@
     }
     const touch = event.touches[0], dy = touch.clientY - pull.y, dx = Math.abs(touch.clientX - pull.x);
     if (dx > 20 && dx > Math.abs(dy)) pull = null;
-    if (!pull || Math.abs(dy) <= 28 || Math.abs(dy) <= dx * 1.5) return;
-    if (pull.wheel) return;
-    const edge = dy > 0 ? "older" : "newer", atEdge = pull[edge] <= 1;
-    const explain = atEdge && dy > 0 && !target.browse && !target.frame.history_cursor;
-    if (explain && dy < 56) return;
-    pull = null;
-    if (!atEdge) return;
-    if (target.browse) loadPage(target, edge, screen.clientHeight * (dy > 0 ? -.75 : .75));
-    else if (dy > 0 && target.frame.history_cursor) beginHistory(target, true);
-    else if (explain && target.ready && target.topHint !== surface(target.frame) &&
-             !writing && !composing && $("toast").hidden && !sheet.open) {
-      target.topHint = surface(target.frame);
-      if (!target.frame.alternate) toast("已到可读记录开头");
-      else if (target.frame.codex?.mouse && canArm(target)) toast("启用输入后可继续滑动，回看电脑上的 Codex 记录");
-      else if (target.armed) toast("全屏应用自行翻页。若支持，可固定翻页键后点 PgUp。");
-      else toast("全屏应用自行管理历史。点右上角「…」查看翻页说明。");
-    }
   }, {passive:true});
   screen.addEventListener("touchcancel", () => { pull = null; }, {passive:true});
   // Wheel ticks move desktop grid rows. On a phone a grid row can fill
@@ -1601,12 +1595,32 @@
   screen.addEventListener("touchend", event => {
     const p = pull, t = target;
     pull = null;
-    if (!p?.wheel || !event.isTrusted || event.touches.length || event.changedTouches.length !== 1 ||
-        t?.view !== p.view || !codexReady(t) || !t.frame.alternate || !t.frame.codex.mouse ||
-        sheet.open || pageHold || hasSelection() || window.visualViewport?.scale > 1.02) return;
-    const touch = event.changedTouches[0], dy = touch.clientY - p.y;
-    const extra = Math.abs(dy) - (dy > 0 ? p.older : p.newer);
-    if (p.id !== touch.identifier || extra < 42 || Math.abs(dy) < Math.abs(touch.clientX - p.x) * 1.6) return;
+    if (!p || event.touches.length || event.changedTouches.length !== 1 || t?.view !== p.view ||
+        !t.frame || sheet.open || pageHold || hasSelection() || window.visualViewport?.scale > 1.02 ||
+        !$("find-bar").hidden) return;
+    const touch = event.changedTouches[0], dy = touch.clientY - p.y, dx = Math.abs(touch.clientX - p.x);
+    if (p.id !== touch.identifier || Math.abs(dy) <= 28 || Math.abs(dy) <= dx * 1.5) return;
+    const edge = dy > 0 ? "older" : "newer";
+    if (!p.wheel) {
+      // Only pull at an existing edge. Inserting a page on touchmove lets
+      // the browser pan through it again before the same finger lifts.
+      if (p[edge] > 1 || p.reviewing !== !!t.browse) return;
+      const amount = Math.min(Math.abs(dy), screen.clientHeight * .75);
+      if (t.browse) loadPage(t, edge, dy > 0 ? -amount : amount);
+      else if (dy > 0 && t.frame.history_cursor) beginHistory(t, amount);
+      else if (dy >= 56 && t.ready && t.topHint !== surface(t.frame) &&
+               !writing && !composing && $("toast").hidden) {
+        t.topHint = surface(t.frame);
+        if (!t.frame.alternate) toast("已到可读记录开头");
+        else if (t.frame.codex?.mouse && canArm(t)) toast("启用输入后可继续滑动，回看电脑上的 Codex 记录");
+        else if (t.armed) toast("全屏应用自行翻页。若支持，可固定翻页键后点 PgUp。");
+        else toast("全屏应用自行管理历史。点右上角「…」查看翻页说明。");
+      }
+      return;
+    }
+    if (!event.isTrusted || !codexReady(t) || !t.frame.alternate || !t.frame.codex.mouse) return;
+    const extra = Math.abs(dy) - p[edge];
+    if (extra < 42 || Math.abs(dy) < dx * 1.6) return;
     const lines = wheelRows(t, dy > 0, extra);
     follow = false;
     $("bottom").hidden = false;
