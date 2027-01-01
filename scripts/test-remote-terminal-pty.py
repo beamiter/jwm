@@ -585,6 +585,10 @@ def main():
     parser.add_argument('--codex-view', choices=('fullscreen', 'inline', 'legacy-frost'))
     parser.add_argument('--codex-hold', action='store_true',
                         help='touch and hold the page keys in a full-screen Codex session')
+    parser.add_argument('--codex-swipe', action='store_true',
+                        help='swipe actual full-screen Codex history both ways in the original layout')
+    parser.add_argument('--codex-activity', action='store_true',
+                        help='tap native or inline activity groups, submit a multiline prompt and open /')
     parser.add_argument('--codex-lines', type=int, help='numbered response lines, 180 to 512')
     parser.add_argument('--aether-scrollback', type=int,
                         help='physical rows kept by the private Aether fixture, e.g. 4096 for long wrapped replies')
@@ -611,6 +615,10 @@ def main():
         args.codex_view = args.codex_view or 'fullscreen'
         if args.codex_hold and args.codex_view != 'fullscreen':
             parser.error('--codex-hold requires a current full-screen Codex session')
+        if args.codex_swipe and (args.codex_hold or args.codex_view != 'fullscreen'):
+            parser.error('--codex-swipe requires full-screen Codex without --codex-hold')
+        if args.codex_activity and (args.codex_hold or args.codex_swipe or args.codex_view == 'legacy-frost'):
+            parser.error('--codex-activity requires a separate current CLI session')
         args.codex_lines = args.codex_lines or 210
         # Isolate all processes before starting the private WM and CLI. An
         # existing test network namespace can be reused only with loopback.
@@ -620,8 +628,8 @@ def main():
                                   'ip link set lo up; exec "$@"', 'sh', sys.executable, '-Bu', *sys.argv])
         if {device for _, device in socket.if_nameindex()} != {'lo'}:
             parser.error('the offline CLI requires a private loopback-only namespace')
-    elif args.codex_view or args.codex_lines is not None or args.codex_hold:
-        parser.error('pass --codex PATH with --codex-view, --codex-lines or --codex-hold')
+    elif args.codex_view or args.codex_lines is not None or args.codex_hold or args.codex_swipe or args.codex_activity:
+        parser.error('pass --codex PATH with the Codex test options')
     if args.fresh_login and not args.jwm:
         parser.error('--fresh-login requires --jwm in a private test session')
     if args.browser_away and (not 0 < args.browser_away <= 14400 or args.rounds < 2):
@@ -637,9 +645,11 @@ def main():
     lab = runpy.run_path(str(args.core_dir / 'scripts/native-terminal-remote-smoke.py'))
     callback = partial(exercise, fixture_lib=access, lab=lab, options=args)
     # On a 1280x800 desktop JWM can tile the fifth PTY down to 17x7. In
-    # fullscreen Codex that leaves no room for even the last line of output.
-    # Keep narrow tiles for inline history and the legacy window checks.
-    geometry = '2560x1440x24' if args.codex and args.codex_view == 'fullscreen' else None
+    # Fullscreen loses the last output and inline can only draw two blank
+    # composer rows. Pasting requires a visible prompt with a cursor. Keep
+    # the tiny desktop for the separate inline scrollback and legacy checks.
+    needs_composer = args.codex_view == 'fullscreen' or args.codex_activity
+    geometry = '2560x1440x24' if args.codex and needs_composer else None
     with tempfile.TemporaryDirectory(prefix='jtp-', dir='/tmp') as tmp:
         access['FIXTURE']['LOCK']['run'](args.bin_dir / 'jwm-remote', Path(tmp), None,
             terminal_test=callback, relay_binary=args.relay_binary.resolve() if args.relay_binary else None,

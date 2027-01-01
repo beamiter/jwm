@@ -138,6 +138,7 @@ impl HistoryWalk {
 }
 
 struct Seen {
+    codex: Option<wire::CodexView>,
     rows: RowIndex,
     generation: u32,
     alternate: bool,
@@ -169,6 +170,8 @@ struct DeltaFrame<'a> {
     clipped: bool,
     #[serde(skip_serializing_if = "str::is_empty")]
     history_cursor: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    codex: Option<&'a wire::CodexView>,
 }
 
 #[derive(Serialize)]
@@ -214,6 +217,7 @@ fn index_rows(frame: &wire::Frame, base: Option<&Seen>) -> Result<(RowIndex, Opt
                 revision: &frame.revision,
                 clipped: frame.clipped,
                 history_cursor: &frame.history_cursor,
+                codex: frame.codex.as_deref(),
             },
         })?)
     } else {
@@ -545,6 +549,7 @@ impl Gateway {
                 pane,
                 known,
                 pages: true,
+                codex: true,
             },
             Some(owner),
         );
@@ -568,6 +573,7 @@ impl Gateway {
                     (RowIndex::new(), None)
                 };
                 current.frame = Some(Seen {
+                    codex: frame.codex.as_deref().cloned(),
                     rows,
                     generation: frame.generation,
                     alternate: frame.alternate,
@@ -674,6 +680,12 @@ impl Gateway {
         if !seen.writable {
             return Err(403);
         }
+        if let wire::Input::Codex { action } = &write.input
+            && (write.alternate != Some(seen.alternate)
+                || !seen.codex.as_ref().is_some_and(|cx| cx.permits(action)))
+        {
+            return Err(409);
+        }
         let dir = self.machines.get(&write.machine).ok_or(404u16)?;
         let reply = dir.bound(
             wire::Request::Write {
@@ -715,6 +727,7 @@ mod tests {
             revision: "a".repeat(16),
             clipped: false,
             history_cursor: String::new(),
+            codex: None,
         };
         let mut walk = HistoryWalk::default();
         for id in ["one", "two", "three", "three"] {
@@ -753,11 +766,13 @@ mod tests {
             revision: "1234567890abcdef".into(),
             clipped: false,
             history_cursor: "h1234567890abcdef0".into(),
+            codex: None,
         };
         let (rows, patch) = index_rows(&frame, None).unwrap();
         assert!(patch.is_none());
         let original = json!(frame.rows);
         let seen = Seen {
+            codex: None,
             rows,
             generation: frame.generation,
             alternate: frame.alternate,
@@ -765,6 +780,28 @@ mod tests {
             writable: true,
             updated: Instant::now(),
         };
+        // The foreground program can change without changes to the rows.
+        // Changes to prompt availability must survive a rows-only delta.
+        frame.codex = Some(Box::new(wire::CodexView {
+            mouse: false,
+            prompt: true,
+            latest: false,
+            toggles: vec![],
+        }));
+        frame.revision = "0123456789abcdef".into();
+        let (_, Some(Reply::Json(payload))) = index_rows(&frame, Some(&seen)).unwrap() else {
+            panic!("expected metadata delta");
+        };
+        let packet: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(packet["frame"]["codex"]["prompt"], true);
+        assert!(
+            packet["frame"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.is_number())
+        );
+        frame.codex = None;
         frame.rows.remove(0);
         frame.rows[1][0].3 = 16;
         frame.rows.push(vec![]);

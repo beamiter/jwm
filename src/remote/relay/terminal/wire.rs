@@ -26,6 +26,9 @@ pub const SOCKET_DIR: &str = "jterm-remote-v1";
 // Old v1 peers reject an empty pane with Invalid, without closing the channel
 // or looking up any terminal. A positive response replaces the initial List.
 const PAGED_CATALOG: &str = "jterm-history-v1";
+// As with paging, the probe itself uses the original v1 grammar. A broker
+// must negotiate on every hop before sending any of the new fields.
+const CODEX_CATALOG: &str = "jterm-codex-v1";
 
 pub fn valid_cursor(cursor: &str) -> bool {
     (1..=64).contains(&cursor.len())
@@ -77,6 +80,8 @@ pub enum Request {
         known: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pages: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        codex: bool,
     },
     History {
         pane: String,
@@ -97,13 +102,24 @@ impl Request {
             pane: String::new(),
             known: PAGED_CATALOG.into(),
             pages: false,
+            codex: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn codex_catalog() -> Self {
+        Self::Read {
+            pane: String::new(),
+            known: CODEX_CATALOG.into(),
+            pages: false,
+            codex: false,
         }
     }
 
     pub fn is_catalog(&self) -> bool {
         matches!(self, Self::List)
-            || matches!(self, Self::Read { pane, known, pages: false }
-                if pane.is_empty() && known == PAGED_CATALOG)
+            || matches!(self, Self::Read { pane, known, pages: false, codex: false }
+                if pane.is_empty() && matches!(known.as_str(), PAGED_CATALOG | CODEX_CATALOG))
     }
 
     pub fn valid(&self) -> bool {
@@ -129,6 +145,77 @@ impl Request {
 pub enum Input {
     Text { text: String, submit: bool },
     Key { key: Key },
+    Codex { action: CodexAction },
+}
+
+// No generic pointer, escape payload or free-form modifier. The terminal owner
+// reconstructs a disclosure hit from its current foreground screen.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CodexAction {
+    Toggle { row: usize, id: String },
+    Scroll { lines: i8 },
+    Transcript,
+    Inspect,
+    Find,
+    Warnings,
+    Latest,
+    Slash,
+    Mention,
+    Paste { text: String, submit: bool },
+}
+
+#[derive(Clone, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Disclosure {
+    pub row: usize,
+    pub id: String,
+}
+
+#[derive(Clone, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexView {
+    pub mouse: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub latest: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub toggles: Vec<Disclosure>,
+}
+
+fn valid_disclosure(row: usize, id: &str) -> bool {
+    row < MAX_ROWS && id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+impl CodexView {
+    pub fn permits(&self, action: &CodexAction) -> bool {
+        match action {
+            CodexAction::Toggle { row, id } => {
+                self.mouse && self.toggles.iter().any(|t| t.row == *row && t.id == *id)
+            }
+            CodexAction::Scroll { .. } => self.mouse,
+            CodexAction::Latest => self.latest,
+            CodexAction::Paste { .. } | CodexAction::Slash | CodexAction::Mention => self.prompt,
+            _ => true,
+        }
+    }
+
+    fn valid(&self, f: &Frame) -> bool {
+        (!self.mouse || (f.alternate && !f.clipped))
+            && (!self.latest || (self.mouse && !self.prompt))
+            && (!self.prompt || !f.clipped)
+            && (self.mouse || self.toggles.is_empty())
+            && self.toggles.len() <= f.rows.len()
+            && self
+                .toggles
+                .windows(2)
+                .all(|pair| pair[0].row < pair[1].row)
+            && self
+                .toggles
+                .iter()
+                .all(|d| d.row < f.rows.len() && valid_disclosure(d.row, &d.id))
+    }
 }
 
 pub fn unsafe_character(c: char) -> bool {
@@ -141,6 +228,20 @@ impl Input {
     pub fn valid(&self) -> bool {
         match self {
             Self::Key { .. } => true,
+            Self::Codex { action } => match action {
+                CodexAction::Toggle { row, id } => valid_disclosure(*row, id),
+                CodexAction::Scroll { lines } => matches!(*lines, -16..=-1 | 1..=16),
+                // Newlines and indentation are literal only inside a single
+                // owner-generated bracketed paste to a foreground Codex.
+                CodexAction::Paste { text, .. } => {
+                    !text.is_empty()
+                        && text.len() <= MAX_INPUT_TEXT
+                        && text
+                            .chars()
+                            .all(|c| matches!(c, '\n' | '\t') || !unsafe_character(c))
+                }
+                _ => true,
+            },
             Self::Text { text, .. } => {
                 !text.is_empty()
                     && text.len() <= MAX_INPUT_TEXT
@@ -197,6 +298,8 @@ pub struct Frame {
     pub clipped: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub history_cursor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<Box<CodexView>>,
 }
 
 /// A page has neither a cursor glyph nor input authority. Its continuation
@@ -254,6 +357,7 @@ impl Frame {
             return false;
         }
         (self.history_cursor.is_empty() || (!self.alternate && valid_cursor(&self.history_cursor)))
+            && self.codex.as_ref().is_none_or(|view| view.valid(self))
             && valid_rows(&self.rows, true)
     }
 }
@@ -332,6 +436,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_actions_are_bounded_and_do_not_relax_legacy_text() {
+        let probe = Request::codex_catalog();
+        assert!(probe.valid() && probe.is_catalog());
+        assert_eq!(
+            serde_json::to_string(&probe).unwrap(),
+            r#"{"op":"read","pane":"","known":"jterm-codex-v1"}"#
+        );
+        let action = |action| Input::Codex { action };
+        for lines in [-128, -17, 0, 17, 127] {
+            assert!(!action(CodexAction::Scroll { lines }).valid());
+        }
+        for lines in [-16, -1, 1, 16] {
+            assert!(action(CodexAction::Scroll { lines }).valid());
+        }
+        let toggle = |row, id: &str| action(CodexAction::Toggle { row, id: id.into() }).valid();
+        assert!(toggle(0, "abcd0123abcd0123"));
+        assert!(!toggle(MAX_ROWS, "abcd0123abcd0123"));
+        assert!(!toggle(0, "arbitrary"));
+        let paste = |text: &str| {
+            action(CodexAction::Paste {
+                text: text.into(),
+                submit: false,
+            })
+            .valid()
+        };
+        assert!(paste("说明\n\tlet a = 1;"));
+        for text in ["", "\r", "\u{1b}[201~", "\u{2067}x", "\u{0085}", "\u{0000}"] {
+            assert!(!paste(text));
+        }
+        assert!(!paste(&"中".repeat(1334)));
+        assert!(!Input::Text {
+            text: "a\nb".into(),
+            submit: true
+        }
+        .valid());
+        assert!(serde_json::from_str::<Input>(
+            r#"{"kind":"codex","action":{"name":"toggle","row":1,"id":"0000000011111111","column":3}}"#
+        ).is_err());
+    }
+
+    #[test]
     fn paging_never_changes_a_legacy_request_or_unadvertised_frame() {
         let legacy = format!(
             r#"{{"op":"read","pane":"{}","known":"abc"}}"#,
@@ -352,6 +497,7 @@ mod tests {
                 pane: String::new(),
                 known: known.into(),
                 pages: false,
+                codex: false,
             };
             assert!(!other.valid());
         }

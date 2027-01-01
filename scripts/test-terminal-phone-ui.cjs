@@ -125,6 +125,10 @@ class Fixture extends EventEmitter {
         await this.holdFrame;
       }
       if (this.failFrames) return route.abort("failed");
+      if (this.busyFrames) {
+        this.emit("busy-frame");
+        return route.fulfill({json:{status:"busy"}});
+      }
       if (this.gone) {
         this.gone = false;
         return route.fulfill({json:{status:"gone"}});
@@ -139,8 +143,8 @@ class Fixture extends EventEmitter {
       const pane = this.panes.find(p => p.id === body.pane);
       const alternate = !!this.alternate;
       const history = alternate || !this.first ? 0 : Math.min(48, this.rows.length - 1);
-      return route.fulfill({headers, json:{status:"frame", frame:{cols:100, history,
-        alternate, clipped:false, writable:pane.writable, rows:this.rows, revision, generation:this.generation,
+      return route.fulfill({headers, json:{status:"frame", frame:{cols:this.cols || 100, history,
+        alternate, codex:this.codex, clipped:false, writable:pane.writable, rows:this.rows, revision, generation:this.generation,
         history_cursor: alternate || !this.first ? undefined : "older-" + this.first}}});
     }
     if (endpoint === "/input") {
@@ -335,12 +339,13 @@ async function pairing(page, fixture) {
   console.log("ok  scoped pairing, remembered reload, canonical private bookmark, explicit disconnect");
 }
 
-async function pullScreen(page) {
+async function pullScreen(page, direction = "older") {
   const cdp = await page.context().newCDPSession(page);
   const area = await page.locator("#screen").boundingBox();
   const at = (type, fraction) => cdp.send("Input.dispatchTouchEvent", {
     type, touchPoints:type === "touchEnd" ? [] : [{id:1,
-      x:area.x + .5 * area.width, y:area.y + fraction * area.height}],
+      x:area.x + (direction === "right" ? 1 - fraction : .5) * area.width,
+      y:area.y + (direction === "right" ? .5 : direction === "older" ? fraction : 1 - fraction) * area.height}],
   });
   await at("touchStart", .2);
   for (let i = 1; i <= 12; i++) await at("touchMove", .2 + .05 * i);
@@ -674,6 +679,255 @@ async function inlineOnly(page, fixture) {
   assert.match(await page.textContent("#toast"), /已到可读记录开头/);
   assert.equal(fixture.writes.length + fixture.history.length, 0);
   console.log("ok  freeze long primary, explain empty history and alternate screen without keys");
+}
+
+const textRow = text => text ? [[text, -1, -1, 0]] : [];
+const cursorRow = () => [["› ", 6, -1, 0], [" ", -1, -1, 16], ["Ask Codex", -1, -1, 2]];
+async function cellLayout(page, fixture) {
+  const values = ["abcd", "中文", "a文b", "e\u0301文b", "👩‍💻中", "🇨🇳💻", "全Ａ"];
+  fixture.first = 0;
+  fixture.rows = values.map(value => [[value, 6, -1, 0], ["|", 2, -1, 1], [" 完成", -1, -1, 0]]);
+  fixture.rows.push(textRow("─".repeat(100)), textRow("0123456789".repeat(10)), cursorRow());
+  await connect(page, fixture);
+  await open(page);
+  const grid = page.locator("#screen");
+  assert(await grid.evaluate(s => s.scrollWidth <= s.clientWidth + 1));
+  assert(await page.locator(".grid-rule").evaluate(n => n.clientHeight < 25));
+  await page.tap("#wrap");
+  const x = await grid.evaluate(s => [...s.querySelectorAll("#rows > div > span")]
+    .filter(n => n.textContent === "|").map(n => n.getBoundingClientRect().left));
+  assert.equal(x.length, values.length);
+  assert(Math.max(...x) - Math.min(...x) < 1, JSON.stringify(x));
+  assert(await grid.evaluate(s => s.scrollWidth > s.clientWidth * 1.5));
+  const rendered = await grid.evaluate(s => [...s.querySelectorAll("#rows > div")].map(n => n.textContent));
+  assert.deepEqual(rendered, fixture.rows.map(row => row.map(run => run[0]).join("")));
+  await shot(page, "raw-cells");
+  await page.tap("#find");
+  await page.fill("#find-query", "a文b| 完成");
+  await page.waitForSelector("#rows mark");
+  assert.equal((await page.locator("#rows mark").allTextContents()).join(""), "a文b| 完成");
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  original columns align Han, emoji, flag and combining text with literal copy and cross-run find");
+}
+
+async function rawHistory(page, fixture) {
+  fixture.rows = logs(fixture.first, 44);
+  for (const row of fixture.rows) row.push(["  进度 👩‍💻 " + "1234567890".repeat(7), -1, -1, 0]);
+  await connect(page, fixture);
+  await open(page);
+  await page.tap("#wrap");
+  const area = page.locator("#screen");
+  const left = () => area.evaluate(s => s.scrollLeft);
+  await pullScreen(page, "right");
+  const offset = await left();
+  assert(offset > 90);
+  assert(!await page.locator("#terminal.reviewing").count());
+  await pullScreen(page);
+  await page.waitForSelector("#terminal.reviewing");
+  for (let i = 0; i < 4 && !fixture.history.length; i++) await pullScreen(page);
+  await page.waitForFunction(() => document.getElementById("rows").childElementCount > 44);
+  assert(Math.abs(await left() - offset) < 2);
+  assert.equal(fixture.history[0].cursor, "older-4608");
+  const before = await area.evaluate(s => s.scrollTop);
+  await pullScreen(page, "newer");
+  assert(await area.evaluate(s => s.scrollTop) > before);
+  await page.tap("#find");
+  await page.fill("#find-query", "004557");
+  await page.waitForSelector("#rows mark");
+  await page.tap("#find-close");
+  await page.tap("#bottom");
+  await page.waitForSelector('#live[data-state="ok"]');
+  assert.equal(await page.innerText("#wrap"), "原始排版");
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  original layout pans, swipes both ways, loads earlier rows and retains layout without input");
+}
+
+async function codexNative(page, fixture) {
+  fixture.screenBound = fixture.alternate = true;
+  const id = "11".repeat(8), next = "22".repeat(8);
+  fixture.codex = {mouse:true, prompt:true, toggles:[{row:3, id}]};
+  const reply = "• 已在五个终端核对结果。";
+  fixture.rows = ["OpenAI Codex", "› 试一下", "", "▸ Worked for 1m", "", reply].map(textRow);
+  fixture.rows.push(...Array.from({length:64}, () => []), cursorRow(), textRow("  ← for agents"));
+  await connect(page, fixture);
+  await open(page);
+  const tg = page.locator(".codex-toggle.native").first();
+  assert.equal(await tg.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.locator("#wrap").getAttribute("aria-pressed"), "true");
+  assert(await page.locator("#screen").evaluate(s => s.scrollHeight === s.clientHeight));
+  await pullScreen(page);
+  await tg.tap();
+  assert.equal(fixture.writes.length, 0);
+  await page.tap("#confirm-arm");
+  await page.waitForSelector("#text");
+  await shot(page, "codex-compact");
+  const input = async (click, action) => {
+    const before = fixture.writes.length, sent = fixture.arrival("input");
+    await Promise.all([sent, click()]);
+    await page.waitForSelector("#send:enabled");
+    assert.equal(fixture.writes.length, before + 1);
+    const packet = fixture.writes.at(-1);
+    assert.equal(packet.alternate, true);
+    assert.deepEqual(packet.input, {kind:"codex", action});
+  };
+  await input(() => tg.tap(), {name:"toggle", row:3, id});
+  assert.equal(await tg.isDisabled(), true);
+  fixture.rows[3] = textRow("▾ Worked for 1m");
+  fixture.rows[4] = textRow("    ▸ 3 tool calls · 查看结果");
+  fixture.codex = {mouse:true, toggles:[{row:3, id:next}, {row:4, id:"ab".repeat(8)}]};
+  fixture.revision++;
+  await page.waitForSelector('.codex-toggle.native[aria-expanded=true]:enabled');
+  assert.equal(await page.locator(".codex-toggle.native").count(), 2);
+  await page.tap("#codex");
+  assert(await page.locator("#codex-prompt").isDisabled());
+  assert(await page.locator('[data-action="slash"]').isDisabled());
+  await page.tap("#close");
+  await page.tap("#wrap");
+  assert.equal(await page.innerText("#wrap"), "原始排版");
+  assert.equal(await page.locator("#rows > div").count(), fixture.rows.length);
+  const noScroll = fixture.writes.length;
+  await pullScreen(page, "right");
+  assert.equal(fixture.writes.length, noScroll);
+  const swipe = fixture.arrival("input");
+  await Promise.all([swipe, pullScreen(page)]);
+  const scroll = fixture.writes.at(-1).input;
+  assert.equal(scroll.kind, "codex");
+  assert.equal(scroll.action.name, "scroll");
+  assert(scroll.action.lines < 0 && scroll.action.lines >= -16);
+  fixture.rows[3] = textRow("EARLIER");
+  fixture.rows[4] = [];
+  fixture.codex = {mouse:true, latest:true};
+  fixture.revision++;
+  await page.waitForSelector("#bottom.remote-latest:enabled");
+  await input(() => page.tap("#bottom"), {name:"latest"});
+  fixture.codex = {mouse:true, prompt:true};
+  fixture.rows[3] = textRow("LATER");
+  fixture.revision++;
+  await page.waitForFunction(() => document.getElementById("rows").innerText.includes("LATER"));
+  for (const name of ["transcript", "inspect", "find", "warnings", "slash", "mention"]) {
+    await page.tap("#codex");
+    await input(() => page.tap('[data-action="' + name + '"]'), {name});
+  }
+  const text = "先检查\n\t改动 1 和 é 👨‍💻";
+  await page.tap("#codex");
+  await page.tap("#codex-prompt");
+  await page.fill("#draft-text", text);
+  await shot(page, "codex-multiline");
+  await input(() => page.tap("#sheet-body button.primary"), {name:"paste", text, submit:true});
+  await page.fill("#text", "草稿");
+  await page.locator("#text").evaluate((node, text) => {
+    node.setSelectionRange(2, 2);
+    node.dispatchEvent(new InputEvent("beforeinput", {inputType:"insertFromPaste", data:text, cancelable:true}));
+  }, text);
+  assert.equal(await page.inputValue("#draft-text"), "草稿" + text);
+  await input(() => page.getByText("仅粘贴", {exact:true}).tap(), {name:"paste", text:"草稿"+text, submit:false});
+  const writes = fixture.writes.length;
+  fixture.codex = undefined;
+  fixture.rows = [textRow("▸ Worked for 1m"), textRow("• Ran nope"), cursorRow()];
+  fixture.revision++;
+  await page.waitForSelector("#codex", {state:"hidden"});
+  await pullScreen(page);
+  assert.equal(await page.locator(".codex-toggle").count(), 0);
+  assert(await page.locator("#text").isHidden());
+  assert.equal(fixture.writes.length, writes);
+  assert.equal(fixture.history.length, 0);
+  console.log("ok  live Codex nested disclosures, bounded raw touch scroll, native keys, literal multiline, app exit");
+}
+
+async function codexInline(page, fixture) {
+  fixture.screenBound = true;
+  fixture.codex = {mouse:false, prompt:true};
+  fixture.first = 0;
+  fixture.rows = ["› 帮我检查项目", "", "• Ran cargo test", "  └ output A", "",
+    "• 已读取 README.md", "  └ output B", "", "• 已核对，结果正常。", "~~~",
+    "• Ran fenced", "~~~", "• Ran into a problem", "• Read this first", "• 是否允许？"].map(textRow);
+  fixture.rows.push(cursorRow());
+  await connect(page, fixture);
+  await open(page);
+  const local = page.locator(".codex-toggle.local");
+  assert.equal(await local.count(), 1);
+  assert.match(await local.getAttribute("aria-label"), /命令 1 · 读取 1/);
+  const body = page.locator("#rows");
+  assert.doesNotMatch(await body.innerText(), /output [AB]/);
+  assert.match(await body.innerText(), /已核对[\s\S]+Ran fenced[\s\S]+Ran into[\s\S]+Read this first[\s\S]+是否允许/);
+  await local.tap();
+  assert.match(await body.innerText(), /output A[\s\S]+output B/);
+  await page.evaluate(() => {window.group = document.querySelector(".codex-toggle.local");});
+  fixture.rows[8] = textRow("• 继续验证");
+  fixture.revision++;
+  await page.waitForFunction(() => document.getElementById("rows").innerText.includes("继续验证"));
+  assert(await page.evaluate(() => window.group.isConnected));
+  assert.equal(await local.getAttribute("aria-expanded"), "true");
+  await shot(page, "codex-inline");
+  await local.tap();
+  await page.tap("#find");
+  await page.fill("#find-query", "output B");
+  await page.waitForSelector("#rows mark");
+  assert.equal(await body.locator("mark").innerText(), "output B");
+  await page.tap("#find-close");
+  await page.waitForSelector(".codex-toggle.local");
+  await page.tap("#codex");
+  await page.getByText("展开全部原文", {exact:true}).tap();
+  assert.equal(await local.count(), 0);
+  assert.match(await body.innerText(), /output A[\s\S]+output B/);
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  local inline groups retain the selected expansion and raw search without PTY input");
+}
+
+async function codexRedraw(page, fixture) {
+  fixture.screenBound = true;
+  fixture.codex = {mouse:false, prompt:true};
+  fixture.first = 0;
+  fixture.rows = [textRow("• Ran build"), textRow("  └ done"), cursorRow()];
+  await connect(page, fixture);
+  await open(page);
+  await arm(page);
+  await page.fill("#text", "草稿");
+  let release;
+  fixture.once("busy-frame", () => { fixture.holdFrame = new Promise(done => { release = done; }); });
+  fixture.busyFrames = true;
+  await page.waitForSelector("#send:disabled");
+  assert.equal(await page.inputValue("#text"), "草稿");
+  fixture.holdFrame = null;
+  release();
+  await page.waitForSelector("#retry-frame:visible");
+  assert.match(await page.innerText("#toast"), /繁忙，输入已锁定/);
+  fixture.busyFrames = false;
+  fixture.revision++;
+  await page.waitForSelector("#arm:enabled");
+  assert.equal(await page.inputValue("#text"), "");
+  await page.tap(".codex-toggle.local");
+  assert.match(await page.innerText("#rows"), /done/);
+  assert(await page.isHidden("#text"));
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  busy Codex pauses writes and explains the lock, recovered inline groups stay read-only");
+}
+
+async function narrowCodex(page, fixture) {
+  fixture.screenBound = true;
+  fixture.codex = {mouse:false};
+  fixture.first = 0;
+  fixture.cols = 17;
+  const pad = [[" ".repeat(17), 7, 8, 0]];
+  fixture.rows = [pad, textRow("› 试一下"), pad, textRow("• Called"),
+    textRow("  └ codex.list_mc"), textRow("        p_resourc"), textRow("        es({})"),
+    textRow('    {"data": []}'), textRow("• 完成"), pad, pad];
+  await connect(page, fixture);
+  await open(page);
+  const header = page.locator(".codex-toggle.local");
+  assert.match(await header.getAttribute("aria-label"), /工具 1　codex\.list_mcp_resources$/);
+  const height = () => page.locator(".codex-pad").first().evaluate(n => n.getBoundingClientRect().height);
+  assert(await height() < 7);
+  await header.tap();
+  assert.deepEqual(await page.locator("#rows > div").allTextContents(), fixture.rows.map(r => r[0][0]));
+  await page.tap("#wrap");
+  assert(await height() > 15);
+  await arm(page);
+  await page.tap("#codex");
+  assert(await page.locator("#codex-prompt").isDisabled());
+  await page.tap("#close");
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  narrow Codex title, untouched source, padding and no multi-line input without a cursor");
 }
 
 async function fullScreenKeys(page, fixture) {
@@ -2439,6 +2693,12 @@ async function run() {
     await new Fixture("/terminal", true).run(browser, findEarlier);
     await new Fixture("", false).run(browser, inlineOnly);
     await new Fixture("", false).run(browser, fullScreenKeys);
+    await new Fixture("/terminal", true).run(browser, codexNative);
+    await new Fixture("", false).run(browser, cellLayout);
+    await new Fixture("/terminal", true).run(browser, rawHistory);
+    await new Fixture("/terminal", true).run(browser, narrowCodex);
+    await new Fixture("/terminal", true).run(browser, codexRedraw);
+    await new Fixture("/terminal", true).run(browser, codexInline);
     await new Fixture("", false).run(browser, heldPageKeys);
     await new Fixture("/terminal", true).run(browser, heldPageKeys);
     await new Fixture("", false).run(browser, draftSurface);

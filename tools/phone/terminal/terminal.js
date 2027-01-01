@@ -709,14 +709,50 @@
     }
     return "#" + (index & 0xffffff).toString(16).padStart(6, "0");
   }
+  // A phone can use three different fonts for ASCII, Han text and emoji.
+  // Reserve two cells for wide clusters in the grid view, even when the
+  // fallback glyph has a different advance. Keep the actual text for copy
+  // and search. Older WebViews can still render the native text unchanged.
+  const clusters = typeof Intl.Segmenter === "function" ?
+    new Intl.Segmenter(undefined, {granularity:"grapheme"}) : null;
+  const wideText = /[\u1100-\u115f\u2329\u232a\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]/u;
+  const emojiText = /\p{Emoji_Presentation}|\ufe0f|\u20e3/u;
+  function terminalText(parent, text) {
+    if (!clusters || !(wideText.test(text) || emojiText.test(text))) {
+      parent.append(document.createTextNode(text));
+      return;
+    }
+    let start = 0, width = 0;
+    function flush(end) {
+      if (end === start) return;
+      const value = text.slice(start, end);
+      if (width) {
+        const node = el("span", "wide-cells", value);
+        node.style.width = width + "ch";
+        parent.append(node);
+      } else parent.append(document.createTextNode(value));
+      start = end;
+      width = 0;
+    }
+    for (const {index, segment} of clusters.segment(text)) {
+      const emoji = emojiText.test(segment);
+      const wide = emoji || wideText.test(segment);
+      if (!!width !== wide || emoji) flush(index);
+      if (wide) width += 2;
+      if (emoji) flush(index + segment.length);
+    }
+    flush(text.length);
+  }
   function lineNode(row) {
     const line = el("div");
+    if (row.length === 1 && /^[─━═]{12,}$/.test(row[0][0])) line.classList.add("grid-rule");
     for (const [text, fg, bg, flags] of row) {
       if (!flags && fg < 0 && bg < 0) {
-        line.append(document.createTextNode(text));
+        terminalText(line, text);
         continue;
       }
-      const span = el("span", (flags & 16) ? "cursor" : "", text);
+      const span = el("span", (flags & 16) ? "cursor" : "");
+      terminalText(span, text);
       if (flags & 4) {
         span.style.color = color(bg, "#090d12");
         span.style.backgroundColor = color(fg, "#dce6ef");
@@ -732,6 +768,278 @@
     }
     return line;
   }
+  // A disclosure in the alternate screen belongs to Codex. Its contents
+  // are not in the frame until the owner processes a click. Inline activity
+  // is already here, so expanding it never needs a write or an extra read.
+  const rowText = row => row.map(run => run[0]).join("");
+  const codexRows = new WeakMap(), openGroups = new WeakSet();
+  const fileLabel = /(?:\(\+\d+|\d{1,5}\s*(?:files?\b|个文件)|(?:^|[\s/])(?:Makefile|Dockerfile|README|LICENSE|CHANGELOG|[^\s/]+\.[a-z0-9]{1,12})(?:$|[\s,:，：]))/i;
+  function activityKind(text) {
+    if (/^(?:Explored|已浏览|已探索)$/.test(text)) return "浏览";
+    if (/^(?:Updated plan|已更新计划)$/.test(text)) return "计划";
+    if (/^(?:Ran|Running|已运行|正在运行)(?=$|[\s:：])/.test(text) &&
+        !/^(?:Ran|Running) into\b/.test(text)) return "命令";
+    if (/^(?:Called|Calling|Used tool|Spawned|Waited for|Sent input to|Closed agent|Viewed Image|已调用|正在调用)(?=$|[\s:：])/.test(text)) return "工具";
+    if (/^(?:Search|Searched|Listed|已搜索|已列出)(?=$|[\s:：])/.test(text)) return "搜索";
+    if (!fileLabel.test(text)) return null;
+    if (/^(?:Read|Viewed|已读取|已查看|已浏览)[\s:：]/.test(text)) return "读取";
+    if (/^(?:Edited|Added|Deleted|Created|Modified|Moved|已编辑|已添加|已删除|已创建|已修改|已移动)[\s:：]/.test(text)) return "编辑";
+    return null;
+  }
+  function activityGroups(lines, rows) {
+    const groups = [];
+    let fence = "", group = null, branch = false, kind;
+    for (const [i, line] of lines.entries()) {
+      const bullet = /^\s*[•◦●]\s+/.exec(line);
+      const text = line.slice(bullet?.[0].length || 0).trim();
+      const marker = /^(~{3,}|\x60{3,})/.exec(text)?.[0];
+      if (fence || marker) {
+        if (!fence) fence = marker;
+        else if (marker?.startsWith(fence) && text === marker) fence = "";
+        group = null;
+        continue;
+      }
+      if (/^[›❯]|esc to cancel|enter to confirm|yes, proceed|allow once|是否允许|确认执行|请选择一项/i.test(text) ||
+          rows[i].some(run => run[3] & 16)) {
+        group = null;
+        continue;
+      }
+      const head = bullet && activityKind(text);
+      if (head) {
+        if (!group) {
+          group = {start:i, kinds:new Map()};
+          groups.push(group);
+        }
+        kind = head;
+        group.kinds.set(head, (group.kinds.get(head) || 0) + 1);
+        branch = false;
+      } else if (group && !bullet && (!text || /^[└├│┌┊┆↳…]/.test(text) ||
+          (branch && /^ {4}/.test(line)) || (kind === "编辑" && /^\s+(?:[+@-]|\d+\s)/.test(line)))) {
+        branch = !!text;
+      } else group = null;
+      if (group && text) group.end = i;
+    }
+    return groups;
+  }
+  // On narrow desktop splits Codex wraps even a single tool identifier
+  // with hanging indents. Reassemble only its caption, never the grid.
+  function activityCaption(lines, start, end, cols) {
+    const first = lines[start].trim().replace(/^[•◦●] +/, "");
+    const tool = /^(?:Called|Calling|已调用|正在调用)(?:\s+([\w.:-]+)|$)/.exec(first);
+    if (!tool) return first;
+    let i = start, part = tool[1];
+    if (!part && start < end) part = lines[++i].match(/^\s*[└├] +([\w.:-]+)/)?.[1];
+    if (!part) return first;
+    let name = part;
+    while (i < end && name.length < 96 && lines[i].length === cols && lines[i].endsWith(part)) {
+      part = lines[++i].match(/^ {4,}([\w.:-]+)/)?.[1];
+      if (!part) break;
+      name += part;
+    }
+    return name.slice(0, 96);
+  }
+  function toggleGroup(t, line) {
+    if (t !== target || !line.isConnected || !$("find-bar").hidden || inactive()) return;
+    const before = line.getBoundingClientRect().top;
+    if (openGroups.has(line)) openGroups.delete(line);
+    else openGroups.add(line);
+    decorateCodex(t, frozenRows(t));
+    screen.scrollTop += line.getBoundingClientRect().top - before;
+    if (t.browse) rememberSpot(t.browse);
+    else if (follow || t.localAnchor) {
+      // Keep reading an expanded activity when new output arrives. Only a
+      // deliberate swipe away from this position can freeze and lock input.
+      const pinned = screen.scrollHeight - screen.clientHeight - screen.scrollTop > 3;
+      t.localAnchor = pinned ? line : null;
+      follow = !pinned;
+      followTop = screen.scrollTop;
+      rememberSize();
+      bottomState();
+    }
+  }
+  function codexLine(line, style, item) {
+    const prior = codexRows.get(line);
+    const key = item && [item.id, item.row, item.open, item.label].join("|");
+    if (prior?.key === key && (prior?.style || "") === style) return;
+    if (prior?.button) {
+      if (prior.native) prior.button.replaceWith(...prior.button.childNodes);
+      else {
+        prior.button.remove();
+        line.firstChild.replaceWith(...line.firstChild.childNodes);
+      }
+    }
+    if (prior?.style) line.classList.remove(prior.style);
+    if (style) line.classList.add(style);
+    if (!item) {
+      if (style) codexRows.set(line, {style});
+      else codexRows.delete(line);
+      return;
+    }
+    const native = !!item.id, action = item.open ? "收起" : "展开";
+    const toggle = button(undefined, () => {
+      if (native) toggleActivity(line, item);
+      else toggleGroup(item.owner, line);
+    }, native ? "codex-toggle native" : "codex-toggle local");
+    toggle.setAttribute("aria-expanded", String(item.open));
+    toggle.setAttribute("aria-label", action + (native ? "电脑上的活动 " : "本地活动 ") + item.label);
+    if (native) {
+      const spaces = line.textContent.match(/^ */)[0].length;
+      toggle.style.setProperty("--indent", Math.min(32, spaces * 4) + "px");
+      toggle.append(...line.childNodes);
+    } else {
+      // Do not add a synthetic heading to the text used by Copy and Find.
+      const source = el("span");
+      source.append(...line.childNodes);
+      source.hidden = !item.open;
+      line.append(source);
+      toggle.dataset.caption = (item.open ? "▾ " : "▸ ") + item.label;
+    }
+    line.prepend(toggle);
+    codexRows.set(line, {key, style, button:toggle, native});
+  }
+  function decorateCodex(t, rows) {
+    const box = $("rows"), frame = t.frame;
+    const enabled = !!frame?.codex && $("find-bar").hidden;
+    if (!enabled && !screen.classList.contains("codex")) return;
+    screen.classList.toggle("codex", enabled);
+    const items = new Map(), styles = new Map();
+    if (enabled) {
+      const lines = rows.map(rowText);
+      if (frame.alternate) {
+        // Compress only the unused space in a full-screen viewport. Never
+        // change the row indexes used by the owner, or remove a cursor.
+        let empty = 0;
+        for (const [i, text] of lines.entries()) {
+          if (!text.trim() && !rows[i].some(run => run[3] & 16)) {
+            if (++empty > 1) styles.set(i, "codex-space");
+          } else empty = 0;
+          if (i >= lines.length - 2 && /(?:← for agents|for shortcuts|f2 to view| · [~/]|esc back|esc cancel)/.test(text))
+            styles.set(i, "codex-footer");
+        }
+        for (const {row, id} of frame.codex.toggles || []) {
+          const label = lines[row]?.trim();
+          if (/^[▸▾] /.test(label))
+            items.set(row, {owner:t, row, id, label:label.slice(2), open:label[0] === "▾"});
+        }
+      } else if (!t.fullOutput) {
+        for (const {start, end, kinds} of activityGroups(lines, rows)) {
+          const open = openGroups.has(box.children[start]);
+          const summary = Array.from(kinds, ([kind, count]) => kind + " " + count).join(" · ");
+          const label = summary + "　" + activityCaption(lines, start, end, frame.cols);
+          items.set(start, {owner:t, label, open});
+          for (let i = start + 1; i <= end; i++) styles.set(i, open ? "codex-detail" : "codex-space");
+        }
+      }
+      if (!t.fullOutput) {
+        for (const [i, text] of lines.entries()) {
+          if (styles.has(i)) continue;
+          if (/^[›❯] /.test(text) && !/^[›❯] [/@\d]/.test(text)) {
+            styles.set(i, rows[i].some(run => run[3] & 16) ? "codex-compose" : "codex-question");
+          } else if (!text.trim() && !rows[i].some(run => run[3] & 16) &&
+                     rows[i].some(run => run[2] >= 0)) {
+            // The desktop draws the top and bottom padding of a question
+            // as entire colored rows. In wrap mode there is already padding.
+            styles.set(i, "codex-pad");
+          }
+        }
+      }
+    }
+    for (let i = 0; i < box.childElementCount; i++)
+      codexLine(box.children[i], styles.get(i) || "", items.get(i));
+  }
+  function codexReady(t) {
+    return t === target && !!t?.frame?.codex && t.armed && canWrite(t) &&
+      session.screen_bound === true && !writing && !composing && !editor && !t.browse;
+  }
+  function toggleActivity(line, item) {
+    const t = item.owner;
+    if (t !== target || !line.isConnected || t.browse || inactive() || sheet.open) return;
+    if (!t.armed) {
+      if (canArm(t)) armInput(true);
+      else toast("当前只读，展开这组活动需要终端输入权限");
+      return;
+    }
+    const {row, id} = item;
+    if (!codexReady(t) || !t.frame.codex.mouse || t.pivot ||
+        !t.frame.codex.toggles?.some(d => d.row === row && d.id === id)) return;
+    // Keep the control in reach while the newly opened details push the
+    // composer down. A later screen or a failed write cannot replay a tap.
+    t.pivot = {id, row, open:item.open, label:item.label, top:line.getBoundingClientRect().top, until:performance.now() + 2200};
+    send({kind:"codex", action:{name:"toggle", row, id}});
+  }
+  function placeActivity(t) {
+    const p = t.pivot;
+    if (!p) return false;
+    const toggles = t.frame.codex?.toggles || [];
+    if (!t.frame.codex || performance.now() > p.until) {
+      t.pivot = null;
+      return false;
+    }
+    if (toggles.some(item => item.id === p.id)) return true;
+    const match = toggles.filter(d => {
+      const text = rowText(t.frame.rows[d.row]).trim();
+      return (text[0] === "▾") !== p.open && text.slice(2) === p.label;
+    }).sort((a, b) => Math.abs(a.row - p.row) - Math.abs(b.row - p.row))[0];
+    if (!match) return false;
+    const line = $("rows").children[match.row];
+    t.pivot = null;
+    screen.scrollTop += line.getBoundingClientRect().top - p.top;
+    follow = screen.scrollHeight <= screen.clientHeight + 1;
+    bottomState();
+    return true;
+  }
+  function codexMenu() {
+    const t = target, frame = t?.frame;
+    if (!frame?.codex || inactive() || writing || composing || editor) return;
+    const items = el("div", "keypad codex-actions");
+    const controls = [];
+    if (!frame.alternate) controls.push(button(t.fullOutput ? "按活动分组" : "展开全部原文", () => {
+      closeSheet();
+      if (t !== target || !t.frame?.codex || t.frame.alternate) return;
+      const spot = readingSpot();
+      t.fullOutput = !t.fullOutput;
+      decorateCodex(t, frozenRows(t));
+      if (t.browse) restoreSpot(t.browse, spot);
+      else if (follow) scrollEnd();
+    }));
+    if (codexReady(t)) {
+      for (const [name, label] of [
+        ["transcript", "完整记录 · Ctrl T"], ["inspect", "活动详情 · F4"],
+        ["find", "查找 · F3"], ["warnings", "警告 · F2"],
+        ["slash", "/ 命令"], ["mention", "@ 文件"], ["back_tab", "Shift Tab"], ["escape", "Esc"],
+      ]) {
+        if (name === "inspect" && !frame.alternate) continue;
+        const insert = name === "slash" || name === "mention";
+        const key = button(label, () => {
+          closeSheet();
+          if (!codexReady(t) || frame.generation !== t.frame.generation ||
+              frame.alternate !== t.frame.alternate) return;
+          if (insert && (field.value || !t.frame.codex.prompt)) return;
+          if (name === "back_tab" || name === "escape") send({kind:"key", key:name});
+          else send({kind:"codex", action:{name}});
+        });
+        key.dataset.action = name;
+        key.disabled = insert && (!!field.value || !frame.codex.prompt);
+        items.append(key);
+      }
+      const multi = button("编辑多行提示", () => {
+        closeSheet();
+        if (codexReady(t) && t.frame.codex.prompt) editDraft(true);
+      }, "primary");
+      multi.id = "codex-prompt";
+      multi.disabled = !frame.codex.prompt;
+      controls.push(multi, items);
+    } else if (!t.browse && canArm(t)) {
+      controls.push(button("启用输入", () => { closeSheet(); $("arm").click(); }, "primary"));
+    }
+    const hint = !frame.codex.prompt && t.armed ?
+      "当前正在浏览或选择内容。回到 Codex 提示输入框后，可发多行提示、选命令和引用文件。" : frame.alternate ?
+      (frame.codex.mouse ? "上下滑动回看。启用输入后，在边缘继续滑动或点 ▸ 展开活动，会同步到电脑上的 Codex。" :
+        "当前画面由 Codex 管理。可用方向键选择、回车确认、Esc 返回。") :
+      "点活动组展开或收起，滑动回看。分组只影响手机显示。";
+    modal("Codex CLI", el("p", null, hint), ...controls);
+  }
+  $("codex").onclick = codexMenu;
   let font = 14, wrap = true, follow = true, previousRows = [];
   let followTop = 0, followLeft = 0;
   let screenWidth = 0, screenHeight = 0;
@@ -748,6 +1056,7 @@
   function scrollEnd() {
     if (target?.browse || !$("find-bar").hidden) return;
     follow = true;
+    if (target) target.localAnchor = null;
     // Keep an editor's actual insertion point in view on a narrow phone.
     // Never resize the desktop PTY, and respect deliberate manual scrolling.
     const alternate = target?.frame?.alternate;
@@ -766,13 +1075,30 @@
     followTop = screen.scrollTop;
     followLeft = screen.scrollLeft;
     rememberSize();
-    $("bottom").hidden = true;
+    bottomState();
   }
   const bottomButton = $("bottom");
+  function bottomState() {
+    const t = target, reviewing = !!t?.browse;
+    const remote = !!(t?.armed && t.frame?.codex?.latest && !reviewing);
+    const label = bottomButton.querySelector("span");
+    bottomButton.classList.toggle("remote-latest", remote);
+    label.hidden = !reviewing && !remote;
+    const text = remote ? "回到底部" : "回到实时";
+    if (label.textContent !== text) label.textContent = text;
+    bottomButton.setAttribute("aria-label", reviewing ? "回到实时画面" :
+      remote ? "回到 Codex 底部" : "回到最新输出");
+    bottomButton.disabled = remote && !codexReady(t);
+    bottomButton.hidden = !reviewing && !remote && follow;
+  }
   let returnTap = null;
   function toLatest() {
     if (bottomButton.hidden || inactive() || !target || !$("find-bar").hidden || sheet.open) return;
-    if (target?.browse) return returnLive(target);
+    if (target.browse) return returnLive(target);
+    if (bottomButton.classList.contains("remote-latest")) {
+      if (!codexReady(target) || !target.frame.codex.latest) return;
+      send({kind:"codex", action:{name:"latest"}});
+    }
     scrollEnd();
   }
   // During a fling the first tap can stop inertia without producing a
@@ -784,6 +1110,7 @@
   });
   document.addEventListener("touchstart", event => {
     if (event.touches.length > 1) {
+      pull = null;
       if (returnTap) returnTap.cancelled = true;
       stopPages();
     }
@@ -839,11 +1166,13 @@
       if (direction) nearEdge(t, direction < 0 ? "older" : "newer");
       return;
     }
-    const onCursor = Math.abs(followTop - screen.scrollTop) < 3 &&
+    if (t.localAnchor && (!t.localAnchor.isConnected ||
+        screen.scrollHeight - screen.clientHeight - screen.scrollTop < 3)) t.localAnchor = null;
+    const onCursor = !t.localAnchor && Math.abs(followTop - screen.scrollTop) < 3 &&
       Math.abs(followLeft - screen.scrollLeft) < 3;
-    follow = onCursor || (!t.frame?.alternate && wrap &&
+    follow = onCursor || (!t.localAnchor && !t.frame?.alternate && wrap &&
       screen.scrollHeight - screen.clientHeight - screen.scrollTop < 28);
-    $("bottom").hidden = follow;
+    bottomState();
     if (viewingEarlier(t)) {
       if (writing && t.moves.length) {
         t.moves.length = 0;
@@ -956,6 +1285,7 @@
     else box.append(...nodes);
     for (let i = 0; i < count; i++)
       (older ? box.lastElementChild : box.firstElementChild).remove();
+    if (target.frame.codex && !target.fullOutput) decorateCodex(target, frozenRows(target));
     historyControls(book);
     const still = Math.abs(screen.scrollTop - origin) < 3;
     restoreSpot(book, spot);
@@ -1062,8 +1392,7 @@
   }
   function reviewLabels(active) {
     $("terminal").classList.toggle("reviewing", active);
-    $("bottom").querySelector("span").hidden = !active;
-    $("bottom").setAttribute("aria-label", active ? "回到实时画面" : "回到最新输出");
+    bottomState();
     screen.setAttribute("aria-label", active ? "终端历史，只读" : "终端画面");
     $("find").title = active ? "查找本段历史" : "暂停并查找画面";
     $("find").setAttribute("aria-label", $("find").title);
@@ -1099,24 +1428,35 @@
   $("history").onclick = () => beginHistory(target, true);
   $("older").onclick = () => loadPage(target, "older", -screen.clientHeight * .75);
   $("newer").onclick = () => loadPage(target, "newer", screen.clientHeight * .75);
-  // A short page may fit completely and never dispatch a scroll. Recognize
-  // a pull from a stationary edge without intercepting native scrolling.
+  // Let the browser pan long lines and move through the phone's own
+  // viewport first. Only the unused part of an intentional vertical drag
+  // can turn into a wheel gesture, never inertia, zoom or a programmatic
+  // scroll. Ordinary shells always use read-only history pages.
   let pull;
+  const hasSelection = () => window.getSelection()?.isCollapsed === false;
   screen.addEventListener("touchstart", event => {
     pull = null;
-    if (event.touches.length !== 1 || event.target.closest?.("button") ||
-        window.visualViewport?.scale > 1.02) return;
+    const t = target;
+    if (!t?.frame || event.touches.length !== 1 || event.target.closest?.(".history-edge") ||
+        window.visualViewport?.scale > 1.02 || hasSelection() || !$("find-bar").hidden) return;
     const touch = event.touches[0];
-    pull = {x:touch.clientX, y:touch.clientY, older:screen.scrollTop <= 1,
-      newer:screen.scrollHeight - screen.clientHeight - screen.scrollTop <= 1};
+    const wheel = event.isTrusted && t.frame.codex?.mouse && codexReady(t) && !pageHold;
+    pull = {x:touch.clientX, y:touch.clientY, view:t.view, id:touch.identifier, wheel,
+      older:Math.max(0, screen.scrollTop),
+      newer:Math.max(0, screen.scrollHeight - screen.clientHeight - screen.scrollTop)};
   }, {passive:true});
   screen.addEventListener("touchmove", event => {
-    if (!pull || event.touches.length !== 1 || !target?.frame) return;
-    const touch = event.touches[0], dy = touch.clientY - pull.y;
-    if (Math.abs(dy) <= 28 || Math.abs(dy) <= Math.abs(touch.clientX - pull.x) * 1.5) return;
-    const edge = dy > 0 ? "older" : "newer", atEdge = pull[edge];
-    // At a real boundary, distinguish an intentional second pull from a
-    // small overscroll. Explain it once. A swipe never sends a PTY key.
+    if (!pull) return;
+    if (event.touches.length !== 1 || target?.view !== pull.view || !target.frame ||
+        window.visualViewport?.scale > 1.02 || hasSelection()) {
+      pull = null;
+      return;
+    }
+    const touch = event.touches[0], dy = touch.clientY - pull.y, dx = Math.abs(touch.clientX - pull.x);
+    if (dx > 20 && dx > Math.abs(dy)) pull = null;
+    if (!pull || Math.abs(dy) <= 28 || Math.abs(dy) <= dx * 1.5) return;
+    if (pull.wheel) return;
+    const edge = dy > 0 ? "older" : "newer", atEdge = pull[edge] <= 1;
     const explain = atEdge && dy > 0 && !target.browse && !target.frame.history_cursor;
     if (explain && dy < 56) return;
     pull = null;
@@ -1127,9 +1467,29 @@
              !writing && !composing && $("toast").hidden && !sheet.open) {
       target.topHint = surface(target.frame);
       if (!target.frame.alternate) toast("已到可读记录开头");
+      else if (target.frame.codex?.mouse && canArm(target)) toast("启用输入后可继续滑动，回看电脑上的 Codex 记录");
       else if (target.armed) toast("全屏应用自行翻页。若支持，可固定翻页键后点 PgUp。");
       else toast("全屏应用自行管理历史。点右上角「…」查看翻页说明。");
     }
+  }, {passive:true});
+  screen.addEventListener("touchcancel", () => { pull = null; }, {passive:true});
+  screen.addEventListener("touchend", event => {
+    const p = pull, t = target;
+    pull = null;
+    if (!p?.wheel || !event.isTrusted || event.touches.length || event.changedTouches.length !== 1 ||
+        t?.view !== p.view || !codexReady(t) || !t.frame.alternate || !t.frame.codex.mouse ||
+        sheet.open || pageHold || hasSelection() || window.visualViewport?.scale > 1.02) return;
+    const touch = event.changedTouches[0], dy = touch.clientY - p.y;
+    const extra = Math.abs(dy) - (dy > 0 ? p.older : p.newer);
+    if (p.id !== touch.identifier || extra < 42 || Math.abs(dy) < Math.abs(touch.clientX - p.x) * 1.6) return;
+    // Tiny split panes can have only a handful of transcript rows above
+    // the composer. Retain overlap on both axes of the two viewports.
+    const capacity = Math.max(1, t.frame.rows.length - 8);
+    const visible = Math.max(1, Math.floor(screen.clientHeight / (font * 1.52)) - 7);
+    const lines = Math.max(1, Math.min(16, capacity, visible, Math.round(extra / (font * 1.65))));
+    follow = false;
+    $("bottom").hidden = false;
+    send({kind:"codex", action:{name:"scroll", lines:dy > 0 ? -lines : lines}});
   }, {passive:true});
   // Delta references reuse immutable row arrays, including after a scroll.
   // Weak keys let the previous view and its text go on reset.
@@ -1191,10 +1551,12 @@
       top = anchor?.getBoundingClientRect().top;
     }
     syncRows(box, rows);
+    decorateCodex(target, rows);
     const dimensions = frame.cols + " × " + (frame.rows.length - frame.history) +
       (frame.alternate ? " · TUI" : "");
     if ($("dimensions").textContent !== dimensions) $("dimensions").textContent = dimensions;
     $("clip").hidden = !frame.clipped;
+    if (placeActivity(target)) return;
     if (follow) scrollEnd();
     else if (anchor?.isConnected) screen.scrollTop += anchor.getBoundingClientRect().top - top;
   }
@@ -1249,14 +1611,16 @@
     const line = $("rows").children[row];
     line.classList.add("found");
     let offset = 0;
-    for (const node of Array.from(line.childNodes)) {
+    const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
       const text = node.textContent;
       const from = Math.max(0, start - offset), to = Math.min(text.length, end - offset);
       offset += text.length;
       if (from >= to) continue;
       const parts = [text.slice(0, from), el("mark", "", text.slice(from, to)), text.slice(to)];
-      if (node.nodeType === Node.TEXT_NODE) node.replaceWith(...parts);
-      else node.replaceChildren(...parts);
+      node.replaceWith(...parts);
     }
     $("find-count").textContent = (hit + 1) + " / " + matches.length + (moreMatches ? "+" : "");
     if (reveal) line.querySelector("mark")?.scrollIntoView({block: "center", inline: "nearest"});
@@ -1301,6 +1665,7 @@
     retire(t);
     t.ready = false;
     $("find-bar").hidden = false;
+    decorateCodex(t, frozenRows(t));
     $("find-close").setAttribute("aria-label", t.browse ? "关闭查找并继续回看" : "关闭查找并恢复实时画面");
     if (t.browse) {
       historyControls(t.browse);
@@ -1320,6 +1685,7 @@
       unmark();
       const spot = readingSpot();
       clearFind();
+      decorateCodex(target, frozenRows(target));
       pausedStatus();
       access();
       historyControls(target.browse);
@@ -1355,6 +1721,8 @@
 
   function resetScreen() {
     pull = returnTap = null;
+    screen.classList.remove("codex");
+    $("codex").hidden = true;
     if (target) target.browse = null;
     reviewLabels(false);
     $("older").hidden = $("newer").hidden = $("history").hidden = true;
@@ -1417,6 +1785,14 @@
     $("history").hidden = !!t.browse || !$("find-bar").hidden || !hasHistory(t);
     $("history").disabled = !t.ready || !!writing || composing;
     $("pin-keys").hidden = !t.armed || !t.frame?.alternate;
+    $("codex").hidden = !t.frame?.codex || !$("find-bar").hidden;
+    $("codex").disabled = !!writing || composing || !(t.ready || t.browse);
+    bottomState();
+    if (t.frame?.codex) {
+      if (t.pivot && performance.now() > t.pivot.until) t.pivot = null;
+      for (const node of $("rows").querySelectorAll(".codex-toggle.native"))
+        node.disabled = !!writing || composing || !!t.pivot || !t.ready;
+    }
     $("wrap").disabled = !t.frame;
     $("review").hidden = t.armed || !!t.browse || !$("find-bar").hidden;
     $("quick-list").hidden = !!stale || !!writing || !!t.draft;
@@ -1437,11 +1813,16 @@
     $("send").disabled = !!writing || !t.armed || !canWrite(t) || composing;
     $("edit-draft").disabled = $("send").disabled;
     $("pin-keys").disabled = $("send").disabled;
-    if (editor && !editor.note) editor.take.disabled = $("send").disabled || editor.composing || editor.invalid;
+    if (editor && !editor.note) {
+      editor.take.disabled = $("send").disabled || editor.composing || editor.invalid ||
+        (!!editor.paste && !t.frame?.codex?.prompt);
+      if (editor.paste) editor.paste.disabled = editor.take.disabled;
+    }
     const repeat = canBuffer(t);
     $("shortcuts").querySelectorAll("button").forEach(key => {
       key.disabled = $("send").disabled && !(repeat && movement.has(key.dataset.key));
     });
+    inputHint();
     $("controls").setAttribute("aria-busy", String(!!writing));
     showMessage("key-state", t.moves.length ? "待发 " + t.moves.length :
       writing?.slow ? "等待回执" : "");
@@ -1450,6 +1831,7 @@
     stopPages();
     if (target) {
       target.armed = false;
+      target.pivot = pull = null;
       target.draft = null;
       target.moves.length = 0;
       if (target.browse) target.browse.draft = null;
@@ -1714,7 +2096,10 @@
         // gateway no longer has a valid frame for submitting it.
         t.ready = false;
         t.moves.length = 0;
-        if (++t.failures > 2 && t.armed) disarm();
+        if (++t.failures > 2 && t.armed) {
+          disarm();
+          toast("终端持续繁忙，输入已锁定。恢复后请重新启用输入。");
+        }
         status("等待终端", "bad");
         if (!t.frame) waiting("正在等待终端画面…", t.failures > 6);
         access();
@@ -1731,6 +2116,18 @@
         if (generation != null && f.generation !== generation) return requireSelection(t);
         t.recheck = null;
         const switched = t.frame && f.alternate !== t.frame.alternate;
+        const appChanged = t.frame && !!t.frame.codex !== !!f.codex;
+        if (t.frame?.codex?.prompt !== f.codex?.prompt && sheet.querySelector(".codex-actions")) closeSheet();
+        if (t.frame?.codex?.latest && !f.codex?.latest && f.codex?.prompt) follow = true;
+        if (appChanged) {
+          t.pivot = pull = null;
+          t.fullOutput = false;
+          if (sheet.querySelector(".codex-actions")) closeSheet();
+          if (!f.codex && t.armed && !switched) {
+            disarm();
+            toast("已离开 Codex，输入已锁定");
+          }
+        }
         if (switched) {
           // Exiting an editor can reveal the shell without a new PTY
           // generation. Never drain pending page keys into that shell.
@@ -1751,10 +2148,10 @@
           disarm();
           showMessage("warning", "画面已切换，未发草稿已清空，输入已锁定。");
         }
-        if (!t.frame || switched || t.frame.generation !== f.generation) {
+        if (!t.frame || switched || appChanged || t.frame.generation !== f.generation) {
           const key = paneKey(t.machine, t.pane);
           if (layouts.get(key)?.generation !== f.generation) layouts.delete(key);
-          wrap = layouts.get(key)?.[surface(f)] ?? !f.alternate;
+          wrap = layouts.get(key)?.[surface(f)] ?? (!f.alternate || !!f.codex);
           updateWrap();
         }
         // The catalog cannot tell whether a pane was recycled in place.
@@ -1834,7 +2231,8 @@
   }
 
   let appendEnter = true;
-  $("arm").onclick = () => {
+  $("arm").onclick = () => armInput(false);
+  function armInput(activity) {
     const t = target;
     if (!canArm(t) || writing) return;
     const {view, frame:{generation, alternate}} = t;
@@ -1852,7 +2250,8 @@
       } else submitMode(true);
       showMessage("warning", "");
       access();
-      field.focus({preventScroll:true});
+      if (activity) toast("已启用输入，请再点一次活动");
+      else field.focus({preventScroll:true});
     }, "primary");
     confirm.id = "confirm-arm";
     modal("启用终端输入？",
@@ -1860,13 +2259,19 @@
       el("p", null, "输入会立即写入这个终端，可以执行命令。切换终端或离开页面后会自动锁定。"),
       confirm, button("保持只读", closeSheet));
     access();
-  };
+  }
   $("lock").onclick = () => disarm(true);
+  function inputHint() {
+    const cx = target?.frame?.codex;
+    const hint = !appendEnter ? "仅发送文本" : !cx ? "输入命令或文本" :
+      cx.prompt ? "向 Codex 提问" : "输入文字或点 Esc 返回";
+    if (!composing && field.placeholder !== hint) field.placeholder = hint;
+  }
   function submitMode(on) {
     appendEnter = on;
     $("submit-mode").setAttribute("aria-pressed", String(on));
     $("submit-mode").textContent = on ? "附回车" : "仅文字";
-    field.placeholder = appendEnter ? "输入命令或文本" : "仅发送文本";
+    inputHint();
   }
   $("submit-mode").onclick = () => {
     submitMode(!appendEnter);
@@ -1911,7 +2316,7 @@
       }
     }, 500);
     showMessage("warning", "");
-    if (input.kind === "text") {
+    if (input.kind === "text" || input.action?.name === "paste") {
       field.value = "";
       updateBytes();
     }
@@ -2178,15 +2583,18 @@
     finishEdit();
     access();
   });
-  // This larger surface only edits the existing single-line draft. It is
-  // outside the submit form and is cleared by every disarm/close path.
-  function editDraft() {
+  // Only a verified foreground Codex can consume a multi-line paste.
+  // Leave the original phone draft intact until an explicit paste or send.
+  function editDraft(mode, inserted = "") {
     const t = target, view = t?.view, generation = t?.frame?.generation;
     if (!t?.armed || !canWrite(t) || writing || composing || editor) return;
+    const multi = mode === true && codexReady(t) && t.frame.codex.prompt;
     const input = el("textarea", "sheet-text");
     input.id = "draft-text";
     input.value = field.value;
-    input.placeholder = "输入单行文本，长内容会自动折行";
+    const start = field.selectionStart, end = field.selectionEnd;
+    if (multi && inserted) input.setRangeText(inserted, start, end, "end");
+    input.placeholder = multi ? "输入提示或粘贴代码，回车换行" : "输入单行文本，长内容会自动折行";
     input.setAttribute("aria-label", "草稿内容");
     input.setAttribute("aria-describedby", "draft-hint draft-bytes");
     for (const attr of ["autocomplete", "autocapitalize", "autocorrect", "spellcheck"])
@@ -2197,37 +2605,53 @@
     count.id = "draft-bytes";
     info.append(hint, count);
     const actions = el("div", "sheet-actions");
-    const take = button("带回输入栏", () => {
+    function finish(submit) {
       if (editor !== local || t !== target || view !== t.view || !t.armed ||
           !canWrite(t) || generation !== t.frame.generation) return;
       validate();
       if (take.disabled) return;
+      if (multi) {
+        const text = input.value;
+        closeSheet();
+        if (codexReady(t) && t.frame.codex.prompt) send({kind:"codex", action:{name:"paste", text, submit}});
+        return;
+      }
       field.value = input.value;
       field.setSelectionRange(input.selectionStart, input.selectionEnd);
       closeSheet();
       updateBytes();
       field.focus({preventScroll:true});
-    }, "primary");
-    const local = editor = {take, composing:false, invalid:false};
+    }
+    const take = button(multi ? "发送" : "带回输入栏", () => finish(true), "primary");
+    const paste = multi ? button("仅粘贴", () => finish(false)) : null;
+    const local = editor = {take, paste, composing:false, invalid:false};
     function validate() {
       if (editor !== local) return;
       const bytes = encoder.encode(input.value).length, max = session.max_input;
-      const error = controlChars.test(input.value) ? "请移除换行或控制符" :
+      const unsafe = multi ? input.value.replace(/[\n\t]/g, "") : input.value;
+      const error = controlChars.test(unsafe) ? (multi ? "请移除控制符" : "请移除换行或控制符") :
         bytes > max ? "超出 " + (bytes - max) + " 字节" : "";
-      local.invalid = !!error;
+      local.invalid = !!error || (multi && !bytes);
       input.setAttribute("aria-invalid", String(!!error));
       count.textContent = bytes + " / " + max + " B";
-      showMessage("draft-hint", error || "仅编辑，不会发送");
-      take.disabled = local.composing || local.invalid || !canWrite(t) || !!writing;
+      showMessage("draft-hint", error || (multi ? "仅粘贴会写入 Codex，不回车" : "仅编辑，不会发送"));
+      take.disabled = local.composing || local.invalid || !canWrite(t) || !!writing ||
+        (multi && !t.frame.codex?.prompt);
+      if (paste) paste.disabled = take.disabled;
     }
     input.oninput = validate;
     input.addEventListener("compositionstart", () => { local.composing = true; validate(); });
     input.addEventListener("compositionend", () => { local.composing = false; validate(); });
-    actions.append(button("取消", closeSheet), take);
-    modal("编辑草稿", input, info, actions);
+    actions.append(button("取消", closeSheet));
+    if (paste) {
+      actions.classList.add("codex-send");
+      actions.append(paste);
+    }
+    actions.append(take);
+    modal(multi ? "Codex 多行提示" : "编辑草稿", input, info, actions);
     validate();
     input.focus({preventScroll:true});
-    input.setSelectionRange(field.selectionStart, field.selectionEnd);
+    if (!inserted) input.setSelectionRange(start, end);
   }
   $("edit-draft").onclick = editDraft;
   function updateBytes() {
@@ -2257,7 +2681,9 @@
     if (event.cancelable) {
       event.preventDefault();
       suppressEnterUntil = performance.now() + 100;
-      toast(singleLineHint, true);
+      if (/[\r\n\t]/.test(text) && codexReady(target) && target.frame.codex.prompt)
+        editDraft(true, text.replace(/\r\n?/g, "\n"));
+      else toast(singleLineHint, true);
     } else {
       if (!beforeEdit) beforeEdit = snapshotEdit();
       beforeEdit.invalid = true;
@@ -2309,7 +2735,7 @@
     else {
       let line = readingSpot()?.line;
       while (line && line.getBoundingClientRect().top < bottom - 1) {
-        lines.push(line.textContent);
+        if (line.getBoundingClientRect().height) lines.push(line.textContent);
         line = line.nextElementSibling;
       }
     }
@@ -2431,7 +2857,9 @@
     const edit = button(note ? "修改本次备注" : "添加本次备注", () => editNote(t));
     edit.prepend(icon("edit"));
     edit.disabled = !canNote(t);
-    if (t.frame?.alternate) info.push(el("p", null, session.control && t.frame.writable ?
+    if (t.frame?.codex?.mouse && session.control && t.frame.writable)
+      info.push(el("p", null, "启用输入后，可点 ▸ 展开活动，滑到画面边缘后继续上下滑动即可翻看 Codex。操作会同步到电脑。"));
+    else if (t.frame?.alternate) info.push(el("p", null, session.control && t.frame.writable ?
       "全屏应用自行管理历史。若应用支持翻页，可启用输入后点「固定翻页键」，或在更多按键中发送 PgUp 或 PgDn。" :
       "全屏应用自行管理历史，当前只能查看共享画面。"));
     if (t.frame?.alternate && (t.frame.rows.length < 12 || t.frame.cols < 40))

@@ -218,6 +218,7 @@ impl Directory {
         }
         let history = matches!(command, Request::History { .. });
         let pages = matches!(command, Request::Read { pages: true, .. });
+        let codex = matches!(command, Request::Read { codex: true, .. });
         let (channel, writable) = match self.route(&command, expected) {
             Ok(route) => route,
             Err(reply) => return reply,
@@ -238,6 +239,7 @@ impl Directory {
                 if !write
                     && !history
                     && (pages || frame.history_cursor.is_empty())
+                    && (codex || frame.codex.is_none())
                     && frame.valid() =>
             {
                 frame.writable &= writable;
@@ -299,13 +301,13 @@ impl Directory {
         // Negotiate independently on each hop. Current peers return their
         // initial catalog in one round trip. v1 peers keep their original
         // strict grammar and never see a page request or a new frame field.
-        let (initial, pages) = match exchange(&Request::paged_catalog(), Instant::now() + timeout)?
-        {
-            Reply::Invalid => (
-                check(exchange(&Request::List, Instant::now() + timeout)?)?,
-                false,
-            ),
-            reply => (check(reply)?, true),
+        let mut probe = |q: &Request| exchange(q, Instant::now() + timeout);
+        let (initial, pages, codex) = match probe(&Request::codex_catalog())? {
+            Reply::Invalid => match probe(&Request::paged_catalog())? {
+                Reply::Invalid => (check(probe(&Request::List)?)?, false, false),
+                reply => (check(reply)?, true, false),
+            },
+            reply => (check(reply)?, true, true),
         };
         let lease = self.register(send, initial);
         let mut next = Instant::now() + REFRESH;
@@ -317,25 +319,29 @@ impl Directory {
             }
             match receive.recv_timeout(Duration::from_millis(150)) {
                 Ok(call) => lease.dispatch(call, stop, |request, expires| {
-                    if !pages {
-                        match request {
-                            Request::Read {
-                                pane,
-                                known,
-                                pages: true,
-                            } => {
-                                return exchange(
-                                    &Request::Read {
-                                        pane: pane.clone(),
-                                        known: known.clone(),
-                                        pages: false,
-                                    },
-                                    expires,
-                                );
-                            }
-                            Request::History { .. } => return Ok(Reply::Expired),
-                            _ => {}
+                    match request {
+                        Request::Read {
+                            pane,
+                            known,
+                            pages: p,
+                            codex: c,
+                        } if (*p && !pages) || (*c && !codex) => {
+                            return exchange(
+                                &Request::Read {
+                                    pane: pane.clone(),
+                                    known: known.clone(),
+                                    pages: *p && pages,
+                                    codex: *c && codex,
+                                },
+                                expires,
+                            );
                         }
+                        Request::History { .. } if !pages => return Ok(Reply::Expired),
+                        Request::Write {
+                            input: wire::Input::Codex { .. },
+                            ..
+                        } if !codex => return Ok(Reply::Invalid),
+                        _ => {}
                     }
                     exchange(request, expires)
                 })?,
@@ -558,22 +564,55 @@ mod tests {
     }
 
     fn listen<'a>(dir: &'a Directory, writable: bool, writes: Arc<AtomicUsize>) -> Lease<'a> {
+        listen_for(dir, writable, writes, false)
+    }
+
+    fn listen_for(
+        dir: &Directory,
+        writable: bool,
+        writes: Arc<AtomicUsize>,
+        native: bool,
+    ) -> Lease<'_> {
         let (send, receive) = mpsc::sync_channel::<Call>(1);
         thread::spawn(move || {
             while let Ok(call) = receive.recv() {
                 let response = match call.command {
                     Request::Read { known, .. } if known == "d".repeat(16) => Reply::Unchanged,
-                    Request::Read { pages, .. } => Reply::Frame {
+                    Request::Read { pages, codex, .. } => Reply::Frame {
                         frame: wire::Frame {
-                            rows: vec![vec![wire::Run("test".into(), -1, -1, 0)]],
+                            rows: if native {
+                                vec![
+                                    vec![wire::Run("▸ Worked for 1s".into(), -1, -1, 0)],
+                                    vec![],
+                                    vec![],
+                                    vec![],
+                                ]
+                            } else {
+                                vec![vec![wire::Run("test".into(), -1, -1, 0)]]
+                            },
                             history: 0,
                             cols: 40,
-                            alternate: false,
+                            alternate: native,
                             generation: 7,
                             writable: true,
                             revision: "d".repeat(16),
                             clipped: false,
-                            history_cursor: if pages { "page1".into() } else { String::new() },
+                            codex: (codex && native).then(|| {
+                                Box::new(wire::CodexView {
+                                    mouse: true,
+                                    prompt: false,
+                                    latest: false,
+                                    toggles: vec![wire::Disclosure {
+                                        row: 0,
+                                        id: "e".repeat(16),
+                                    }],
+                                })
+                            }),
+                            history_cursor: if pages && !native {
+                                "page1".into()
+                            } else {
+                                String::new()
+                            },
                         },
                     },
                     Request::History {
@@ -780,6 +819,45 @@ mod tests {
         assert_eq!(poll(&mut g, &token, 7).0, 204);
         assert_eq!(post(&mut g, &token, "disconnect", Value::Null).0, 204);
         assert_eq!(poll(&mut g, &token, 7).0, 401);
+    }
+
+    #[test]
+    fn codex_actions_must_match_the_observed_surface_and_control() {
+        let dir = Directory::new(true, false);
+        let count = Arc::new(AtomicUsize::new(0));
+        let _owner = listen_for(&dir, true, count.clone(), true);
+        let (mut g, token) = gateway(&dir, true);
+        let mut api = |path, data| post(&mut g, &token, path, data);
+        let read = api("frame", view("one", 1)).1;
+        let marker = &read["frame"]["codex"]["toggles"][0];
+        assert_eq!(marker["row"], 0);
+        let toggle = json!({"name":"toggle","row":0,"id":marker["id"]});
+        let mut send = |seq, alternate: Option<bool>, action| {
+            let mut packet = key("one", 1, seq);
+            if let Some(shown) = alternate {
+                packet["alternate"] = json!(shown);
+            }
+            packet["input"] = json!({"kind":"codex","action":action});
+            api("input", packet)
+        };
+        assert_eq!(send(1, None, toggle.clone()).0, 409);
+        assert_eq!(send(2, Some(false), toggle.clone()).0, 409);
+        let stale = json!({"name":"toggle","row":0,"id":"a".repeat(16)});
+        assert_eq!(send(3, Some(true), stale).0, 409);
+        assert_eq!(send(4, Some(true), json!({"name":"latest"})).0, 409);
+        assert_eq!(
+            send(
+                5,
+                Some(true),
+                json!({"name":"paste","text":"a
+b","submit":true})
+            )
+            .0,
+            409
+        );
+        assert_eq!(send(6, Some(true), toggle.clone()).1["status"], "accepted");
+        assert_eq!(send(6, Some(true), toggle).0, 409);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1026,7 +1104,7 @@ mod tests {
 
     #[test]
     fn pagination_is_negotiated_per_hop_and_old_v1_receives_only_legacy_reads() {
-        for supported in [false, true] {
+        for (supported, native) in [(false, false), (true, false), (true, true)] {
             let dir = Directory::new(false, true);
             let peer = dir.clone();
             let stop = Arc::new(AtomicBool::new(false));
@@ -1038,17 +1116,26 @@ mod tests {
                     if std::mem::take(&mut initial) {
                         assert!(command.is_catalog());
                         assert!(!matches!(command, Request::List));
-                        if !supported {
+                        if !native {
                             return Ok(Reply::Invalid);
                         }
                     }
                     if command.is_catalog() {
+                        if !supported && !matches!(command, Request::List) {
+                            return Ok(Reply::Invalid);
+                        }
                         return Ok(Reply::Catalog {
                             panes: vec![pane(false)],
                         });
                     }
                     Ok(match command {
-                        Request::Read { pages, known, .. } => {
+                        Request::Read {
+                            pages,
+                            codex,
+                            known,
+                            ..
+                        } => {
+                            assert_eq!(*codex, native);
                             assert_eq!(*pages, supported);
                             assert_eq!(known, "abcdef");
                             Reply::Unchanged
@@ -1072,6 +1159,7 @@ mod tests {
                 pane: id.clone(),
                 known: "abcdef".into(),
                 pages: true,
+                codex: true,
             });
             let history = dir.handle(Request::History {
                 pane: id,
