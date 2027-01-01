@@ -178,15 +178,46 @@ impl AsRef<[u8]> for FramePixels {
     }
 }
 
+#[derive(Default)]
+struct FrameLayout(Option<(gst::Caps, gst_video::VideoInfo)>);
+
+impl FrameLayout {
+    fn info(&mut self, sample: &gst::Sample) -> Result<&gst_video::VideoInfo, gst::FlowError> {
+        let Some(caps) = sample.caps() else {
+            self.0 = None;
+            return Err(gst::FlowError::Error);
+        };
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(last, _)| !gst::CapsRef::ptr_eq(last, caps))
+        {
+            // Do not retain a previous layout when parsing different or
+            // invalid caps fails.
+            self.0 = None;
+            let info = gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::Error)?;
+            // Retain the exact immutable GstCaps object, not a borrowed
+            // address or a deep copy. Holding this reference prevents pointer
+            // reuse and makes subsequent producer edits copy-on-write.
+            let owned = sample.caps_owned().ok_or(gst::FlowError::Error)?;
+            self.0 = Some((owned, info));
+        }
+        self.0
+            .as_ref()
+            .map(|(_, info)| info)
+            .ok_or(gst::FlowError::Error)
+    }
+}
+
 fn publish_frame(
     sample: &gst::Sample,
     output: &Mutex<Option<Frame>>,
     frames: &AtomicU64,
+    layout: &mut FrameLayout,
 ) -> Result<gst::FlowSuccess, gst::FlowError> {
-    let caps = sample.caps().ok_or(gst::FlowError::Error)?;
-    let info = gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::Error)?;
+    let info = layout.info(sample)?;
     let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-    let mapped = gst_video::VideoFrame::from_buffer_readable(buffer.to_owned(), &info)
+    let mapped = gst_video::VideoFrame::from_buffer_readable(buffer.to_owned(), info)
         .map_err(|_| gst::FlowError::Error)?;
     let stride = usize::try_from(mapped.plane_stride()[0]).map_err(|_| gst::FlowError::Error)?;
     let pixels = mapped.plane_data(0).map_err(|_| gst::FlowError::Error)?;
@@ -202,6 +233,35 @@ fn publish_frame(
     frames.fetch_add(1, Ordering::Relaxed);
     Ok(gst::FlowSuccess::Ok)
 }
+
+// Each callback owns one independent, bounded layout cache. No cache is
+// shared across appsinks or player instances.
+fn mapped_frame_callbacks(
+    frame: &Arc<Mutex<Option<Frame>>>,
+    decoded_frames: &Arc<AtomicU64>,
+) -> gst_app::AppSinkCallbacks {
+    let output = Arc::clone(frame);
+    let frames = Arc::clone(decoded_frames);
+    let mut sample_layout = FrameLayout::default();
+    gst_app::AppSinkCallbacks::builder()
+        .new_sample(move |sink| {
+            let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+            publish_frame(&sample, &output, &frames, &mut sample_layout)
+        })
+        .new_preroll({
+            let output = Arc::clone(frame);
+            let frames = Arc::clone(decoded_frames);
+            let mut layout = FrameLayout::default();
+            move |sink| {
+                let sample = sink.pull_preroll().map_err(|_| gst::FlowError::Eos)?;
+                publish_frame(&sample, &output, &frames, &mut layout)
+            }
+        })
+        .build()
+}
+
+#[cfg(test)]
+mod frame_publication_tests;
 
 /// GStreamer owns decoding and audio independently of GTK frame presentation.
 #[derive(Clone)]
@@ -393,8 +453,6 @@ impl Engine {
             .map_err(|error| error.to_string())?;
         let frame = Arc::new(Mutex::new(None));
         let decoded_frames = Arc::new(AtomicU64::new(0));
-        let output = Arc::clone(&frame);
-        let frames = Arc::clone(&decoded_frames);
         // Bound both queued decoded frames and the dimensions negotiated by
         // videoscale. GTK receives only the newest frame, without a backlog.
         let caps = gst::Caps::builder("video/x-raw")
@@ -408,22 +466,7 @@ impl Engine {
             .max_buffers(1)
             .drop(true)
             .sync(true)
-            .callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        publish_frame(&sample, &output, &frames)
-                    })
-                    .new_preroll({
-                        let output = Arc::clone(&frame);
-                        let frames = Arc::clone(&decoded_frames);
-                        move |sink| {
-                            let sample = sink.pull_preroll().map_err(|_| gst::FlowError::Eos)?;
-                            publish_frame(&sample, &output, &frames)
-                        }
-                    })
-                    .build(),
-            )
+            .callbacks(mapped_frame_callbacks(&frame, &decoded_frames))
             .build();
         pipeline.set_property("video-sink", &sink);
         if let Ok(tempo) = pitch_element() {
@@ -2613,7 +2656,13 @@ mod tests {
             .caps(&info.to_caps().unwrap())
             .build();
         let output = Mutex::new(None);
-        publish_frame(&sample, &output, &AtomicU64::new(0)).unwrap();
+        publish_frame(
+            &sample,
+            &output,
+            &AtomicU64::new(0),
+            &mut FrameLayout::default(),
+        )
+        .unwrap();
         let frame = output.lock().unwrap().take().unwrap();
         assert_eq!(
             frame.pixels.as_ref().as_ptr() as usize,

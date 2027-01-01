@@ -224,7 +224,9 @@ fn pinned_worker_real_tiles_latest_request_and_source_guard() {
     assert_eq!(engine.subtitle_delay(), 0.25);
     assert!(
         !red.rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[..3].iter().all(|channel| *channel > 200))
     );
     assert!(

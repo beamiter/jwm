@@ -99,7 +99,9 @@ fn native_caption_pixels(
         {
             let captioned = capture();
             white_pixels = captioned
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|pixel| pixel[..3].iter().all(|channel| *channel > 120))
                 .count();
             let decoder_caps = engine.capabilities().active_video_decoder_caps;

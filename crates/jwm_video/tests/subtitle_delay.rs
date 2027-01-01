@@ -52,7 +52,9 @@ fn white(engine: &Engine, window: &gtk::Window) -> usize {
     let mut pixels = vec![0; texture.width() as usize * texture.height() as usize * 4];
     texture.download(&mut pixels, texture.width() as usize * 4);
     pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[..3].iter().all(|c| *c > 160))
         .count()
 }

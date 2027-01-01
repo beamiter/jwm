@@ -286,7 +286,9 @@ fn measured_pitch_and_native_audio_video_clock_witness() {
                         let b = sample.buffer().ok_or(gst::FlowError::Error)?;
                         let map = b.map_readable().map_err(|_| gst::FlowError::Error)?;
                         let pcm = map
-                            .chunks_exact(8)
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
                             .map(|bytes| {
                                 [
                                     f32::from_le_bytes(bytes[..4].try_into().unwrap()),
