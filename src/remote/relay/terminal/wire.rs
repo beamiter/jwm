@@ -466,11 +466,11 @@ mod tests {
             assert!(!paste(text));
         }
         assert!(!paste(&"中".repeat(1334)));
-        assert!(!Input::Text {
+        let single_line = Input::Text {
             text: "a\nb".into(),
-            submit: true
-        }
-        .valid());
+            submit: true,
+        };
+        assert!(!single_line.valid());
         assert!(serde_json::from_str::<Input>(
             r#"{"kind":"codex","action":{"name":"toggle","row":1,"id":"0000000011111111","column":3}}"#
         ).is_err());
