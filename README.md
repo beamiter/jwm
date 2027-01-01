@@ -634,18 +634,21 @@ multi-monitor desktop, choose one screen or the whole desktop. Select
 Scan the QR code and verify the HTTPS certificate. **Internet relay**
 pairs this browser automatically. Bookmark the resulting page to reconnect
 to the same computer. Use **One-time relay** or **Trusted Wi-Fi** for an
-eight-digit PIN session. Tap **断开** to disconnect. Stop sharing on the
-computer, or use **Forget paired phone** to revoke access. **Reopen** lets
-you share a saved display again after confirming this session’s permissions.
+eight-digit PIN session. Tap the power icon at the upper left to disconnect.
+Stop sharing on the computer, or use **Forget paired phone** to revoke
+access. **Reopen** lets you share a saved display again after confirming
+this session’s permissions.
 
 With control enabled, swipe with one or two fingers to scroll a page or
-terminal at any zoom level. Swipe down to read earlier output. Pinch to
-zoom from 1× to 5×, then lift your fingers before scrolling. Tap **平移**
+terminal at any zoom level. In portrait, you can also swipe in the scroll
+area below the picture without covering the text or sending a click.
+Swipe down to read earlier output. Pinch to zoom from 1× to 5×, then
+lift your fingers before scrolling. Tap **平移**
 to move the magnified view and **平移中** to resume scrolling. Tap the
 percentage to return to 1×. Tap **拖动** to drag once, or **触控板** to
 aim a crosshair and scroll there with two fingers. On JWM, swipe
 left or right with three fingers to switch workspaces by default. Tap the
-device name to see the configured gestures.
+device name or the info icon to see the configured gestures.
 
 For fullscreen reading, tap **阅读**. Swipe to scroll Frost or a page.
 The tools hide as soon as you swipe. Tap anywhere to bring them back

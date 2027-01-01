@@ -10,6 +10,7 @@
   const outerStage = byId("stage");
   const stage = byId("picture");
   const surface = byId("surface");
+  const scrollArea = byId("scroll-area");
   const viewport = byId("viewport");
   const displayChoice = byId("display");
   const zoom = byId("zoom");
@@ -131,8 +132,9 @@
     terminalLink(false);
     byId("remote").hidden = true;
     byId("pair").hidden = false;
+    pinVisible(false);
+    byId("pair-title").textContent = "连接已结束";
     byId("pair-error").textContent = message;
-    byId("pin").disabled = true;
     byId("connect").disabled = true;
     byId("connect").textContent = "连接已结束";
     state("ended", "已断开");
@@ -186,6 +188,9 @@
     byId("access").textContent = allowed ? "可控制" : "仅查看";
     pointerMode.hidden = !allowed;
     byId("view-mode").hidden = allowed;
+    // View-only sessions have no input dock. Keep Reading beside the zoom
+    // controls instead of requiring a reach to the top of a tall screen.
+    byId(allowed ? "session-bar" : "view-tools").append(focusMode);
     updateFocusLabel();
     trackpad.closest("label").hidden = !allowed;
     pointerMode.disabled = trackpad.disabled = !allowed || !session.ready;
@@ -322,7 +327,7 @@
       button.setAttribute("aria-pressed", String(active));
       byId(button.getAttribute("aria-controls")).hidden = !active;
     }
-    info.scrollTop = 0;
+    byId("session-pages").scrollTop = 0;
     const owner = session;
     if (!owner || selected !== byId("transfer-tab")) return;
     const { files, clipboard } = owner.services;
@@ -341,7 +346,10 @@
       if (version === tabVersion) hint.textContent = "加载失败，请检查网络再打开传输。";
     }
   }
-  for (const button of tabs) button.addEventListener("click", () => selectTab(button));
+  for (const button of tabs) button.addEventListener("click", () => {
+    // Tapping the current destination again must not discard a transfer or its draft.
+    if (button.getAttribute("aria-pressed") !== "true") selectTab(button);
+  });
 
   // Browsers isolate pairing keys by origin. Save only explicitly added
   // public bookmark addresses, never QR fragments, queries or credentials.
@@ -461,7 +469,7 @@
     interrupt();
     typing.blur();
     linkAddress.hidden = true;
-    linkMessage.textContent = "在其他浏览器中打开同一链接，首次使用需要配对。";
+    linkMessage.textContent = "新浏览器仍需配对";
     info.showModal();
     selectTab(tabs[0]);
     countdown();
@@ -616,7 +624,7 @@
     byId("pair-form").toggleAttribute("data-enroll", !!machine);
     checkBrowser.hidden = steps.hidden = !machine;
     const label = document.querySelector('label[for="pin"]');
-    label.textContent = machine ? "输入 8 位浏览器配对码" : "输入电脑上显示的 8 位配对码";
+    label.textContent = machine ? "输入 8 位浏览器配对码" : "输入电脑上的 8 位配对码";
     byId("pin").hidden = !show;
     label.hidden = !show;
     byId("pin").disabled = !show;
@@ -868,6 +876,7 @@
     if (pin.hidden) return connectDevice();
     if (!/^[0-9]{8}$/.test(pin.value)) {
       error.textContent = "请输入完整的 8 位配对码";
+      pin.focus();
       return;
     }
     if (enrollMachine) {
@@ -1368,9 +1377,9 @@
 
   function updateDisplayHint() {
     if (!session?.layout) return;
-    const hint = session.monitor ? "正在查看 " + session.monitor.name + "。" : "点“切屏”查看单个显示器。";
-    byId("display-hint").textContent = hint + "电脑仍共享整个桌面。" +
-      (session.control ? "键盘输入由当前聚焦窗口接收。" : "");
+    const hint = session.monitor ? "正在查看 " + session.monitor.name + "。" : "";
+    byId("display-hint").textContent = hint + "切屏后仍共享全部屏幕。" +
+      (session.control ? "键盘输入跟随电脑焦点。" : "");
   }
 
   function fitDisplay() {
@@ -1422,6 +1431,7 @@
     if (selected !== session.monitor) switchDisplay(selected);
   });
 
+  const readingButton = byId("reading");
   let reading = null;
   let hideTools;
   function readingTools(visible) {
@@ -1450,8 +1460,9 @@
   });
 
   function updateFocusLabel() {
-    focusMode.title = reading ? "退出全屏阅读" : remote.hasAttribute("data-focus") ? "展开工具栏"
-      : session?.control ? "收起工具栏" : "全屏阅读";
+    focusMode.title = reading ? "退出全屏阅读" : remote.hasAttribute("data-focus") ? "退出全屏操作"
+      : session?.control ? "全屏操作" : "全屏阅读";
+    focusMode.querySelector("span").textContent = reading ? "退出" : "阅读";
     focusMode.setAttribute("aria-label", focusMode.title);
   }
   function setFocusMode(enabled, readOnly = false) {
@@ -1475,6 +1486,7 @@
       for (const attr of ["role", "tabindex", "aria-expanded", "aria-label"]) surface.removeAttribute(attr);
       if (previous.cursor && session?.control) setTrackpad(true, previous.cursor);
       else setPanMode(previous.panMode);
+      if (previous.restoreFocus && canControl()) readingButton.focus({ preventScroll: true });
     }
     if (!enabled && document.fullscreenElement === remote) document.exitFullscreen().catch(() => {});
     if (session?.cursorlessReading && session.ready && session.readingFrame !== !!reading) wake(session);
@@ -1497,7 +1509,15 @@
       }).catch(() => {});
     }
   }
-  byId("reading").addEventListener("click", () => toggleFullscreen(true));
+  readingButton.addEventListener("click", event => {
+    toggleFullscreen(true);
+    // The dock is now hidden. Give keyboard and assistive actions a
+    // visible focus destination and a way back without pinning touch UI.
+    if (reading && event.detail === 0) {
+      reading.restoreFocus = true;
+      focusMode.focus({ preventScroll: true });
+    }
+  });
   focusMode.addEventListener("click", () => toggleFullscreen(!session?.control));
   document.addEventListener("fullscreenchange", () => {
     if (!document.fullscreenElement && remote.hasAttribute("data-focus")) setFocusMode(false);
@@ -1564,7 +1584,10 @@
     if (toggle) setPanMode(false);
     // Lay out the image at its final size. A scaled compositor layer can
     // keep the original low-resolution raster even after a sharper decode.
-    if (changed) fitDisplay();
+    if (changed) {
+      fitDisplay();
+      fitScrollArea();
+    }
     if (cursor) moveAim();
     if (panMode && session?.ready) updateOverview();
     if (toggle && session?.zoomDetail && !session.monitor) wake(session);
@@ -1799,6 +1822,16 @@
     aim.style.transform = `translate(-50%, -50%) translate(${left + x * image.width}px, ${top + y * image.height}px)`;
   }
 
+  // Fit the thumb area into the bottom letterbox. Never shift the picture:
+  // tapping the same point after a centered zoom must still hit its target.
+  let scrollSpace = null;
+  function fitScrollArea() {
+    const spare = scrollSpace ? scrollSpace.height - scrollSpace.imageHeight * factor : 0;
+    const height = Math.floor(spare / 2) - 16;
+    scrollArea.hidden = height < 64;
+    if (!scrollArea.hidden) scrollArea.style.height = height + "px";
+  }
+
   // Use only letterbox space for the pad. Both regions accept relative
   // gestures, but zoom, cropping and pointer coordinates use the picture.
   function fitSurface() {
@@ -1810,7 +1843,8 @@
       ? Math.floor(Math.min(height * .45, spare - 24)) : 0;
     outerStage.style.setProperty("--pad-height", pad + "px");
     byId("pad-area").hidden = !pad;
-    byId("gesture-hint").hidden = !idle || !!cursor || spare < 128;
+    scrollSpace = idle && !cursor && height > width && spare > 0 ? { height, imageHeight: height - spare } : null;
+    fitScrollArea();
   }
 
   function setTrackpad(enabled, at = null) {
@@ -1849,6 +1883,7 @@
   function setPanMode(enabled) {
     panToggle.hidden = !session?.control || !!cursor || factor === 1;
     panMode = enabled && !panToggle.hidden;
+    remote.toggleAttribute("data-pan", panMode);
     padDrag.disabled = !session?.ready || !session.control || panMode;
     panToggle.setAttribute("aria-pressed", String(panMode));
     panToggle.querySelector("span").textContent = panMode ? "平移中" : "平移";
@@ -1873,6 +1908,7 @@
   function armDrag(enabled) {
     if (dragArmed && !enabled) byId("notice").hidden = true;
     dragArmed = enabled;
+    remote.toggleAttribute("data-drag", enabled);
     padDrag.querySelector("span").textContent = enabled ? "取消" : "拖动";
     padDrag.title = enabled ? "取消拖动" : cursor ? "在准星处拖动一次" : "在指下拖动一次";
     padDrag.setAttribute("aria-label", padDrag.title);
@@ -2032,11 +2068,19 @@
     if (!session?.ready || document.hidden || info.open || mapDrag || event.button !== 0) return;
     // After a cancelled pinch, a replacement finger is not a fresh tap.
     if (!fingers.size && !event.isPrimary) return;
-    const start = cursor || point(event, false, !!reading);
+    const scrollOnly = event.target === scrollArea && event.pointerType === "touch" &&
+      session.control && !cursor && !panMode && !dragArmed;
+    const start = cursor || point(event, false, !!reading || scrollOnly);
     event.preventDefault();
     surface.setPointerCapture(event.pointerId);
     fingers.set(event.pointerId, event);
     if (fingers.size === 1) {
+      if (scrollOnly && start) {
+        // Enter the wheel path directly. Lifting, holding or crossing onto
+        // the picture can never turn this contact into a mouse press.
+        gesture = { mode: "scroll", target: start, x: event.clientX, y: event.clientY, peak: 0 };
+        return;
+      }
       const pan = !session.control || panMode;
       const tapUntil = performance.now() + 550;
       if (pan || !start) {
@@ -2307,7 +2351,9 @@
       const button = document.createElement("button");
       button.type = "button";
       button.dataset.key = value;
-      button.textContent = label;
+      const title = document.createElement("span");
+      title.textContent = label;
+      button.append(title);
       if (label !== value) {
         const small = document.createElement("small");
         small.textContent = hint;
@@ -2317,7 +2363,12 @@
       bankKeys.append(button);
     }
   }
-  toolTabs.addEventListener("pointerdown", event => event.preventDefault());
+  // Keep the text field focused through a toolbar tap. Cancelling pointerdown
+  // also suppresses the follow-up click on touch WebKit, including “键盘”.
+  function keepTypingFocus(event) {
+    if (document.activeElement === typing && event.target.closest("button")) event.preventDefault();
+  }
+  toolTabs.addEventListener("mousedown", keepTypingFocus);
   toolTabs.addEventListener("click", event => {
     const name = event.target.closest("[data-bank]")?.dataset.bank;
     if (name && canControl()) showBank(name);
@@ -2367,8 +2418,24 @@
     if (page === "jwm") typing.blur();
     keyPage(page);
   }
-  moreKeys.addEventListener("click", () => selectKeyPage(moreKeys.getAttribute("aria-expanded") === "true" ? "basic" : "extra"));
-  jwmToggle.addEventListener("click", () => selectKeyPage(jwmKeys.hidden ? "jwm" : "basic"));
+  for (const [button, page, groups] of [[moreKeys, "extra", toolTabs], [jwmToggle, "jwm", jwmGroups]]) {
+    button.addEventListener("click", event => {
+      const open = button.getAttribute("aria-expanded") !== "true";
+      selectKeyPage(open ? page : "basic");
+      if (open && event.detail === 0 && document.activeElement !== typing) {
+        groups.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+      }
+    });
+  }
+  remote.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || event.defaultPrevented || !canControl() ||
+        remote.matches("[data-typing], [data-focus]") || !event.target.closest("#controls, #tool-row")) return;
+    const button = !toolTabs.hidden ? moreKeys : !jwmGroups.hidden ? jwmToggle : null;
+    if (!button) return;
+    event.preventDefault();
+    selectKeyPage("basic");
+    button.focus({ preventScroll: true });
+  });
 
   function runShortcut(id) {
     if (!canControl()) return;
@@ -2475,12 +2542,12 @@
     hold.timer = setTimeout(tick, 390);
   }
   const controls = byId("controls");
+  controls.addEventListener("mousedown", keepTypingFocus);
   const repeatKeys = new Set(["Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
     "Shift+ArrowLeft", "Shift+ArrowRight", "Shift+ArrowUp", "Shift+ArrowDown"]);
   controls.addEventListener("pointerdown", event => {
     const button = event.target.closest("button");
     if (!button) return;
-    if (document.activeElement === typing || button === keyboard) event.preventDefault();
     stopRepeat();
     suppressClick = null;
     if (!composing && canControl() && event.isPrimary && event.button === 0 && repeatKeys.has(button.dataset.key)) {
@@ -2516,7 +2583,7 @@
       typing.focus({ preventScroll: true });
       if (session.unicode && !session.imeHintShown) {
         session.imeHintShown = true;
-        notice("用手机输入法选字即可发送");
+        notice("手机选词后发送");
       }
     }
   });
@@ -2621,7 +2688,9 @@
   new ResizeObserver(([entry]) => {
     if (lineWidth === entry.contentRect.width) return;
     lineWidth = entry.contentRect.width;
-    fitLine();
+    // Resizing this same textarea within its observer can interrupt
+    // delivery of the desktop's resize during keyboard rotation.
+    if (controls.hasAttribute("data-line")) requestAnimationFrame(fitLine);
   }).observe(typing);
   function invalidText(text) {
     if (/[\r\n\t]/.test(text)) return "请一次粘贴一行，不含换行或制表符";
@@ -2676,9 +2745,22 @@
   sendLine.addEventListener("click", submitLine);
   function fitKeyboard() {
     const viewport = window.visualViewport;
-    if (!viewport || document.activeElement !== typing || viewport.scale !== 1) return;
-    remote.style.setProperty("--keyboard-height", viewport.height + "px");
-    remote.style.setProperty("--keyboard-top", viewport.offsetTop + "px");
+    if (!viewport || viewport.scale !== 1 || !viewport.height) return;
+    // Some mobile keyboards cover the layout viewport. Use the same
+    // visible area for pairing, the session sheet and the remote IME.
+    const body = document.body;
+    const covered = viewport.height < innerHeight - 1;
+    body.toggleAttribute("data-keyboard-overlay", covered);
+    if (covered) {
+      body.style.setProperty("--keyboard-height", viewport.height + "px");
+      body.style.setProperty("--keyboard-top", viewport.offsetTop + "px");
+    } else {
+      body.style.removeProperty("--keyboard-height");
+      body.style.removeProperty("--keyboard-top");
+    }
+    if (info.open && document.activeElement?.matches("#session-pages :is(input, textarea)")) {
+      document.activeElement.scrollIntoView({ block: "nearest" });
+    }
   }
   window.visualViewport?.addEventListener("resize", fitKeyboard);
   window.visualViewport?.addEventListener("scroll", fitKeyboard);
@@ -2693,8 +2775,6 @@
   typing.addEventListener("blur", () => {
     saveInterruptedLine();
     remote.removeAttribute("data-typing");
-    remote.style.removeProperty("--keyboard-height");
-    remote.style.removeProperty("--keyboard-top");
     stopRepeat();
     lineMode(false);
     keyboard.setAttribute("aria-pressed", "false");
@@ -2844,7 +2924,12 @@
     }
   });
   const disconnect = () => end(session?.remembered ? "已断开，配对已保留。" : "已断开，请在电脑上开启新会话", true);
-  byId("disconnect").addEventListener("click", disconnect);
+  byId("disconnect").addEventListener("click", () => {
+    // A soft keyboard can still be editing the line when the button is tapped.
+    typing.blur();
+    if (session?.draft && !window.confirm("断开连接会丢弃整行草稿。仍要断开吗？")) return;
+    disconnect();
+  });
   window.addEventListener("pagehide", () => {
     pageVersion++;
     if (lockTicket) savedPage("请重新连接以解锁电脑。");

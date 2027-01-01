@@ -33,7 +33,19 @@ final class DesktopViewportTests: XCTestCase {
         for view in [DesktopViewport(bounds: .zero, image: size, zoom: 1),
                      DesktopViewport(bounds: bounds, image: .zero, zoom: 1)] {
             XCTAssertNil(view.normalized(.zero, clamped: true))
+            XCTAssertTrue(view.scrollArea(in: bounds).isEmpty)
         }
+    }
+
+    func testScrollAreaUsesOnlySpareSpaceBelowPortraitImage() {
+        let view = DesktopViewport(bounds: bounds, image: size, zoom: 1)
+        let area = view.scrollArea(in: bounds)
+        XCTAssertEqual(area, CGRect(x: 10, y: 283, width: 280, height: 109))
+        XCTAssertFalse(view.frame.intersects(area))
+        XCTAssertTrue(DesktopViewport(bounds: bounds, image: size, zoom: 2).scrollArea(in: bounds).isEmpty)
+        let wide = CGRect(x: 0, y: 0, width: 640, height: 320)
+        let panorama = CGSize(width: 1280, height: 160)
+        XCTAssertTrue(DesktopViewport(bounds: wide, image: panorama, zoom: 1).scrollArea(in: wide).isEmpty)
     }
 
     func testReadingFitAndMarginProjection() {
@@ -58,6 +70,86 @@ final class DesktopViewportTests: XCTestCase {
         }
         return DesktopSurface(image: image, control: true, zoom: .constant(zoom),
                               trackpad: true, pointer: pointer, send: send)
+    }
+
+    @MainActor
+    func testThumbScrollNeverClicksOrStartsADrag() async throws {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var view = surface(pointer) { sent.append($0) }
+        view.trackpad = false
+        view.thumbScrolling = true
+        let canvas = DesktopCanvas(view)
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let start = CGPoint(x: 225, y: 360)
+        let end = CGPoint(x: 225, y: 266)
+        canvas.beginFinger(at: start)
+        canvas.endFinger(at: start)
+        canvas.beginFinger(at: start)
+        try await Task.sleep(for: .milliseconds(600))
+        canvas.endFinger(at: start)
+        canvas.beginFinger(at: start)
+        canvas.cancelGesture()
+        canvas.endFinger(at: end)
+        XCTAssertTrue(sent.isEmpty)
+
+        canvas.beginFinger(at: start)
+        canvas.moveFinger(to: end)
+        canvas.endFinger(at: end)
+        XCTAssertEqual(sent, [.scroll(x: 0.75, y: 0.5, dy: 3)])
+
+        sent.removeAll()
+        pointer.perform(.drag)
+        canvas.beginFinger(at: start)
+        canvas.moveFinger(to: end)
+        canvas.endFinger(at: end)
+        XCTAssertFalse(pointer.dragArmed)
+        view.thumbScrolling = false
+        canvas.update(view)
+        canvas.beginFinger(at: start)
+        canvas.moveFinger(to: end)
+        canvas.endFinger(at: end)
+        canvas.update(DesktopSurface(image: view.image, control: false, zoom: .constant(1),
+                                     thumbScrolling: true, send: { sent.append($0) }))
+        canvas.layoutIfNeeded()
+        canvas.beginFinger(at: start)
+        canvas.moveFinger(to: end)
+        canvas.endFinger(at: end)
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    @MainActor
+    func testSteppingZoomAfterAPanDoesNotJumpBackToLastTap() {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        func direct(_ scale: CGFloat, panning: Bool = false) -> DesktopSurface {
+            var view = surface(pointer, zoom: scale) { sent.append($0) }
+            view.trackpad = false
+            view.panMode = panning
+            return view
+        }
+        let canvas = DesktopCanvas(direct(1))
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let start = CGPoint(x: 90, y: 200)
+        canvas.beginFinger(at: start)
+        canvas.endFinger(at: start)
+
+        canvas.update(direct(2, panning: true))
+        canvas.layoutIfNeeded()
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        // After zooming around x=0.3, move left by 120 of 600 pixels
+        // to bring the middle of the desktop back to the center.
+        let end = CGPoint(x: center.x - 120, y: center.y)
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: end)
+        canvas.endFinger(at: end)
+        canvas.update(direct(2.5))
+        canvas.layoutIfNeeded()
+        canvas.beginFinger(at: center)
+        canvas.endFinger(at: center)
+        XCTAssertEqual(sent, [.tap(x: 0.3, y: 0.5), .tap(x: 0.5, y: 0.5)])
     }
 
     @MainActor

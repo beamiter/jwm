@@ -150,9 +150,9 @@ final class KeyboardField: UITextField, UITextFieldDelegate {
 
 struct DesktopKeyboardBar: View {
     @ObservedObject var session: DesktopSession
+    @Binding var line: Bool
     let close: () -> Void
     @Environment(\.verticalSizeClass) private var height
-    @State private var line = false
     @State private var composing = false
 
     private let keys = [

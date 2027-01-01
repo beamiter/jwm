@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Run with Playwright 1.45+ and Chromium installed: node scripts/test-remote-phone-browser.cjs
+// Pass --webkit to run the portable touch controls test on WebKit without CDP.
 // PLAYWRIGHT_MODULE and CHROMIUM_PATH optionally select the module and browser.
 // All requests are intercepted. No desktop, credentials or live service required.
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const { chromium, webkit } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const origin = 'https://phone.invalid';
 const assets = new Map([['/', 'index.html'], ['/connect', 'index.html'],
@@ -28,6 +29,8 @@ async function mockDesktop(page, control) {
     const url = new URL(request.url());
     assert.equal(url.origin, origin);
     assert.equal(url.search, '');
+    // WebKit exposes the page's own local JPEG blob to Playwright.
+    if (url.protocol === 'blob:') return route.continue();
     if (assets.has(url.pathname)) {
       assert.equal(request.method(), 'GET');
       return route.fulfill({ path: path.join(__dirname, '../tools/phone', assets.get(url.pathname)) });
@@ -519,6 +522,194 @@ async function checkTouchScrolling(browser) {
   console.log('Phone gestures passed axis lock, reversal, slow relay, zoomed trackpad and configured JWM swipes');
 }
 
+async function checkTouchDock(browser) {
+  const page = await browser.newPage({
+    isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 }, serviceWorkers: 'block',
+  });
+  page.setDefaultTimeout(5000);
+  const host = await mockDesktop(page, true);
+  host.layout = { schema_version: 1, width: 1280, height: 800, monitors: [
+    { name: 'Left', origin: [0, 0], size: [640, 800] },
+    { name: 'Right', origin: [640, 0], size: [640, 800] },
+  ] };
+  host.shortcuts = [{ title: '常用', items: [{ id: 'app_launcher', label: '启动器' }] }];
+  host.services = { clipboard: true };
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  // Model an IME that moves and shrinks only the visual viewport, leaving
+  // the layout viewport at full height. Restore native metrics after use.
+  const overlay = height => page.evaluate(height => {
+    const view = visualViewport;
+    for (const [key, value] of Object.entries({ height, offsetTop: 32 })) {
+      if (height) Object.defineProperty(view, key, { value, configurable: true });
+      else delete view[key];
+    }
+    view.dispatchEvent(new Event('resize'));
+  }, height);
+  const aboveKeyboard = async (selector, height) => {
+    const box = await page.locator(selector).boundingBox();
+    assert(box.y >= 32 && box.y + box.height <= 32 + height, selector);
+  };
+  await overlay(336);
+  await aboveKeyboard('#pin', 336);
+  await aboveKeyboard('#connect', 336);
+  await overlay(0);
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  await page.tap('#details');
+  await page.tap('#transfer-tab');
+  await page.focus('#clipboard-text');
+  await overlay(240);
+  await aboveKeyboard('#clipboard-text', 240);
+  await aboveKeyboard('#close-info', 240);
+  assert((await page.locator('#clipboard-text').boundingBox()).height >= 44);
+  await overlay(0);
+  await page.tap('#close-info');
+
+  // Use real touch taps. A cancelled pointerdown can silently swallow the
+  // synthesized click on WebKit even though desktop mouse activation works.
+  await page.tap('#keyboard');
+  await page.locator('#remote[data-typing]').waitFor();
+  await page.tap('#more-keys');
+  await page.tap('#typing-edit [data-bank="shift"]');
+  await Promise.all([page.waitForResponse('**/input'), page.tap('#bank-keys [data-key="Shift+Tab"]')]);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'typing');
+  await page.tap('#more-keys');
+  await page.tap('#keyboard');
+  await page.locator('#remote:not([data-typing])').waitFor();
+  await page.evaluate(() => Object.defineProperty(document, 'fullscreenEnabled', { value: false }));
+  for (const [trigger, focus] of [['#reading', '#focus-mode'], ['#more-keys', '#typing-edit [aria-pressed=true]'],
+    ['#jwm-toggle', '#jwm-groups [aria-pressed=true]']]) {
+    await page.locator(trigger).press('Enter');
+    await page.locator(focus + ':focus').waitFor();
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.activeElement.id), trigger.slice(1));
+  }
+  assert.deepEqual(host.inputs, [{ type: 'key', key: 'Shift+Tab' }]);
+
+  await page.tap('#zoom');
+  await page.tap('#more-keys');
+  await page.tap('#typing-edit [data-bank="shift"]');
+  await page.locator('#bank-keys[data-bank="shift"]').waitFor();
+  for (const [width, height, side, bottom] of [[568, 320, 0, 0], [680, 324, 44, 21],
+    [720, 340, 44, 21], [844, 390, 47, 21], [1024, 1366, 0, 20]]) {
+    await page.locator('#remote').evaluate((el, padding) => { el.style.padding = padding; },
+      `0 ${side}px ${bottom}px`);
+    await page.setViewportSize({ width, height });
+    await checkLayout(page);
+    const buttons = await page.locator('#remote button:visible').evaluateAll(list =>
+      list.map(button => button.getBoundingClientRect().toJSON()));
+    assert(buttons.every(r => r.left >= side && r.right <= width - side && r.bottom <= height - bottom));
+    if (width === 568) assert.equal((await page.locator('#stage').boundingBox()).y, 0);
+  }
+  await page.close();
+  console.log('Touch keyboard, Shift, safe areas and narrow landscape controls passed');
+}
+
+async function checkThumbControls(browser) {
+  const page = await browser.newPage({
+    isMobile: true, hasTouch: true, locale: 'zh-CN', viewport: { width: 390, height: 844 },
+  });
+  page.setDefaultTimeout(5000);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  const strip = page.locator('#scroll-area');
+  await strip.waitFor();
+  const box = selector => page.locator(selector).boundingBox();
+  const picture = await box('#picture');
+  const area = await strip.boundingBox();
+  const bottom = picture.y + (picture.height + picture.width / 1.6) / 2;
+  assert(area.y > bottom && area.height >= 100);
+  const client = await page.context().newCDPSession(page);
+  const x = 260;
+  const y = Math.round(area.y + area.height / 2);
+  const touch = (type, at) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: at == null ? [] : [{ x, y: at }],
+  });
+  await page.touchscreen.tap(x, y);
+  await touch('touchStart', y);
+  await page.clock.runFor(600);
+  await touch('touchEnd');
+  await touch('touchStart', y);
+  await touch('touchMove', y - 7);
+  await touch('touchCancel');
+  assert.deepEqual(host.inputs, []);
+
+  // The wheel stays in the original column even after crossing onto
+  // the picture. No click, right click or drag is emitted on lift.
+  await touch('touchStart', y);
+  await Promise.all([page.waitForResponse('**/input'), touch('touchMove', y - 124)]);
+  await touch('touchEnd');
+  assert.deepEqual(host.inputs, [{ type: 'scroll', x: 2 / 3, y: .5, dy: 5 }]);
+  await page.tap('#pad-drag');
+  assert(await strip.isHidden());
+  await page.touchscreen.tap(x, y);
+  assert.equal(host.inputs.length, 1);
+  await page.tap('#zoom-in');
+  assert(await strip.isVisible());
+  await touch('touchStart', y);
+  await Promise.all([page.waitForResponse('**/input'), touch('touchMove', y + 20)]);
+  await touch('touchEnd');
+  assert.equal(host.inputs[1].dy, -1);
+  assert(Math.abs(host.inputs[1].x - (.5 + (x - 195) / 585)) < .001);
+  await page.tap('#pan-view');
+  assert(await strip.isHidden());
+  await page.tap('#zoom');
+  assert.deepEqual(await box('#picture'), picture);
+  await page.tap('#pointer-mode');
+  assert(await strip.isHidden());
+  await page.tap('#pointer-mode');
+  const dock = await box('#key-switches');
+  await page.tap('#more-keys');
+  assert(await strip.isHidden());
+  assert(await page.isHidden('#zoom-in'));
+  assert(await page.isVisible('#zoom'));
+  assert.deepEqual(await box('#key-switches'), dock);
+  await page.tap('#more-keys');
+  assert.deepEqual(await strip.boundingBox(), area);
+
+  for (const [width, height] of [[320, 568], [568, 320], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.tap('#details');
+    const tabs = await box('#session-tabs');
+    const done = await box('#close-info');
+    assert(tabs.y >= height * .7 && done.width >= 44 && done.height >= 44);
+    await page.tap('#gesture-help');
+    await page.locator('#session-pages').evaluate(p => { p.scrollTop = p.scrollHeight; });
+    assert.deepEqual(await box('#close-info'), done);
+    for (const id of ['#transfer-tab', '#devices-tab']) {
+      await page.tap(id);
+      assert.equal(await page.locator('#session-pages').evaluate(p => p.scrollTop), 0);
+      assert.deepEqual(await box('#session-tabs'), tabs);
+    }
+    await page.tap('#close-info');
+    await page.locator('#session-info').waitFor({ state: 'hidden' });
+  }
+  await page.tap('#edit-line');
+  await page.keyboard.insertText('keep this line');
+  page.once('dialog', dialog => dialog.dismiss());
+  await page.tap('#disconnect');
+  assert.equal(host.disconnects, 0);
+  await page.tap('#edit-line');
+  assert.equal(await page.inputValue('#typing'), 'keep this line');
+  await page.locator('#typing').blur();
+  page.once('dialog', dialog => dialog.accept());
+  await Promise.all([page.waitForResponse('**/disconnect'), page.tap('#disconnect')]);
+  assert.equal(host.disconnects, 1);
+  assert.equal(host.inputs.length, 2);
+  assert.deepEqual(errors, []);
+  await client.detach();
+  await page.close();
+  console.log('Phone thumb scrolling, fixed dock, session tabs and draft protection passed');
+}
+
 async function checkReading(browser) {
   const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
   page.setDefaultTimeout(5000);
@@ -609,7 +800,12 @@ async function checkReading(browser) {
   await center();
   await page.tap('#focus-mode');
   await page.locator('#remote:fullscreen').waitFor({ state: 'detached' });
-  await page.clock.runFor(600);
+  // The fake clock doesn't wait for the intercepted request to reach the
+  // mock host. A response means the host has recorded the new mode.
+  await Promise.all([
+    page.waitForResponse(r => r.url().endsWith('/frame') && !r.request().headers()['x-jwm-reading']),
+    page.clock.runFor(600),
+  ]);
   assert.equal(host.reading.at(-1), false);
   assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
   assert.equal(await page.isVisible('#controls'), true);
@@ -658,6 +854,7 @@ async function checkReading(browser) {
   assert.equal(await page.isVisible('#pan-view'), false);
   await page.tap('#focus-mode');
   assert.equal(await page.isVisible('#view-mode'), true);
+  assert.equal(await page.isVisible('#scroll-area'), false);
   await page.tap('#focus-mode');
   await page.locator('#remote[data-reading]').waitFor();
   await gesture([[382, 195], [462, 195]], [[342, 195], [502, 195]]);
@@ -1174,14 +1371,17 @@ async function checkPortraitPad(page, host) {
 async function checkMobileTools(page, host, control) {
   const initial = host.inputs.length;
   const height = async () => (await page.locator('#stage').boundingBox()).height;
-  const normal = await height();
+  const normal = await page.locator('#stage').boundingBox();
   await page.tap('#focus-mode');
   assert.equal(await page.isVisible('#disconnect'), false);
   assert.equal(await page.isVisible('#controls'), false);
   assert.equal(await page.isVisible('#focus-mode .collapse'), true);
-  assert((await height()) >= normal + 44);
+  const full = await page.locator('#stage').boundingBox();
+  assert.equal(full.height, page.viewportSize().height);
+  assert.equal(full.width, page.viewportSize().width);
+  assert(full.width >= normal.width + 44 || full.height >= normal.height + 44);
   await page.tap('#focus-mode');
-  assert.equal(await height(), normal);
+  assert.deepEqual(await page.locator('#stage').boundingBox(), normal);
   await page.tap('#focus-mode');
   await page.keyboard.press('Escape');
   assert.equal(await page.isVisible('#disconnect'), true);
@@ -1283,7 +1483,8 @@ async function checkMobileTools(page, host, control) {
   ]);
   await page.tap('#keyboard');
   assert.equal(await page.getAttribute('#keyboard', 'aria-pressed'), 'false');
-  await page.setViewportSize({ width: 568, height: 320 });
+  // The trackpad test below starts in the side margin of a landscape frame.
+  await page.setViewportSize({ width: 720, height: 320 });
 }
 
 async function checkMediaRecords(page) {
@@ -1495,6 +1696,11 @@ async function exercise(browser, control) {
   await page.locator('body[data-state=connected] #screen').waitFor();
   await checkLayout(page);
   assert.equal(await page.isVisible('#controls'), control);
+  if (!control) {
+    assert(await page.isHidden('#scroll-area'));
+    assert((await page.locator('#focus-mode').boundingBox()).y >= 500);
+    assert.equal(await page.innerText('#focus-mode'), '阅读');
+  }
   assert.equal(await page.isVisible('#display-picker'), false);
   await page.tap('#details');
   await page.locator('#session-info[open]').waitFor();
@@ -1539,6 +1745,8 @@ async function exercise(browser, control) {
   } else {
     await page.tap('#screen');
   }
+  // Keep the 1280 × 800 frame pillarboxed with both thumb rails visible.
+  await page.setViewportSize({ width: 720, height: 320 });
   await checkGestures(page, host, control);
   await checkShortcutKeys(page, host, control);
   await checkMobileTools(page, host, control);
@@ -1603,6 +1811,8 @@ async function checkClipboard(browser) {
   const writes = () => page.evaluate(() => copyTest.writes);
   assert.deepEqual(requests, []);
   await page.fill('#clipboard-text', '未发送的草稿');
+  await page.tap('#transfer-tab');
+  assert.equal(await page.inputValue('#clipboard-text'), '未发送的草稿');
   // The browser receives a promise during the gesture, before the host answers.
   let release;
   hold = new Promise(resolve => { release = resolve; });
@@ -2344,9 +2554,13 @@ async function checkNativeKeys(browser) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  const onWebKit = process.argv.includes('--webkit');
+  const browser = onWebKit ? await webkit.launch() : await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
+    await checkTouchDock(browser);
+    if (onWebKit) return;
     await checkTouchScrolling(browser);
+    await checkThumbControls(browser);
     await checkReading(browser);
     await checkVideoReceiptPacing(browser);
     await checkVideoProgress(browser);

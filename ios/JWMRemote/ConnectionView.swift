@@ -86,17 +86,11 @@ struct ConnectionView: View {
                     header
                     if page == .home {
                         Spacer(minLength: 12)
-                        if size.size.height >= 540 {
-                            PairingArtwork()
-                                .scaleEffect(size.size.width < 350 ? 0.86 : 1.0)
-                        }
-                        VStack(spacing: 12) {
-                            Text("连接到电脑")
-                                .font(.system(size: 30, weight: .bold))
-                            Text("扫描 JWM 远程控制窗口中的二维码")
-                                .font(.system(size: 15)).foregroundColor(Ink.muted)
-                                .multilineTextAlignment(.center)
-                        }.padding(.top, size.size.height < 540 ? 0 : 20)
+                        #if os(iOS)
+                        if computers.isEmpty { welcome(size.size) } else { recent }
+                        #else
+                        welcome(size.size)
+                        #endif
                         VStack(spacing: 14) {
                             action("扫描二维码", symbol: "qrcode.viewfinder", primary: true) {
                                 message = ""
@@ -108,9 +102,6 @@ struct ConnectionView: View {
                             }
                         }.padding(.top, size.size.height < 540 ? 20 : 40)
                         feedback
-                        #if os(iOS)
-                        if !computers.isEmpty { recent }
-                        #endif
                         Spacer(minLength: size.size.height < 540 ? 18 : 40)
                         HStack(spacing: 6) {
                             Image(systemName: "lock")
@@ -144,6 +135,18 @@ struct ConnectionView: View {
             .scrollDismissesKeyboard(.interactively)
             #endif
         }
+    }
+
+    @ViewBuilder private func welcome(_ size: CGSize) -> some View {
+        if size.height >= 540 {
+            PairingArtwork().scaleEffect(size.width < 350 ? 0.86 : 1.0)
+        }
+        VStack(spacing: 12) {
+            Text("连接到电脑").font(.system(size: 30, weight: .bold))
+            Text("扫描 JWM 远程控制窗口中的二维码")
+                .font(.system(size: 15)).foregroundColor(Ink.muted)
+                .multilineTextAlignment(.center)
+        }.padding(.top, size.height < 540 ? 0 : 20)
     }
 
     private var header: some View {
@@ -442,15 +445,16 @@ private extension ConnectionView {
                                 Text(item.url).font(.caption).foregroundColor(Ink.muted).lineLimit(1)
                             }
                             Spacer()
-                        }.contentShape(Rectangle())
+                        }.frame(minHeight: 44).contentShape(Rectangle())
                     }
+                    .accessibilityHint("连接到已配对的电脑")
                     Button { removing = item } label: {
                         Image(systemName: "minus.circle").foregroundColor(Ink.muted)
                             .frame(width: 44, height: 44)
                     }.accessibilityLabel("移除" + item.name)
                 }.padding(10).background(Ink.panel, in: RoundedRectangle(cornerRadius: 14))
             }
-        }.padding(.top, 32)
+        }
     }
 
     var certificate: some View {

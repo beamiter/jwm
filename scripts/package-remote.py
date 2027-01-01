@@ -22,6 +22,7 @@ GUIDES = (
     'docs/images/remote-phone-details.png', 'docs/images/remote-phone-hub.png',
     'docs/images/remote-phone-devices.png', 'docs/images/remote-phone-transfer.png',
     'docs/images/remote-phone-pair.png', 'docs/images/remote-phone-zoom.png',
+    'docs/images/remote-phone-direct.png',
     'docs/images/remote-phone-pad.png', 'docs/images/remote-phone-landscape.png',
     'docs/images/remote-phone-reading.png', 'docs/images/remote-phone-reading-tools.png',
     'docs/images/remote-phone-hd-zoom.png', 'docs/images/remote-phone-overview-zoom.png',

@@ -82,6 +82,16 @@ struct DesktopViewport {
     func position(_ normalized: CGPoint) -> CGPoint {
         CGPoint(x: frame.minX + normalized.x * frame.width, y: frame.minY + normalized.y * frame.height)
     }
+
+    /// Keep the entire scroll target in the letterbox, clear of the picture.
+    func scrollArea(in bounds: CGRect) -> CGRect {
+        let height = min(352, floor(bounds.maxY - frame.maxY) - 16)
+        guard !frame.isEmpty, bounds.height > bounds.width, height >= 64, bounds.width >= 64 else {
+            return .zero
+        }
+        return CGRect(x: bounds.minX + 10, y: bounds.maxY - height - 8,
+                      width: bounds.width - 20, height: height)
+    }
 }
 
 /// Buttons act once on the live canvas. Rebuilding a SwiftUI view for the
@@ -118,6 +128,7 @@ struct DesktopSurface: UIViewRepresentable {
     var swipes: DesktopSwipes? = nil
     var reading: ((ReadingAction) -> Void)? = nil
     var filling = false
+    var thumbScrolling = false
     var isReading: Bool { reading != nil }
     let send: (RemoteInput) -> Void
 
@@ -130,11 +141,15 @@ struct DesktopSurface: UIViewRepresentable {
 
 final class DesktopCanvas: UIView {
     private let picture = UIImageView()
+    private let scrollArea = UILabel()
     private let aim = UIImageView(image: UIImage(systemName: "scope"))
     private let swipePreview = UILabel()
     private var surface: DesktopSurface
     private var zoom: CGFloat = 1
     private var panOnly: Bool { !surface.control || (surface.panMode && cursor == nil && zoom > 1) }
+    private var allowsThumbScroll: Bool {
+        surface.thumbScrolling && !surface.isReading && !panOnly && cursor == nil && !dragArmed
+    }
     private var focus = CGPoint(x: 0.5, y: 0.5)
     private var fillCenter: CGPoint?
     private var cursor: CGPoint?
@@ -150,7 +165,10 @@ final class DesktopCanvas: UIView {
     private var mode = Mode.idle {
         didSet {
             let wasArmed = oldValue == .armed || oldValue == .dragging
-            if wasArmed != dragArmed { surface.pointer?.refresh() }
+            if wasArmed != dragArmed {
+                surface.pointer?.refresh()
+                setNeedsLayout()
+            }
         }
     }
     fileprivate var dragArmed: Bool { mode == .armed || mode == .dragging }
@@ -182,6 +200,19 @@ final class DesktopCanvas: UIView {
         aim.layer.shadowRadius = 2
         aim.layer.shadowOffset = .zero
         addSubview(picture)
+        scrollArea.isHidden = true
+        scrollArea.isUserInteractionEnabled = false
+        scrollArea.backgroundColor = UIColor(Ink.panel)
+        scrollArea.layer.cornerRadius = 20
+        scrollArea.clipsToBounds = true
+        scrollArea.textColor = UIColor(Ink.muted)
+        scrollArea.textAlignment = .center
+        scrollArea.font = .preferredFont(forTextStyle: .subheadline)
+        scrollArea.adjustsFontForContentSizeCategory = true
+        scrollArea.adjustsFontSizeToFitWidth = true
+        scrollArea.minimumScaleFactor = 0.75
+        scrollArea.text = "↕  单指滑动滚屏"
+        addSubview(scrollArea)
         addSubview(aim)
         swipePreview.font = .preferredFont(forTextStyle: .subheadline)
         swipePreview.adjustsFontForContentSizeCategory = true
@@ -208,16 +239,18 @@ final class DesktopCanvas: UIView {
         if surface.pointer !== next.pointer { detach() }
         let pad = next.control && next.trackpad && !next.isReading
         if next.control != surface.control || pad != (cursor != nil) || zoom != next.zoom ||
-            next.panMode != surface.panMode || next.isReading != surface.isReading {
+            next.panMode != surface.panMode || next.isReading != surface.isReading ||
+            next.thumbScrolling != surface.thumbScrolling {
             cancelGesture()
         }
         if next.isReading && !surface.isReading { savedCursor = cursor }
         fillCenter = next.filling ? (fillCenter ?? focus) : nil
         if next.zoom != zoom {
+            let firstStep = zoom == 1
             zoom = next.zoom
             if let cursor {
                 focus = cursor
-            } else if !next.isReading, let lastTarget, CACurrentMediaTime() - lastTarget.time < 8 {
+            } else if firstStep, !next.isReading, let lastTarget, CACurrentMediaTime() - lastTarget.time < 8 {
                 focus = lastTarget.point
             }
         }
@@ -254,6 +287,9 @@ final class DesktopCanvas: UIView {
     private func placePicture() {
         let layout = viewport
         picture.frame = layout.frame
+        let area = layout.scrollArea(in: bounds)
+        scrollArea.isHidden = area.isEmpty || !allowsThumbScroll
+        if !scrollArea.isHidden { scrollArea.frame = area }
         if let center = layout.normalized(CGPoint(x: bounds.midX, y: bounds.midY)) { focus = center }
         if let cursor {
             let p = layout.position(cursor)
@@ -352,6 +388,14 @@ final class DesktopCanvas: UIView {
         start = location
         self.directTouch = directTouch || surface.isReading
         if surface.isReading { readingTapUntil = CACurrentMediaTime() + 0.55 }
+        if directTouch, allowsThumbScroll, !scrollArea.isHidden,
+           scrollArea.frame.contains(start), let point = viewport.normalized(start, reading: true) {
+            // A contact starting here can never arm a click or long press,
+            // even if the user slides onto the image before lifting.
+            target = point
+            mode = .scrolling
+            return
+        }
         guard !panOnly, let point = cursor ?? viewport.normalized(start, reading: surface.isReading) else {
             mode = .panning
             target = focus

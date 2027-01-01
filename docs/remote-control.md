@@ -435,7 +435,7 @@ removing or changing its route. Other shares can stay connected. Keep
    supports native phone Chinese input, printable ASCII available in the
    host's first keyboard group and navigation keys. Keyboard events reach the focused X11 window even
    on another monitor. The monitor bounds apply to the image and pointer.
-5. Tap **断开** to disconnect. When the last remembered browser
+5. Tap the power icon at the upper left to disconnect. When the last remembered browser
    disconnects, the desktop returns to standby. Click **Stop sharing**
    or press **Ctrl+C** on the desktop to stop accepting connections.
    Restart sharing with the same settings to use the bookmark again.
@@ -484,11 +484,14 @@ This stops the share and revokes automatic access for this route.
 
 ### Phone controls
 
-Tap the desktop directly. The bottom row opens the phone keyboard, line
-editor, trackpad, reading mode, shortcut keys and, on supported desktops, JWM actions.
-On wide phones in landscape, the controls stay on the sides as you open
-and close shortcut panels. Tap the device name or the info icon for
-session details and gesture help.
+With control enabled, tap the desktop directly. The bottom row opens
+the phone keyboard, line editor, trackpad, reading mode, shortcut keys
+and, on supported desktops, JWM actions. In portrait, zoom and drag move
+to the header when a shortcut panel opens. The bottom row stays in place.
+When there is enough room in landscape, the controls move to the sides.
+Tap the device name or the info icon for session details and gesture help.
+The session, transfer and device tabs and **完成** stay at the bottom of
+the panel as you scroll.
 
 Tap **阅读** for fullscreen reading. The tools disappear when you swipe
 or leave them idle for about three seconds. Tap anywhere to show or hide
@@ -496,8 +499,8 @@ them. In this mode taps, long presses and workspace swipes stay on the
 phone. With control enabled, one or two fingers scroll the computer.
 You can even swipe in the empty band below a wide desktop to scroll the
 same column at mid-height. Tap **退出** or press Escape to return to
-the previous control mode. In view-only sessions, the four-corners
-button opens reading directly. Zoom and pan remain local.
+the previous control mode. In view-only sessions, look for **阅读** or
+the four-corners icon beside the zoom controls. Zoom and pan remain local.
 
 Use **−** and **+** for smaller zoom changes. At 100%, **铺满** fits
 the screen up to 5× and keeps the aspect ratio. This can crop the sides
@@ -513,6 +516,11 @@ to scroll a wide table on supported hosts. The initial movement picks the
 scroll axis. Wheel events stay at the original touch point or two-finger
 midpoint even if you slide out of the panel. The remote application
 controls how far each wheel step scrolls.
+
+In portrait, a scroll area appears when there is space below the picture.
+Start a swipe there to scroll the same column at mid-height without
+covering the desktop. A tap or hold in this area sends no mouse click.
+You can keep scrolling even if you slide onto the picture.
 
 After pinching, lift your fingers and start a fresh swipe to scroll at
 the new zoom level. To move the magnified view, tap **平移** and slide
@@ -588,6 +596,7 @@ After dismissing the keyboard or a brief interruption, tap **草稿** in
 place of **整行** to resume editing. The keyboard button still opens live
 input without changing your draft. The page keeps the last
 confirmed text within the length limit and its selection in memory only.
+The power button asks for confirmation if you have an unsent line.
 Canceling, refreshing the page or ending the session discards the draft.
 On slow connections, **输入发送中** shows how many actions are queued.
 Check unconfirmed input on the desktop before sending again. Reconnecting
@@ -744,7 +753,9 @@ util-linux. These tests use local servers only.
 With Playwright and Chromium installed, run
 `node scripts/test-remote-phone-browser.cjs` to check touch layouts,
 one- and two-finger scrolling, pan mode, dragging, configured JWM swipes, data saving and recovery
-against a simulated desktop.
+against a simulated desktop. With Playwright WebKit installed, run
+`node scripts/test-remote-phone-browser.cjs --webkit` to check touch
+activation, keyboard focus and the layout around display cutouts.
 
 On Linux with Python 3.12+, python-xlib, Playwright Chromium, iproute2,
 nftables and unprivileged user namespaces, run the following against a
