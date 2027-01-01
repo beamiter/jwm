@@ -469,6 +469,38 @@ final class DesktopViewportTests: XCTestCase {
     }
 
     @MainActor
+    func testBufferedStrokeUsesLastMoveAndAllowsReturningOnLift() {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var view = surface(pointer) { sent.append($0) }
+        view.trackpad = false
+        let canvas = DesktopCanvas(view)
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let center = CGPoint(x: 150, y: 200)
+        let short = CGPoint(x: 150, y: 187)
+
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: short)
+        canvas.endFinger(at: CGPoint(x: 150, y: 199))
+        XCTAssertTrue(sent.isEmpty)
+
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: short)
+        canvas.endFinger(at: CGPoint(x: 150, y: 150))
+        XCTAssertEqual(sent, [.scroll(x: 0.5, y: 0.5, dy: 1)])
+
+        view.trackpad = true
+        canvas.update(view)
+        canvas.layoutIfNeeded()
+        sent.removeAll()
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: CGPoint(x: 156, y: 200))
+        canvas.endFinger(at: center)
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    @MainActor
     func testMagnifiedDirectScrollAndPersistentPan() async {
         let pointer = TrackpadController()
         var sent: [RemoteInput] = []

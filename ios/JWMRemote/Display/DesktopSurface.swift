@@ -214,6 +214,7 @@ final class DesktopCanvas: UIView {
     private var hold: Task<Void, Never>?
     private var settleUntil: TimeInterval = 0
     private var pendingMove: CGPoint?
+    private var tapRadius: CGFloat { cursor == nil ? 8 : 4 }
     private var cancelledTap = false
     private var start = CGPoint.zero
     private var padOrigin: CGPoint?
@@ -595,7 +596,7 @@ final class DesktopCanvas: UIView {
         }
         if mode == .pressing || mode == .armed {
             let distance = hypot(dx, dy)
-            guard distance >= (cursor == nil ? 8 : 4) else {
+            guard distance >= tapRadius else {
                 if pendingMove != nil {
                     hold?.cancel()
                     pendingMove = nil
@@ -661,7 +662,12 @@ final class DesktopCanvas: UIView {
     }
 
     func endFinger(at p: CGPoint) {
-        if pendingMove != nil { moveFinger(to: p, settled: true) }
+        if let pendingMove {
+            // A lift back at the start cancels the stroke. Otherwise use
+            // the buffered motion, so lift jitter cannot add wheel ticks.
+            guard hypot(p.x - start.x, p.y - start.y) >= tapRadius else { return cancelGesture() }
+            moveFinger(to: pendingMove, settled: true)
+        }
         if let reading = surface.reading {
             if let readingTapUntil, CACurrentMediaTime() < readingTapUntil,
                hypot(p.x - start.x, p.y - start.y) < 8 { reading(.toggleTools) }
