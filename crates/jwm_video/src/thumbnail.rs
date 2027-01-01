@@ -734,6 +734,26 @@ fn preview_opus_tags(bytes: &[u8]) -> bool {
     true
 }
 
+// A tightly packed mapped plane already has the exact wire layout. Keep
+// the frame mapped through the write; padded planes still copy row by row.
+fn preview_pixels(data: &[u8], stride: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    let row = WIDTH as usize * 4;
+    let height = HEIGHT as usize;
+    let required = stride
+        .checked_mul(height - 1)
+        .and_then(|offset| offset.checked_add(row))
+        .filter(|required| stride >= row && *required <= data.len())
+        .ok_or("Invalid preview plane")?;
+    if stride == row {
+        return Ok(std::borrow::Cow::Borrowed(&data[..required]));
+    }
+    let mut rgba = Vec::with_capacity(BYTES);
+    for y in 0..height {
+        rgba.extend_from_slice(&data[y * stride..y * stride + row]);
+    }
+    Ok(std::borrow::Cow::Owned(rgba))
+}
+
 pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), String> {
     let seconds = seconds.parse::<f64>().map_err(|e| e.to_string())?;
     if !seconds.is_finite() || seconds < 0. {
@@ -854,15 +874,7 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
         let data = frame.plane_data(0).map_err(|e| e.to_string())?;
         let stride =
             usize::try_from(frame.plane_stride()[0]).map_err(|_| "Invalid preview stride")?;
-        if stride < WIDTH as usize * 4
-            || data.len() < stride * (HEIGHT as usize - 1) + WIDTH as usize * 4
-        {
-            return Err("Invalid preview plane".into());
-        }
-        let mut rgba = Vec::with_capacity(BYTES);
-        for y in 0..HEIGHT as usize {
-            rgba.extend_from_slice(&data[y * stride..y * stride + WIDTH as usize * 4]);
-        }
+        let rgba = preview_pixels(data, stride)?;
         if let Err(error) = validate(&file, expected, path) {
             let _ = std::io::stdout().write_all(CHANGED);
             return Err(error);
@@ -872,7 +884,7 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
             .and_then(|_| out.write_all(&WIDTH.to_le_bytes()))
             .and_then(|_| out.write_all(&HEIGHT.to_le_bytes()))
             .and_then(|_| out.write_all(&time.nseconds().to_le_bytes()))
-            .and_then(|_| out.write_all(&rgba))
+            .and_then(|_| out.write_all(rgba.as_ref()))
             .map_err(|e| e.to_string())
     })();
     let _ = pipeline.set_state(gst::State::Null);
@@ -882,6 +894,62 @@ pub fn run_worker(seconds: &str, expected: &str, path: &Path) -> Result<(), Stri
 #[cfg(test)]
 mod result_wake_tests {
     use super::*;
+
+    #[test]
+    fn preview_pixels_borrow_packed_and_repack_padded_rows_exactly() {
+        let row = WIDTH as usize * 4;
+        let expected: Vec<u8> = (0..BYTES)
+            .map(|i| (i.wrapping_mul(73) % 251) as u8)
+            .collect();
+        for padding in [0, 1, 16, 64, 1024] {
+            for suffix in [0, 7] {
+                let stride = row + padding;
+                let length = stride * (HEIGHT as usize - 1) + row;
+                let mut data = vec![255; length + suffix];
+                for y in 0..HEIGHT as usize {
+                    data[y * stride..y * stride + row]
+                        .copy_from_slice(&expected[y * row..(y + 1) * row]);
+                }
+                let pixels = preview_pixels(&data, stride).unwrap();
+                assert_eq!(pixels.as_ref(), expected);
+                if padding == 0 {
+                    assert!(matches!(&pixels, std::borrow::Cow::Borrowed(_)));
+                    assert_eq!(pixels.as_ptr(), data.as_ptr());
+                } else {
+                    assert!(matches!(&pixels, std::borrow::Cow::Owned(_)));
+                }
+                assert!(preview_pixels(&data[..length - 1], stride).is_err());
+            }
+        }
+        for stride in [0, row - 1, usize::MAX] {
+            assert!(preview_pixels(&expected, stride).is_err());
+        }
+    }
+
+    #[test]
+    fn mapped_preview_plane_writes_original_packet_bytes() {
+        gst::init().unwrap();
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Rgba, WIDTH, HEIGHT)
+            .build()
+            .unwrap();
+        let expected: Vec<u8> = (0..BYTES)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect();
+        let buffer = gst::Buffer::from_mut_slice(expected.clone());
+        let frame = gst_video::VideoFrame::from_buffer_readable(buffer, &info).unwrap();
+        let data = frame.plane_data(0).unwrap();
+        let stride = usize::try_from(frame.plane_stride()[0]).unwrap();
+        assert_eq!(stride, WIDTH as usize * 4);
+        let rgba = preview_pixels(data, stride).unwrap();
+        assert_eq!(rgba.as_ptr(), data.as_ptr());
+        let mut packet = Vec::with_capacity(HEADER + BYTES);
+        packet.write_all(MAGIC).unwrap();
+        packet.write_all(&WIDTH.to_le_bytes()).unwrap();
+        packet.write_all(&HEIGHT.to_le_bytes()).unwrap();
+        packet.write_all(&123u64.to_le_bytes()).unwrap();
+        packet.write_all(rgba.as_ref()).unwrap();
+        assert_eq!(&packet[HEADER..], expected.as_slice());
+    }
 
     #[test]
     fn preview_aac_admission_is_narrow_and_rejects_mixed_caps() {
