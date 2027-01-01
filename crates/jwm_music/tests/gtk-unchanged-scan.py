@@ -22,7 +22,8 @@ from sparse_removal_receipt import retained_digest, verify_removal, removal_trac
 
 def run(binaries, count, metadata_scan=False, cancel_scan=False, sparse_removal=False,
         pair_fixture=None, pair_variant=None, pair_receipt=None, permuted_prior=False, removal_count=16,
-        dual_metadata_scan=False):
+        dual_metadata_scan=False, prior_reuse=False):
+    assert not prior_reuse or not (metadata_scan or cancel_scan or sparse_removal or permuted_prior or pair_fixture is not None)
     assert not dual_metadata_scan or (metadata_scan and cancel_scan)
     if dual_metadata_scan:
         assert len(os.sched_getaffinity(0)) >= 4, "parallel metadata gate needs four available CPUs"
@@ -139,6 +140,8 @@ os.execv(real, [real, *sys.argv[1:]])
         }
         if dual_metadata_scan:
             environment["JWM_TEST_METADATA_SECOND_TARGET"] = str(second)
+        if prior_reuse:
+            environment["JWM_MUSIC_TRACE_PRIOR_REUSE"] = "1"
         if sparse_removal:
             environment["JWM_MUSIC_TRACE_SPARSE_REMOVAL"] = "1"
             environment["JWM_MUSIC_TRACE_BROAD_REMOVAL"] = "1"
@@ -579,8 +582,39 @@ os.execv(real, [real, *sys.argv[1:]])
                             actionable_ms = (time.monotonic_ns()-start)/1e6
                         assert catalog_digest(database) == before
                         assert state()[:2] == ([(queue_id, str(target), 1)], queue_id)
+                        first_scan_ms = (time.monotonic_ns()-start)/1e6
+                        if prior_reuse:
+                            # Keep the same independent WAL writer held, so
+                            # no other connection can commit between the
+                            # exact no-op and the second scan. Re-arm the
+                            # private preflight marker; prove a new accepted
+                            # native click before accepting its completion.
+                            receipt = f"JWM_MUSIC_PRIOR_REUSE count={count}"
+                            def reuse_count():
+                                return (work / "music.log").read_text().splitlines().count(receipt)
+                            assert reuse_count() == 0
+                            first_probe = probes[0][0]
+                            ready.unlink()
+                            release.unlink()
+                            pointer_button("Scan folder")
+                            probes = read_probes()
+                            assert probes[0][0] != first_probe
+                            assert_parked()
+                            wait(lambda: named_status("Scanning music in the background…"))
+                            assert reuse_count() == 0
+                            repeated_start = time.monotonic_ns()
+                            release.touch()
+                            wait(lambda: named_status(expected) and reuse_count() == 1, seconds=30)
+                            assert catalog_digest(database) == before
+                            assert state()[:2] == ([(queue_id, str(target), 1)], queue_id)
+                            saved = state()[2]
+                            assert saved[:2] == prior[:2] and saved[3] == "Paused"
+                            assert abs(saved[2] - prior[2]) < 100_000
+                            assert prop("PlaybackStatus") == "Paused" and prop("Metadata").get("xesam:url") == target.as_uri()
+                            print(f"PASS {count} repeated native no-op reused exact prior with held WAL writer, {(time.monotonic_ns()-repeated_start)/1e6:.1f}ms", flush=True)
                         writer.rollback()
-                    print(f"PASS {count} full no-op scan under held WAL writer {(time.monotonic_ns()-start)/1e6:.1f}ms",
+                    first_ms = first_scan_ms if prior_reuse else (time.monotonic_ns()-start)/1e6
+                    print(f"PASS {count} full no-op scan under held WAL writer {first_ms:.1f}ms",
                           flush=True)
                 wait(library_target)
                 wait(lambda: any(n.name == "▶ Pressure Target"
@@ -623,6 +657,7 @@ if __name__ == "__main__":
     parser.add_argument("--metadata-scan", action="store_true", help="park actual new-file metadata, not preflight")
     parser.add_argument("--cancel-metadata-scan", action="store_true", help="native pointer cancellation, queued scan and fresh retry")
     parser.add_argument("--dual-metadata-scan", action="store_true", help="require two real pinned metadata children during native Cancel and retry")
+    parser.add_argument("--prior-reuse", action="store_true", help="repeat exact no-op under the same held WAL writer")
     parser.add_argument("--permuted-prior", action="store_true", help="private instrumented 100K sparse fixture with permuted catalog IDs")
     parser.add_argument("--sparse-removal", action="store_true", help="cancel sparse removal under held writer, retry with active queue")
     parser.add_argument("--removal-count", type=int, choices=(16, 256, 257), default=16,
@@ -630,6 +665,8 @@ if __name__ == "__main__":
     parser.add_argument("--tracks", type=int, choices=(10_000, 100_000), nargs="+",
                         default=(10_000, 100_000))
     args = parser.parse_args()
+    if args.prior_reuse and (args.metadata_scan or args.cancel_metadata_scan or args.dual_metadata_scan or args.sparse_removal or args.permuted_prior):
+        parser.error("prior reuse requires an unchanged fixture")
     if args.dual_metadata_scan and (args.metadata_scan or args.cancel_metadata_scan or args.sparse_removal or args.permuted_prior):
         parser.error("dual metadata is an independent fixture mode")
     if args.sparse_removal and (args.metadata_scan or args.cancel_metadata_scan):
@@ -639,4 +676,4 @@ if __name__ == "__main__":
     if args.permuted_prior and (not args.sparse_removal or args.tracks != [100000] or args.removal_count != 16):
         parser.error("permuted prior requires a single 100K sparse removal fixture")
     for count in args.tracks:
-        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan or args.dual_metadata_scan, args.cancel_metadata_scan or args.dual_metadata_scan, args.sparse_removal, permuted_prior=args.permuted_prior, removal_count=args.removal_count, dual_metadata_scan=args.dual_metadata_scan)
+        run(args.bin_dir.resolve(strict=True), count, args.metadata_scan or args.cancel_metadata_scan or args.dual_metadata_scan, args.cancel_metadata_scan or args.dual_metadata_scan, args.sparse_removal, permuted_prior=args.permuted_prior, removal_count=args.removal_count, dual_metadata_scan=args.dual_metadata_scan, prior_reuse=args.prior_reuse)

@@ -199,9 +199,26 @@ fn scan_cancellation_flags_are_independent_and_expired_requests_are_pruned() {
     assert_eq!(scans.scans.len(), 1);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PriorStamp {
+    revision: SearchRevision,
+    main_schema: i64,
+    temp_schema: i64,
+}
+
+#[derive(Clone, Copy)]
+struct PriorSnapshot {
+    root_id: i64,
+    count: usize,
+    stamp: PriorStamp,
+}
+
 pub struct Library {
     connection: Connection,
     search_cache: RefCell<SearchCache>,
+    // The exact existing private scan_prior table already survives a scan.
+    // This is only a one-root proof that it may be reused, not another cache.
+    prior_snapshot: Option<PriorSnapshot>,
 }
 impl Library {
     pub fn open(path: &Path) -> Result<Self> {
@@ -296,6 +313,7 @@ impl Library {
         Ok(Self {
             connection,
             search_cache: RefCell::default(),
+            prior_snapshot: None,
         })
     }
     pub fn open_default() -> Result<Self> {
@@ -708,6 +726,26 @@ impl Library {
         ))
     }
 
+    // A proof belongs only to this library connection. Both schemas are
+    // included because same-connection DDL need not change total_changes.
+    fn prior_stamp(&self) -> Result<PriorStamp> {
+        let revision = self.search_revision()?;
+        let main_schema = self
+            .connection
+            .query_row("PRAGMA main.schema_version", [], |r| r.get(0))?;
+        let temp_schema = self
+            .connection
+            .query_row("PRAGMA temp.schema_version", [], |r| r.get(0))?;
+        if self.search_revision()? != revision {
+            return Err("Music scan revision changed during proof".into());
+        }
+        Ok(PriorStamp {
+            revision,
+            main_schema,
+            temp_schema,
+        })
+    }
+
     fn search_sql(&self, terms: &str, limit: i64) -> Result<Vec<Track>> {
         let columns = "t.path,t.title,t.artist,t.album,t.duration";
         let sql = if terms.is_empty() {
@@ -783,18 +821,29 @@ impl Library {
         // The worker owns this connection, and scan starts its own
         // transactions. Never install a callback inside a caller's transaction.
         if !self.connection.is_autocommit() {
+            self.prior_snapshot = None;
             return Err("Music scan requires an independent transaction".into());
         }
         let flag = Arc::clone(&cancelled);
-        self.connection.progress_handler(
+        if let Err(error) = self.connection.progress_handler(
             SEARCH_PROGRESS_OPS,
             Some(move || flag.load(Ordering::Relaxed)),
-        )?;
+        ) {
+            self.prior_snapshot = None;
+            return Err(error.into());
+        }
         let result = scan(self, &cancelled);
+        if result.is_err() {
+            self.prior_snapshot = None;
+        }
         // SQLite may already have rolled back an interrupted write. Clear
         // the callback before any remaining rollback or the next worker job.
-        self.connection.progress_handler(0, None::<fn() -> bool>)?;
+        if let Err(error) = self.connection.progress_handler(0, None::<fn() -> bool>) {
+            self.prior_snapshot = None;
+            return Err(error.into());
+        }
         if !self.connection.is_autocommit() {
+            self.prior_snapshot = None;
             self.connection.execute_batch("ROLLBACK")?;
             return Err("Music scan left an unfinished transaction; rolled back".into());
         }
@@ -835,6 +884,7 @@ impl Library {
         preflight: impl FnOnce() -> Result<()>,
         extract: ScanExtractor<'a>,
     ) -> Result<ScanSummary> {
+        let previous_prior = self.prior_snapshot.take();
         let root = std::fs::canonicalize(root)?;
         let root_text = root.to_str().ok_or("Root must be UTF-8")?;
         let root_metadata = std::fs::metadata(&root)?;
@@ -860,7 +910,32 @@ impl Library {
         // current catalog rowid. Materialize the original seen paths only
         // when the existing full-removal fallback needs them.
         // Walk and probe without keeping the main writer locked.
-        let original_tracks = stage_prior_snapshot(&self.connection, root_id)?;
+        let start_stamp = self
+            .connection
+            .is_autocommit()
+            .then(|| self.prior_stamp().ok())
+            .flatten();
+        let reusable = previous_prior.filter(|prior| {
+            prior.root_id == root_id && Some(prior.stamp) == start_stamp && reuse_prior_enabled()
+        });
+        let original_tracks = if let Some(prior) = reusable {
+            // The prior table and its unique lookup index are unchanged;
+            // clear only the other private, per-scan work tables. The
+            // ordinary filesystem walk and exact last catalog comparison
+            // below are still required.
+            self.connection.execute_batch(
+                "DELETE FROM scan_seen; DELETE FROM scan_confirmed; DELETE FROM scan_keep_paths;",
+            )?;
+            #[cfg(test)]
+            PRIOR_REUSE_HITS.set(PRIOR_REUSE_HITS.get() + 1);
+            #[cfg(debug_assertions)]
+            if std::env::var_os("JWM_MUSIC_TRACE_PRIOR_REUSE").is_some() {
+                eprintln!("JWM_MUSIC_PRIOR_REUSE count={}", prior.count);
+            }
+            prior.count
+        } else {
+            stage_prior_snapshot(&self.connection, root_id)?
+        };
         let directory = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -1012,6 +1087,24 @@ impl Library {
             return Err("Music scan cancelled".into());
         }
         transaction.commit()?;
+        // Only successful, entirely unchanged scans can certify the exact
+        // prior table for a future scan. Temp work changes total_changes, so
+        // compare the external main revision and main schema with the start,
+        // and retain the full final stamp for the next admission. Changed,
+        // cancelled or ambiguous scans leave the consumed proof empty.
+        if unchanged
+            && summary.rejected == 0
+            && original_tracks >= 4096
+            && let (Some(before), Ok(after)) = (start_stamp, self.prior_stamp())
+            && before.revision.0 == after.revision.0
+            && before.main_schema == after.main_schema
+        {
+            self.prior_snapshot = Some(PriorSnapshot {
+                root_id,
+                count: original_tracks,
+                stamp: after,
+            });
+        }
         #[cfg(debug_assertions)]
         if sparse_removals && std::env::var_os("JWM_MUSIC_TRACE_SPARSE_REMOVAL").is_some() {
             eprintln!("JWM_MUSIC_SPARSE committed={}", summary.removed);
@@ -1026,6 +1119,23 @@ impl Library {
         Ok(summary)
     }
 }
+#[cfg(test)]
+thread_local! {
+    static PRIOR_REUSE_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static PRIOR_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[inline]
+fn reuse_prior_enabled() -> bool {
+    #[cfg(test)]
+    {
+        !PRIOR_REUSE_DISABLED.get()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
 // Bulk-building the private unique path index can avoid random B-tree
 // inserts when track row IDs bear little relationship to path order.
 // Admit it only on the shipped root index and a bounded sample from a
@@ -5364,5 +5474,366 @@ mod confirmed_full_scan_probe {
         println!("full_scan,{mode},{ms:.6}");
         drop(lib);
         std::fs::remove_file(trial_db).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod prior_snapshot_reuse_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Owned(PathBuf);
+    impl Owned {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "jwm-music-prior-reuse-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn track(root: &Path, i: usize) -> PathBuf {
+        root.join(format!("tone-{i:06}.wav"))
+    }
+    fn fake_extract(path: &Path, _: &std::fs::File, _: &AtomicBool) -> Result<Track> {
+        Ok(Track {
+            path: path.to_str().unwrap().into(),
+            title: path.file_stem().unwrap().to_str().unwrap().into(),
+            artist: "owned paired artist".into(),
+            album: "owned paired album".into(),
+            duration_seconds: Some(1.0),
+        })
+    }
+    fn seed(owned: &Owned, count: usize) -> (PathBuf, Library) {
+        let root = owned.0.join("music");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..count {
+            std::fs::write(track(&root, i * 7919 % count), b"owned fixture").unwrap();
+        }
+        let mut lib = Library::open(&owned.0.join("catalog.db")).unwrap();
+        lib.add_root(&root).unwrap();
+        let summary = lib
+            .scan_with_probe(&root, &AtomicBool::new(false), || Ok(()), fake_extract)
+            .unwrap();
+        assert_eq!(summary.indexed, count);
+        assert!(lib.prior_snapshot.is_none());
+        (root, lib)
+    }
+    fn unchanged(lib: &mut Library, root: &Path, count: usize) {
+        let summary = lib
+            .scan_with_probe(
+                root,
+                &AtomicBool::new(false),
+                || Ok(()),
+                |_, _, _| panic!("unexpected probe"),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                summary.unchanged,
+                summary.indexed,
+                summary.removed,
+                summary.rejected
+            ),
+            (count, 0, 0, 0)
+        );
+    }
+    type CatalogRow = (i64, String, String, String, String, String, Option<f64>);
+    fn rows(lib: &Library) -> Vec<CatalogRow> {
+        lib.connection
+            .prepare("SELECT id,path,identity,title,artist,album,duration FROM tracks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn prior_reuse_requires_exact_connection_revision_and_successful_scan() {
+        let owned = Owned::new();
+        let count = 4096;
+        let (root, mut lib) = seed(&owned, count);
+        let qid = lib.enqueue(&track(&root, 7)).unwrap();
+        let opened = lib.open_queued_session(Some(qid)).unwrap();
+        assert!(
+            lib.save_queue_playback(&QueuePlayback {
+                queue_id: qid,
+                session_epoch: opened.session_epoch,
+                position_us: 1400000,
+                state: "Paused".into()
+            })
+            .unwrap()
+        );
+        let expected = rows(&lib);
+        let queue = serde_json::to_string(&lib.queue().unwrap()).unwrap();
+        PRIOR_REUSE_HITS.set(0);
+        unchanged(&mut lib, &root, count);
+        assert!(lib.prior_snapshot.is_some());
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 1);
+        assert_eq!(rows(&lib), expected);
+        assert_eq!(serde_json::to_string(&lib.queue().unwrap()).unwrap(), queue);
+
+        // External queue-only commit is conservatively a miss, even though
+        // the catalog is equal. Own connection changes and private DDL
+        // also prevent reuse.
+        let mut other = Library::open(&owned.0.join("catalog.db")).unwrap();
+        other.enqueue(&track(&root, 8)).unwrap();
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 1);
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+        lib.enqueue(&track(&root, 9)).unwrap();
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+        lib.connection
+            .execute_batch("DROP INDEX temp.scan_prior_path")
+            .unwrap();
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+        lib.connection
+            .execute(
+                "DELETE FROM scan_prior WHERE track_id=(SELECT min(track_id) FROM scan_prior)",
+                [],
+            )
+            .unwrap();
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+
+        // An aborted scan consumes the proof; the following scan rebuilds.
+        let stop = AtomicBool::new(true);
+        assert!(
+            lib.scan_with_probe(&root, &stop, || Ok(()), fake_extract)
+                .is_err()
+        );
+        assert!(lib.prior_snapshot.is_none());
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 3);
+
+        // External mutation during a reused scan cannot publish the new
+        // track, since the final exact catalog equality gate still runs.
+        let added = track(&root, count);
+        std::fs::write(&added, b"new fixture").unwrap();
+        let mut changed = false;
+        let error = lib
+            .scan_with_probe(
+                &root,
+                &AtomicBool::new(false),
+                || Ok(()),
+                |path, file, flag| {
+                    if !changed {
+                        other.connection.execute(
+                            "UPDATE tracks SET identity='external-conflict' WHERE path=?1",
+                            [track(&root, 1).to_str().unwrap()],
+                        )?;
+                        changed = true;
+                    }
+                    fake_extract(path, file, flag)
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Music catalog changed during scan")
+        );
+        assert!(changed);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 4);
+        assert!(lib.prior_snapshot.is_none());
+        assert_eq!(rows(&lib).len(), count);
+        assert!(!rows(&lib).iter().any(|r| r.1 == added.to_str().unwrap()));
+        std::fs::remove_file(added).unwrap();
+        let restored = lib
+            .scan_with_probe(&root, &AtomicBool::new(false), || Ok(()), fake_extract)
+            .unwrap();
+        assert_eq!(restored.indexed, 1);
+        assert!(lib.prior_snapshot.is_none());
+        assert_eq!(rows(&lib), expected);
+        println!("MUSIC_PRIOR_REUSE exact=4 invalidations=5 conflict=1");
+    }
+
+    #[test]
+    fn reusable_scan_under_held_queue_writer_and_root_switch_is_exact() {
+        let owned = Owned::new();
+        let count = 4096;
+        let (root, mut lib) = seed(&owned, count);
+        let first_id = lib.enqueue(&track(&root, 0)).unwrap();
+        let opened = lib.open_queued_session(Some(first_id)).unwrap();
+        assert!(
+            lib.save_queue_playback(&QueuePlayback {
+                queue_id: first_id,
+                session_epoch: opened.session_epoch,
+                position_us: 1400000,
+                state: "Paused".into()
+            })
+            .unwrap()
+        );
+        let before = rows(&lib);
+        let queue = serde_json::to_string(&lib.queue().unwrap()).unwrap();
+        let paused =
+            serde_json::to_string(&lib.restore_queue_playback().unwrap().unwrap().0).unwrap();
+        let mut other = Library::open(&owned.0.join("catalog.db")).unwrap();
+        lib.connection.busy_timeout(Duration::ZERO).unwrap();
+        unchanged(&mut lib, &root, count);
+        let writer = other
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        writer.execute("INSERT INTO queue_items(track_id,identity) SELECT id,identity FROM tracks WHERE path=?1",[track(&root,1).to_str().unwrap()]).unwrap();
+        PRIOR_REUSE_HITS.set(0);
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 1);
+        assert_eq!(rows(&lib), before);
+        assert_eq!(serde_json::to_string(&lib.queue().unwrap()).unwrap(), queue);
+        assert_eq!(
+            serde_json::to_string(&lib.restore_queue_playback().unwrap().unwrap().0).unwrap(),
+            paused
+        );
+        writer.commit().unwrap();
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 1);
+        assert_eq!(lib.queue().unwrap().len(), 2);
+        assert_eq!(
+            serde_json::to_string(&lib.restore_queue_playback().unwrap().unwrap().0).unwrap(),
+            paused
+        );
+
+        // A different root never inherits the previous root's snapshot,
+        // even if its database revision otherwise matches.
+        let second = owned.0.join("other");
+        std::fs::create_dir(&second).unwrap();
+        lib.add_root(&second).unwrap();
+        unchanged(&mut lib, &root, count);
+        assert!(lib.prior_snapshot.is_some());
+        unchanged(&mut lib, &second, 0);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 1);
+        assert!(lib.prior_snapshot.is_none());
+        unchanged(&mut lib, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 1);
+        assert_eq!(rows(&lib), before);
+        let added = track(&root, count);
+        std::fs::write(&added, b"new fixture").unwrap();
+        let updated = lib
+            .scan_with_probe(&root, &AtomicBool::new(false), || Ok(()), fake_extract)
+            .unwrap();
+        assert_eq!(
+            (updated.indexed, updated.unchanged, updated.removed),
+            (1, count, 0)
+        );
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+        assert!(lib.prior_snapshot.is_none());
+        std::fs::remove_file(&added).unwrap();
+        let removed = lib
+            .scan_with_probe(&root, &AtomicBool::new(false), || Ok(()), fake_extract)
+            .unwrap();
+        assert_eq!(
+            (removed.indexed, removed.unchanged, removed.removed),
+            (0, count, 1)
+        );
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+        assert!(lib.prior_snapshot.is_none());
+        assert_eq!(rows(&lib), before);
+        assert_eq!(
+            serde_json::to_string(&lib.restore_queue_playback().unwrap().unwrap().0).unwrap(),
+            paused
+        );
+        unchanged(&mut lib, &root, count);
+        assert!(lib.prior_snapshot.is_some());
+        drop(lib);
+        let mut reopened = Library::open(&owned.0.join("catalog.db")).unwrap();
+        assert!(reopened.prior_snapshot.is_none());
+        unchanged(&mut reopened, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 2);
+        assert_eq!(rows(&reopened), before);
+        unchanged(&mut reopened, &root, count);
+        assert_eq!(PRIOR_REUSE_HITS.get(), 3);
+        println!(
+            "MUSIC_PRIOR_REUSE held_writer=1 post_commit_miss=1 root_switch_miss=1 changed_consumes=1 reopen_miss=1"
+        );
+    }
+
+    #[test]
+    #[ignore = "matched actual-file warm scans on one independent library; not GUI"]
+    fn benchmark_repeated_prior_snapshot() {
+        for count in [20_000, 100_000] {
+            let owned = Owned::new();
+            let (root, mut lib) = seed(&owned, count);
+            let id = lib.enqueue(&track(&root, 7)).unwrap();
+            let opened = lib.open_queued_session(Some(id)).unwrap();
+            assert!(
+                lib.save_queue_playback(&QueuePlayback {
+                    queue_id: id,
+                    session_epoch: opened.session_epoch,
+                    position_us: 1400000,
+                    state: "Paused".into()
+                })
+                .unwrap()
+            );
+            let expected = rows(&lib);
+            let queue = serde_json::to_string(&lib.queue().unwrap()).unwrap();
+            let paused =
+                serde_json::to_string(&lib.restore_queue_playback().unwrap().unwrap().0).unwrap();
+            let query = lib.search_sql("\"paired\"", 200).unwrap();
+            unchanged(&mut lib, &root, count);
+            assert!(lib.prior_snapshot.is_some());
+            for aa in [true, false] {
+                for trial in 0..if aa { 4 } else { 12 } {
+                    let mut times = [0.; 2];
+                    for arm in if trial % 2 == 0 { [0, 1] } else { [1, 0] } {
+                        let old = arm == 0 || aa;
+                        PRIOR_REUSE_DISABLED.set(old);
+                        PRIOR_REUSE_HITS.set(0);
+                        let changes = lib.connection.total_changes();
+                        let start = Instant::now();
+                        unchanged(&mut lib, &root, count);
+                        times[arm] = start.elapsed().as_secs_f64() * 1000.;
+                        // For this dense unchanged fixture the only DML in
+                        // a rebuilt prior is DELETE + INSERT of count rows.
+                        // Reuse must remove that work, not merely time it.
+                        assert_eq!(
+                            lib.connection.total_changes() - changes,
+                            if old { 2 * count as u64 } else { 0 }
+                        );
+                        PRIOR_REUSE_DISABLED.set(false);
+                        assert_eq!(PRIOR_REUSE_HITS.get(), u32::from(!old));
+                        assert_eq!(rows(&lib), expected);
+                        assert_eq!(serde_json::to_string(&lib.queue().unwrap()).unwrap(), queue);
+                        assert_eq!(
+                            serde_json::to_string(
+                                &lib.restore_queue_playback().unwrap().unwrap().0
+                            )
+                            .unwrap(),
+                            paused
+                        );
+                        assert_eq!(lib.search_sql("\"paired\"", 200).unwrap(), query);
+                        assert!(lib.prior_snapshot.is_some());
+                    }
+                    println!(
+                        "MUSIC_PRIOR_REUSE_PAIR {count},{aa},{trial},{:.6},{:.6}",
+                        times[0], times[1]
+                    );
+                }
+            }
+        }
     }
 }

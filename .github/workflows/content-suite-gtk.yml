@@ -205,8 +205,10 @@ jobs:
         if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |
           set -o pipefail
-          dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-unchanged-scan.py --bin-dir "$CARGO_TARGET_DIR/debug" \
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 crates/jwm_music/tests/gtk-unchanged-scan.py --bin-dir "$CARGO_TARGET_DIR/debug" --prior-reuse \
             2>&1 | tee artifacts/content-suite/music-gtk-unchanged-scan.log
+          grep -F 'PASS 10000 repeated native no-op reused exact prior with held WAL writer' artifacts/content-suite/music-gtk-unchanged-scan.log
+          grep -F 'PASS 100000 repeated native no-op reused exact prior with held WAL writer' artifacts/content-suite/music-gtk-unchanged-scan.log
       - name: Verify sparse Music removal cancellation and exact queue retry at 100K
         if: ${{ !cancelled() && steps.music-build.outcome == 'success' }}
         run: |
