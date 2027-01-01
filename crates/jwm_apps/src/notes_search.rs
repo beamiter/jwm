@@ -637,6 +637,52 @@ pub(super) fn cache_path(root: &Path, cache: &Path) -> PathBuf {
     ))
 }
 
+const OBSERVED_ID_DDL: &str = "CREATE TEMP TABLE observed(id INTEGER PRIMARY KEY);";
+
+// Unknown local-cache schema/trigger definitions retain the prior path-based
+// behavior. In particular RETURNING reports values before AFTER triggers,
+// so an unexpected trigger must never invalidate an observed primary key.
+fn observed_id_layout_available(connection: &Connection) -> Result<bool, String> {
+    let mut statement = connection
+        .prepare("SELECT name,sql FROM sqlite_master WHERE name IN('documents','document_search') OR type='trigger' ORDER BY name")
+        .map_err(|e| e.to_string())?;
+    let expected = [
+        (
+            "document_delete",
+            "CREATE TRIGGER document_delete AFTER DELETE ON documents BEGIN\n INSERT INTO document_search(document_search,rowid,normalized) VALUES('delete',old.id,old.normalized); END",
+        ),
+        (
+            "document_insert",
+            "CREATE TRIGGER document_insert AFTER INSERT ON documents BEGIN\n INSERT INTO document_search(rowid,normalized) VALUES(new.id,new.normalized); END",
+        ),
+        (
+            "document_search",
+            "CREATE VIRTUAL TABLE document_search USING fts5(normalized,content=documents,content_rowid=id,tokenize='trigram')",
+        ),
+        ("document_update", UPDATE_TRIGGER),
+        (
+            "documents",
+            "CREATE TABLE documents(id INTEGER PRIMARY KEY,path BLOB UNIQUE NOT NULL,stamp TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,normalized TEXT NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL)",
+        ),
+    ];
+    let mut rows = statement.query([]).map_err(|e| e.to_string())?;
+    for (expected_name, expected_sql) in expected {
+        let Some(row) = rows.next().map_err(|e| e.to_string())? else {
+            return Ok(false);
+        };
+        if row.get::<_, String>(0).map_err(|e| e.to_string())? != expected_name
+            || row
+                .get::<_, Option<String>>(1)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                != Some(expected_sql)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(rows.next().map_err(|e| e.to_string())?.is_none())
+}
+
 fn indexed(
     root: &Path,
     explicit_scope: Option<&NotebookScope>,
@@ -650,7 +696,7 @@ fn indexed(
         cache,
         query,
         cancelled,
-        "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;",
+        OBSERVED_ID_DDL,
     )
 }
 
@@ -812,13 +858,36 @@ fn indexed_with_update_policy(
             )
             .map_err(|e| e.to_string())?;
     }
+    let observed_ids =
+        observed_ddl == OBSERVED_ID_DDL && observed_id_layout_available(&transaction)?;
+    let observed_ddl = if observed_ddl == OBSERVED_ID_DDL && !observed_ids {
+        "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;"
+    } else {
+        observed_ddl
+    };
     transaction
         .execute_batch(observed_ddl)
         .map_err(|e| e.to_string())?;
+    // On a private reconciliation transaction the exact unique path lookup
+    // already identifies the document row. Retain its integer primary key
+    // rather than duplicating every potentially long path in a TEMP B-tree.
+    // The legacy path layouts remain available for exact comparison tests.
     let mut lookup = transaction
-        .prepare("SELECT stamp FROM documents WHERE path=?1")
+        .prepare(if observed_ids {
+            "SELECT stamp,id FROM documents WHERE path=?1"
+        } else {
+            "SELECT stamp FROM documents WHERE path=?1"
+        })
         .map_err(|e| e.to_string())?;
-    let mut upsert = transaction.prepare("INSERT INTO documents(path,stamp,title,body,normalized,modified,nanos) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,title=excluded.title,body=excluded.body,normalized=excluded.normalized,modified=excluded.modified,nanos=excluded.nanos").map_err(|e| e.to_string())?;
+    let upsert_sql = "INSERT INTO documents(path,stamp,title,body,normalized,modified,nanos) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,title=excluded.title,body=excluded.body,normalized=excluded.normalized,modified=excluded.modified,nanos=excluded.nanos";
+    let returning_sql = format!("{upsert_sql} RETURNING id");
+    let mut upsert = transaction
+        .prepare(if observed_ids {
+            &returning_sql
+        } else {
+            upsert_sql
+        })
+        .map_err(|e| e.to_string())?;
     let mut version = String::with_capacity(128);
     let mut observed = transaction
         .prepare("INSERT INTO observed VALUES(?1)")
@@ -840,34 +909,53 @@ fn indexed_with_update_policy(
             snapshot.metrics.observed += 1;
             let path_bytes = path.as_os_str().as_bytes();
             stamp_into(&metadata, &mut version);
-            let unchanged = lookup
-                .query_row([path_bytes], |row| stamp_matches(row, 0, &version))
+            let prior = lookup
+                .query_row([path_bytes], |row| {
+                    let unchanged = stamp_matches(row, 0, &version)?;
+                    let id = if observed_ids {
+                        Some(row.get::<_, i64>(1)?)
+                    } else {
+                        None
+                    };
+                    Ok((unchanged, id))
+                })
                 .optional()
-                .map_err(|e| e.to_string())?
-                .unwrap_or(false);
-            if unchanged {
+                .map_err(|e| e.to_string())?;
+            let id = if let Some((true, id)) = prior {
                 snapshot.metrics.reused += 1;
+                id
             } else {
                 snapshot.metrics.read_files += 1;
                 let Some(body) = read_note(anchored, &metadata)? else {
                     return Ok(());
                 };
-                upsert
-                    .execute(params![
-                        path_bytes,
-                        version,
-                        crate::note_title(&body),
-                        body,
-                        body.to_lowercase(),
-                        metadata.mtime(),
-                        metadata.mtime_nsec()
-                    ])
-                    .map_err(|e| e.to_string())?;
-            }
+                let title = crate::note_title(&body);
+                let normalized = body.to_lowercase();
+                let modified = metadata.mtime();
+                let nanos = metadata.mtime_nsec();
+                let bindings = params![
+                    path_bytes, version, title, body, normalized, modified, nanos
+                ];
+                if observed_ids {
+                    Some(
+                        upsert
+                            .query_row(bindings, |row| row.get::<_, i64>(0))
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    upsert.execute(bindings).map_err(|e| e.to_string())?;
+                    None
+                }
+            };
             if metadata.len() >= 4096 {
                 snapshot.metrics.large_documents += 1;
             }
-            observed.execute([path_bytes]).map_err(|e| e.to_string())?;
+            if observed_ids {
+                let id = id.ok_or("Observed document has no primary key")?;
+                observed.execute([id]).map_err(|e| e.to_string())?;
+            } else {
+                observed.execute([path_bytes]).map_err(|e| e.to_string())?;
+            }
             Ok(())
         },
     )?;
@@ -876,7 +964,11 @@ fn indexed_with_update_policy(
     drop(observed);
     let missing: bool = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM documents WHERE path NOT IN(SELECT path FROM observed))",
+            if observed_ids {
+                "SELECT EXISTS(SELECT 1 FROM documents WHERE id NOT IN(SELECT id FROM observed))"
+            } else {
+                "SELECT EXISTS(SELECT 1 FROM documents WHERE path NOT IN(SELECT path FROM observed))"
+            },
             [],
             |row| row.get(0),
         )
@@ -884,7 +976,11 @@ fn indexed_with_update_policy(
     if missing {
         transaction
             .execute(
-                "DELETE FROM documents WHERE path NOT IN(SELECT path FROM observed)",
+                if observed_ids {
+                    "DELETE FROM documents WHERE id NOT IN(SELECT id FROM observed)"
+                } else {
+                    "DELETE FROM documents WHERE path NOT IN(SELECT path FROM observed)"
+                },
                 [],
             )
             .map_err(|e| e.to_string())?;
@@ -3559,6 +3655,211 @@ needle",
         assert_eq!(legacy.versions, changed.versions);
         assert_eq!(legacy.metrics.observed, changed.metrics.observed);
         assert!(legacy.index_error.is_none());
+    }
+
+    #[test]
+    fn integer_observed_rows_match_independent_path_catalog_after_changes() {
+        use std::os::unix::ffi::OsStringExt;
+        let fixture = Fixture::new("observed-id-layout");
+        let root = fixture.root();
+        let paths = [
+            root.join("same.md"),
+            root.join("remove.md"),
+            root.join("rewrite.md"),
+            root.join(std::ffi::OsString::from_vec(b"raw-\xff.md".to_vec())),
+        ];
+        for path in &paths {
+            fs::write(path, "# Original\nneedle old").unwrap();
+        }
+        let a = fixture.cache().join("a");
+        let b = fixture.cache().join("b");
+        let compare = |query| {
+            let run = |cache: &Path, layout| {
+                indexed_with_observed_layout(
+                    &root,
+                    None,
+                    cache,
+                    query,
+                    Arc::new(AtomicBool::new(false)),
+                    layout,
+                )
+                .unwrap()
+            };
+            let left = run(
+                &a,
+                "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;",
+            );
+            let right = run(&b, OBSERVED_ID_DDL);
+            assert_eq!(left.rows, right.rows);
+            assert_eq!(left.versions, right.versions);
+            assert_eq!(left.metrics.observed, right.metrics.observed);
+            assert_eq!(left.metrics.reused, right.metrics.reused);
+            assert_eq!(left.metrics.read_files, right.metrics.read_files);
+            assert!(left.index_error.is_none() && right.index_error.is_none());
+            let catalog = |cache: &Path| {
+                let db = Connection::open(cache_path(&root, cache)).unwrap();
+                let mut stmt = db.prepare("SELECT id,path,stamp,title,body,normalized,modified,nanos FROM documents ORDER BY id").unwrap();
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                        ))
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO document_search(document_search,rank) VALUES('integrity-check',1)",
+                    [],
+                )
+                .unwrap();
+                rows
+            };
+            assert_eq!(catalog(&a), catalog(&b));
+            right
+        };
+        assert_eq!(compare("needle").rows.len(), 4);
+        let db = Connection::open(cache_path(&root, &b)).unwrap();
+        assert!(observed_id_layout_available(&db).unwrap());
+        db.execute_batch("CREATE TRIGGER unknown_document_trigger AFTER UPDATE ON documents BEGIN SELECT 1; END;").unwrap();
+        assert!(!observed_id_layout_available(&db).unwrap());
+        assert_eq!(compare("needle").rows.len(), 4);
+        db.execute_batch("DROP TRIGGER unknown_document_trigger")
+            .unwrap();
+        assert!(observed_id_layout_available(&db).unwrap());
+        drop(db);
+
+        fs::remove_file(&paths[1]).unwrap();
+        fs::write(&paths[2], "# Rewritten\nchanged text").unwrap();
+        fs::write(root.join("new.md"), "# New\nneedle new").unwrap();
+        assert_eq!(compare("needle").rows.len(), 3);
+        assert_eq!(compare("changed").rows.len(), 1);
+        assert_eq!(compare("").rows.len(), 4);
+        for cache in [&a, &b] {
+            assert!(
+                indexed_with_observed_layout(
+                    &root,
+                    None,
+                    cache,
+                    "needle",
+                    Arc::new(AtomicBool::new(true)),
+                    if cache == &a {
+                        "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;"
+                    } else {
+                        OBSERVED_ID_DDL
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(compare("needle").rows.len(), 3);
+    }
+
+    #[test]
+    #[ignore = "paired real Notes integer observed-row reconciliation"]
+    fn benchmark_observed_id_layout() {
+        let count = 20_000;
+        let fixture = Fixture::new("observed-id-bench");
+        let root = fixture.root();
+        let mut nested = root.clone();
+        for depth in 0..8 {
+            nested.push(format!("long-directory-{depth:02}-0123456789abcdef"));
+        }
+        fs::create_dir_all(&nested).unwrap();
+        let paths: Vec<_> = (0..count)
+            .map(|i| nested.join(format!("{:05}-测试.md", i * 7919 % count)))
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            fs::write(
+                path,
+                format!(
+                    "# Title {i}\n{} body",
+                    if i % 250 == 0 { "needle" } else { "ordinary" }
+                ),
+            )
+            .unwrap();
+        }
+        let a = fixture.cache().join("a");
+        let b = fixture.cache().join("b");
+        let legacy = "CREATE TEMP TABLE observed(path BLOB PRIMARY KEY) WITHOUT ROWID;";
+        let candidate = if std::env::var_os("JWM_NOTES_ID_AA").is_some() {
+            legacy
+        } else {
+            OBSERVED_ID_DDL
+        };
+        let query = "needle";
+        let run = |cache: &Path, ddl| {
+            let _phases = PhaseGuard::enable();
+            let start = Instant::now();
+            let snapshot = indexed_with_observed_layout(
+                &root,
+                None,
+                cache,
+                query,
+                Arc::new(AtomicBool::new(false)),
+                ddl,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            assert!(snapshot.index_error.is_none());
+            (snapshot, elapsed)
+        };
+        let (first, _) = run(&a, legacy);
+        let (second, _) = run(&b, candidate);
+        assert_eq!(first.rows, second.rows);
+        assert_eq!(first.versions, second.versions);
+        for mode in ["warm", "sparse"] {
+            for trial in 0..6 {
+                if mode == "sparse" {
+                    for i in 0..8 {
+                        let index = trial * 16 + i;
+                        fs::write(
+                            &paths[index],
+                            format!("# Changed {trial}-{i}\nneedle replacement"),
+                        )
+                        .unwrap();
+                        fs::remove_file(&paths[trial * 16 + 8 + i]).unwrap();
+                        fs::write(nested.join(format!("new-{trial}-{i}.md")), "new needle")
+                            .unwrap();
+                    }
+                }
+                let ((a, ta), (b, tb)) = if trial % 2 == 0 {
+                    (run(&a, legacy), run(&b, candidate))
+                } else {
+                    let right = run(&b, candidate);
+                    (run(&a, legacy), right)
+                };
+                assert_eq!(a.rows, b.rows);
+                assert_eq!(a.versions, b.versions);
+                assert_eq!(a.metrics.observed, count);
+                assert_eq!(a.metrics.observed, b.metrics.observed);
+                assert_eq!(a.metrics.reused, b.metrics.reused);
+                assert_eq!(a.metrics.read_files, b.metrics.read_files);
+                if mode == "warm" {
+                    assert_eq!(a.metrics.read_files, 0);
+                } else {
+                    assert_eq!(a.metrics.read_files, 16);
+                }
+                let ap = a.metrics.phases.as_ref().unwrap();
+                let bp = b.metrics.phases.as_ref().unwrap();
+                println!(
+                    "OBSERVED_ID_PAIR {mode},{trial},{},{},{},{},{},{}",
+                    ta.as_secs_f64() * 1000.,
+                    tb.as_secs_f64() * 1000.,
+                    ap.reconcile.as_secs_f64() * 1000.,
+                    bp.reconcile.as_secs_f64() * 1000.,
+                    a.metrics.observed,
+                    a.rows.len()
+                );
+            }
+        }
     }
 
     #[test]
