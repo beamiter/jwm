@@ -847,6 +847,13 @@ async function codexWrappedSwipe(page, fixture) {
   await open(page);
   await arm(page);
   assert.equal(await page.innerText("#wrap"), "自动换行");
+  // The keyboard strip shrinks the grid. Wait for ResizeObserver to put
+  // the cursor back on screen before moving to the opposite edge.
+  await page.waitForFunction(() => {
+    const area = document.getElementById("screen").getBoundingClientRect();
+    const cursor = document.querySelector("#rows .cursor").getBoundingClientRect();
+    return cursor.top >= area.top && cursor.bottom <= area.bottom;
+  });
   const visible = () => page.evaluate(() => {
     const area = document.getElementById("screen").getBoundingClientRect();
     return [...document.querySelectorAll("#rows > div")].filter(line => {
@@ -859,6 +866,7 @@ async function codexWrappedSwipe(page, fixture) {
     await page.locator("#screen").evaluate((s, older) => { s.scrollTop = older ? 0 : s.scrollHeight; }, older);
     const before = await visible();
     assert(before.length > 1 && before.length < 16);
+    assert(before.includes(row(older ? start : start + 43)[0][0]), "gesture starts at the grid edge");
     const sent = fixture.arrival("input"), count = fixture.writes.length;
     await Promise.all([sent, pullScreen(page, older ? "older" : "newer")]);
     await page.waitForSelector("#send:enabled");
