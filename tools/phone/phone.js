@@ -63,7 +63,7 @@
   window.addEventListener("appinstalled", () => { byId("home-install").hidden = true; });
 
   function wantsDetail(owner) {
-    return owner.zoomDetail && !saveData.checked && (factor > 1 || !!owner.monitor)
+    return owner.zoomDetail && !saveData.checked && (requestedZoom() > 1 || !!owner.monitor)
       && performance.now() >= owner.detailRetry;
   }
 
@@ -114,6 +114,7 @@
     byId("notice").hidden = true;
     byId("loading").hidden = name !== "connecting" || !recovery.hidden;
     status.textContent = name === "connected" && session?.remembered ? session.remembered : message;
+    byId("details").setAttribute("aria-label", status.textContent + "，会话详情");
   }
 
   function notice(message) {
@@ -825,6 +826,7 @@
       cursorlessReading: data.cursorless_reading === true, readingFrame: false,
       video: data.video === "avc1.42C02A" && typeof VideoDecoder !== "undefined" &&
         typeof EncodedVideoChunk !== "undefined" && typeof ReadableStream !== "undefined" && data.video,
+      onVideoFrame: refreshPreviews,
       videoRetry: 0, videoFailures: 0, directRetry: 0, baseRoute: data.relayed ? "公网中继" : "直连",
       services: data.allow_input ? data.services || {} : {}, browserId: data.browser_id,
       until: Date.now() + data.session_seconds * 1000,
@@ -974,7 +976,7 @@
     // resumes. Keep the last frame on screen throughout the transition.
     return owner.video && owner.ready && !owner.detail && !wantsDetail(owner)
       && owner.readingFrame === (owner.cursorlessReading && !!reading)
-      && !owner.monitor && factor === 1 && live.checked && !saveData.checked
+      && !owner.monitor && requestedZoom() === 1 && live.checked && !saveData.checked
       && performance.now() >= owner.videoRetry;
   }
 
@@ -1273,6 +1275,7 @@
   const swipePreview = byId("swipe-preview");
   let gesture;
   function resetGesture() {
+    finishLocate();
     hideLoupe();
     mapDrag = null;
     swipePreview.hidden = true;
@@ -1466,6 +1469,7 @@
     focusMode.setAttribute("aria-label", focusMode.title);
   }
   function setFocusMode(enabled, readOnly = false) {
+    finishLocate();
     if (gesture || dragArmed) interrupt();
     typing.blur();
     remote.toggleAttribute("data-focus", enabled);
@@ -1524,7 +1528,10 @@
     if (session) fitSurface();
   });
   window.addEventListener("keydown", event => {
-    if (event.key === "Escape" && remote.hasAttribute("data-focus")) setFocusMode(false);
+    if (event.key === "Escape" && locating) {
+      event.preventDefault();
+      finishLocate();
+    } else if (event.key === "Escape" && remote.hasAttribute("data-focus")) setFocusMode(false);
     else if (reading && event.key === "Tab") readingTools(true);
     else if (reading && event.target === surface && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();
@@ -1537,8 +1544,14 @@
   let factor = 1;
   let panX = 0, panY = 0;
   let viewCenter = null;
+  let resizeCenter = null;
   let fillCenter = null;
+  let keyboardView = null;
+  // The keyboard may reduce the fit scale. Keeping text the same physical
+  // size is local and should not tear down video or request a new rendition.
+  function requestedZoom() { return keyboardView?.factor ?? factor; }
   function setZoom(next, { x = 0, y = 0, anchor, refit = false } = {}) {
+    const wasFit = requestedZoom() === 1;
     const enabled = next > 1;
     if (enabled) {
       const { width, height } = stage.getBoundingClientRect();
@@ -1576,10 +1589,16 @@
     if (Math.round(next * 100) !== Math.round(factor * 100)) {
       const percent = `${Math.round(next * 100)}%`;
       magnification.textContent = percent;
-      zoom.setAttribute("aria-label", enabled ? `${percent}，还原画面` : zoom.title);
+      zoom.setAttribute("aria-label", percent + "，" + zoom.title);
     }
     const changed = next !== factor;
     factor = next;
+    if (!refit) {
+      // Remember the user's choice, not a center temporarily clamped by a
+      // narrow keyboard, a shortcut palette or an intermediate rotation.
+      resizeCenter = viewCenter;
+      keyboardView = null;
+    }
     if (changed) refreshZoomButtons();
     if (toggle) setPanMode(false);
     // Lay out the image at its final size. A scaled compositor layer can
@@ -1590,14 +1609,22 @@
     }
     if (cursor) moveAim();
     if (panMode && session?.ready) updateOverview();
-    if (toggle && session?.zoomDetail && !session.monitor) wake(session);
+    if (wasFit !== (requestedZoom() === 1) && session?.zoomDetail && !session.monitor) wake(session);
   }
 
   // Keep the focus in monitor coordinates when a rotation or the keyboard
   // changes the number of CSS pixels available for the desktop.
   function refitZoom() {
     if (fillCenter) setZoom(coverScale(), { anchor: cursor || fillCenter, refit: true });
-    else if (factor > 1) setZoom(factor, { anchor: cursor || viewCenter });
+    else if (keyboardView) {
+      const { width, height } = stage.getBoundingClientRect();
+      const area = session.monitor || session;
+      const fitWidth = Math.min(width, height * area.width / area.height);
+      if (!fitWidth) return;
+      const smaller = keyboardView.width > fitWidth * keyboardView.factor + 1;
+      const next = smaller ? Math.min(5, keyboardView.width / fitWidth) : keyboardView.factor;
+      setZoom(next, { anchor: cursor || (smaller ? keyboardView.target : resizeCenter), refit: true });
+    } else if (factor > 1) setZoom(factor, { anchor: cursor || resizeCenter || viewCenter, refit: true });
     else if (cursor) moveAim();
   }
 
@@ -1629,7 +1656,10 @@
     if (factor === 1) byId("notice").hidden = true;
     else if (fromFit && !reading) notice(cursor ? "双指滚动，准星靠边可平移" : session.control ? "单指滚动内容 · 点「平移」移动视窗" : "单指平移");
   }
-  zoom.addEventListener("click", () => zoomTo(factor > 1 ? 1 : 2.5));
+  zoom.addEventListener("click", event => {
+    if (event.detail && suppressZoomTap) return;
+    zoomTo(factor > 1 ? 1 : 2.5);
+  });
   zoomIn.addEventListener("click", () => zoomTo(factor + .5));
   zoomOut.addEventListener("click", () => zoomTo(factor - .5));
   zoomFill.addEventListener("click", () => zoomTo(coverScale(), true));
@@ -1680,19 +1710,35 @@
     ] : [0, 0, sw, sh];
     ctx.clearRect(0, 0, width, height);
     if (!focus) return ctx.drawImage(source, ...crop, 0, 0, width, height);
-    const w = 2 * scale * image.width, h = 2 * scale * image.height;
+    // At fit, one phone pixel can span several desktop pixels. On the
+    // pad, enlarge the aim point without requesting another frame.
+    const magnification = cursor ? Math.max(2, 3.5 / factor) : 2;
+    const w = magnification * scale * image.width, h = magnification * scale * image.height;
     ctx.drawImage(source, ...crop, width / 2 - focus.x * w, height / 2 - focus.y * h, w, h);
   }
 
-  let mapDrag = null;
+  let mapDrag = null, overviewFrame;
   function clearOverview() {
+    if (overviewFrame != null) cancelAnimationFrame(overviewFrame);
+    overviewFrame = null;
     mapDrag = null;
     panMap.hidden = true;
     if (overview.width) overview.width = overview.height = 0;
   }
 
+  function showWindow(center, width, height) {
+    const w = Math.min(1, width), h = Math.min(1, height);
+    const left = Math.max(0, Math.min(1 - w, center.x - w / 2));
+    const top = Math.max(0, Math.min(1 - h, center.y - h / 2));
+    visibleArea.style.left = 100 * left + "%";
+    visibleArea.style.top = 100 * top + "%";
+    visibleArea.style.width = 100 * w + "%";
+    visibleArea.style.height = 100 * h + "%";
+    return { x: left + w / 2, y: top + h / 2 };
+  }
+
   function updateOverview() {
-    if (reading) return;
+    if (reading || locating) return;
     const view = stage.getBoundingClientRect(), image = imageBounds();
     if (!image.width || !image.height) return;
     const ratio = image.width / image.height;
@@ -1703,18 +1749,20 @@
     box.style.width = width + "px";
     box.style.height = width / ratio + "px";
     if (redraw) drawPreview(overview);
-    visibleArea.style.left = 100 * Math.max(0, (view.left - image.left) / image.width) + "%";
-    visibleArea.style.top = 100 * Math.max(0, (view.top - image.top) / image.height) + "%";
-    visibleArea.style.width = 100 * Math.min(1, view.width / image.width) + "%";
-    visibleArea.style.height = 100 * Math.min(1, view.height / image.height) + "%";
+    showWindow(viewCenter, view.width / image.width, view.height / image.height);
   }
-  screen.addEventListener("load", () => {
-    if (!panMap.hidden) drawPreview(overview);
+  // A stopped finger still needs a current picture. Coalesce decoded
+  // frames and pointer moves, with no animation loop on a still desktop.
+  function refreshPreviews() {
+    if (!panMap.hidden) overviewFrame ??= requestAnimationFrame(() => {
+      overviewFrame = null;
+      drawPreview(overview);
+    });
     if (gesture?.lensPoint) showLoupe(gesture.lensPoint);
-  });
+  }
+  screen.addEventListener("load", refreshPreviews);
 
-  function mapPoint(event) {
-    const box = overview.getBoundingClientRect();
+  function mapPoint(event, box = overview.getBoundingClientRect()) {
     return { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height };
   }
   panMap.addEventListener("pointerdown", event => {
@@ -1738,17 +1786,132 @@
       if (mapDrag?.id === event.pointerId) mapDrag = null;
     });
   }
-  panMap.addEventListener("keydown", event => {
-    const step = { ArrowLeft: [-.1, 0], ArrowRight: [.1, 0], ArrowUp: [0, -.1], ArrowDown: [0, .1] }[event.key];
-    if (!step || !viewCenter) return;
-    event.preventDefault();
-    setZoom(factor, { anchor: { x: viewCenter.x + step[0], y: viewCenter.y + step[1] } });
-  });
+  for (const control of [zoom, panMap]) {
+    control.addEventListener("keydown", event => {
+      const step = { ArrowLeft: [-.1, 0], ArrowRight: [.1, 0], ArrowUp: [0, -.1], ArrowDown: [0, .1] }[event.key];
+      if (!step || event.altKey || event.ctrlKey || event.metaKey || gesture || locating || mapDrag || !session?.ready) return;
+      event.preventDefault();
+      const center = cursor || viewCenter || { x: .5, y: .5 };
+      const target = { x: Math.max(0, Math.min(1, center.x + step[0])), y: Math.max(0, Math.min(1, center.y + step[1])) };
+      commitLocation(target, factor > 1 ? factor : 2.5);
+    });
+  }
   panMap.addEventListener("click", event => {
     if (event.detail === 0 && panMode) setZoom(factor);
   });
 
-  // Only an explicitly armed touch drag needs a preview above the finger.
+  function commitLocation(target, scale) {
+    if (dragArmed) armDrag(false);
+    if (cursor) cursor = target;
+    mark.hidden = true;
+    setZoom(scale, { anchor: target });
+  }
+
+  // Slide from the zoom key into a local overview. Only lifting inside
+  // commits a crop. Preview on the compositor without changing the saved
+  // viewport, sending input or switching the stream to a detail frame.
+  let locating = null, suppressZoomTap = false;
+  function showLocator() {
+    const pick = locating;
+    if (!pick || pick.open) return;
+    clearTimeout(pick.timer);
+    const host = outerStage.getBoundingClientRect();
+    const view = stage.getBoundingClientRect();
+    const key = zoom.getBoundingClientRect();
+    const image = imageBounds();
+    const ratio = image.width / image.height;
+    const bottom = reading ? toolbar.getBoundingClientRect().top - host.top : host.height;
+    const width = Math.min(264, host.width - 32, Math.min(172, bottom - 58) * ratio);
+    if (width < 24 || !image.width || !image.height) return;
+    if (dragArmed) armDrag(false);
+    pick.open = true;
+    pick.scale = factor > 1 ? factor : 2.5;
+    pick.transform = viewport.style.transform;
+    pick.imageWidth = image.width * pick.scale / factor;
+    pick.imageHeight = image.height * pick.scale / factor;
+    pick.width = view.width / pick.imageWidth;
+    pick.height = view.height / pick.imageHeight;
+    pick.percent = Math.round(pick.scale * 100) + "%";
+    pick.compact = width < 150;
+    panMap.dataset.locate = pick.compact ? pick.percent : "滑入定位图 · " + pick.percent;
+    panMap.inert = true;
+    panMap.hidden = false;
+    const box = overview.parentElement;
+    box.style.width = width + "px";
+    box.style.height = width / ratio + "px";
+    // Keep the map next to the key in the bottom dock, top bar or side rail.
+    const center = host.width < 520 && key.left >= host.left ? host.width / 2 : key.left + key.width / 2 - host.left;
+    const x = center - panMap.offsetWidth / 2;
+    const y = key.top < host.top ? 8 : bottom - panMap.offsetHeight - 8;
+    panMap.style.setProperty("--map-x", Math.max(8, Math.min(host.width - panMap.offsetWidth - 8, x)) + "px");
+    panMap.style.setProperty("--map-y", y + "px");
+    drawPreview(overview);
+    pick.box = overview.getBoundingClientRect();
+    showWindow(cursor || viewCenter || { x: .5, y: .5 }, pick.width, pick.height);
+  }
+
+  function locateAt(event) {
+    const pick = locating;
+    if (!pick || pick.id !== event.pointerId) return;
+    if (!pick.open && Math.hypot(event.clientX - pick.x, event.clientY - pick.y) >= 8) showLocator();
+    if (!pick.open) return;
+    const target = mapPoint(event, pick.box);
+    const inside = target.x >= 0 && target.x <= 1 && target.y >= 0 && target.y <= 1;
+    if (inside !== Boolean(pick.target)) {
+      panMap.toggleAttribute("data-target", inside);
+      if (!pick.compact) panMap.dataset.locate = (inside ? "松手定位 · " : "滑入定位图 · ") + pick.percent;
+    }
+    pick.target = inside ? target : null;
+    if (inside) {
+      const center = showWindow(target, pick.width, pick.height);
+      const x = (.5 - center.x) * pick.imageWidth, y = (.5 - center.y) * pick.imageHeight;
+      viewport.style.transform = "translate(" + x + "px," + y + "px) scale(" + pick.scale / factor + ")";
+    } else {
+      viewport.style.transform = pick.transform;
+    }
+  }
+
+  function finishLocate(commit = false) {
+    const pick = locating;
+    if (!pick) return;
+    locating = null;
+    clearTimeout(pick.timer);
+    suppressZoomTap = !commit || pick.open;
+    if (!pick.open) return;
+    viewport.style.transform = pick.transform;
+    panMap.inert = false;
+    panMap.removeAttribute("data-locate");
+    panMap.removeAttribute("data-target");
+    clearOverview();
+    if (!session?.ready || document.hidden) return;
+    if (commit && pick.target) commitLocation(pick.target, pick.scale);
+    else if (panMode) updateOverview();
+  }
+
+  zoom.addEventListener("pointerdown", event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    suppressZoomTap = false;
+    if (!session?.ready || !session.url || gesture || mapDrag || remote.hasAttribute("data-typing")) return;
+    zoom.setPointerCapture(event.pointerId);
+    locating = { id: event.pointerId, x: event.clientX, y: event.clientY, timer: setTimeout(showLocator, 280) };
+  });
+  zoom.addEventListener("pointermove", locateAt);
+  zoom.addEventListener("pointerup", event => {
+    if (locating?.id !== event.pointerId) return;
+    locateAt(event);
+    finishLocate(true);
+  });
+  for (const name of ["pointercancel", "lostpointercapture"]) {
+    zoom.addEventListener(name, event => {
+      if (locating?.id === event.pointerId) finishLocate();
+    });
+  }
+  zoom.addEventListener("contextmenu", event => event.preventDefault());
+  remote.addEventListener("pointerdown", event => {
+    if (locating && locating.id !== event.pointerId) finishLocate();
+  }, true);
+
+  // Direct drags and fine trackpad adjustments share one local preview.
   let lensFrame;
   function hideLoupe() {
     if (lensFrame != null) cancelAnimationFrame(lensFrame);
@@ -1766,10 +1929,22 @@
       const view = stage.getBoundingClientRect(), image = imageBounds();
       const x = image.left - view.left + focus.x * image.width;
       const y = image.top - view.top + focus.y * image.height;
+      const gap = image.top - view.top;
+      const inMargin = cursor && gap >= 48;
+      const h = inMargin ? Math.min(72, Math.floor(gap) - 8) : Math.min(72, view.height * .4);
+      // Short landscape windows can leave no room above or below the
+      // pointer. Place the lens beside it without covering the aim ring.
+      const beside = !inMargin && y < h + 42 && view.height - y < h + 48;
+      const w = Math.min(136, beside ? Math.max(0, view.width / 2 - 24) : view.width * .85);
+      let left = inMargin ? (view.width - w) / 2 : Math.max(6, Math.min(view.width - w - 6, x - w / 2));
+      let top = inMargin ? (gap - h) / 2 : y >= h + 42 ? y - h - 36 : y + 42;
+      if (beside) {
+        left = x < view.width / 2 ? view.width - w - 6 : 6;
+        top = Math.max(6, Math.min(view.height - h - 6, y - h / 2));
+      }
+      loupe.style.width = w + "px";
+      loupe.style.height = h + "px";
       loupe.hidden = false;
-      const w = loupe.offsetWidth, h = loupe.offsetHeight;
-      const left = Math.max(6, Math.min(view.width - w - 6, x - w / 2));
-      const top = y > h + 42 ? y - h - 36 : Math.min(view.height - h - 6, y + 42);
       loupe.style.transform = "translate(" + left + "px," + top + "px)";
       drawPreview(lens, focus, image);
     });
@@ -1777,6 +1952,7 @@
 
   function showTarget({ x, y }) {
     session.lastTarget = { x, y, time: performance.now() };
+    if (keyboardView) keyboardView.target = session.lastTarget;
     const image = imageBounds();
     const view = stage.getBoundingClientRect();
     mark.style.left = image.left - view.left + x * image.width + "px";
@@ -1793,6 +1969,22 @@
     if (delta > 0) return Math.min(0, limit - margin - pixel);
     if (delta < 0) return Math.max(0, margin - pixel);
     return 0;
+  }
+
+  // Scale displacement from touch-down, not each event. A slow correction
+  // gets the same precision at 60 and 120 Hz. Once the finger has travelled
+  // 16 px, keep the rest of that stroke 1:1, even across its starting point.
+  function padPosition(g, event) {
+    if (!g.origin) return event;
+    const dx = event.clientX - g.origin.clientX, dy = event.clientY - g.origin.clientY;
+    const distance = Math.hypot(dx, dy);
+    if (distance >= 16) {
+      g.origin = null;
+      return event;
+    }
+    const t = Math.max(0, (distance - 6) / 10);
+    const gain = .25 + .75 * t * t * (3 - 2 * t);
+    return { clientX: g.origin.clientX + dx * gain, clientY: g.origin.clientY + dy * gain };
   }
 
   // Store the target in desktop coordinates. Zoom, pan and rotation keep
@@ -1896,6 +2088,8 @@
   }
   panToggle.addEventListener("click", () => {
     if (gesture || !canControl() || cursor || factor === 1) return;
+    // Choosing to pan explicitly takes ownership of a temporary keyboard zoom.
+    if (keyboardView) setZoom(factor, { anchor: viewCenter });
     typing.blur();
     armDrag(false);
     setPanMode(!panMode);
@@ -2091,6 +2285,7 @@
         return;
       }
       gesture = { start, last: event, mode: dragArmed ? "pending" : "tap", tapUntil, settleUntil: performance.now() + 45 };
+      if (cursor && event.pointerType === "touch") gesture.origin = event;
       if (dragArmed) {
         byId("notice").hidden = true;
         if (!cursor && event.pointerType === "touch") showLoupe(start);
@@ -2169,7 +2364,16 @@
     if (gesture.mode === "tap" || gesture.mode === "pending") {
       const { clientX, clientY } = gesture.last;
       const distance = Math.hypot(clientX - event.clientX, clientY - event.clientY);
-      if (distance < (cursor ? 4 : 8)) return;
+      if (distance < (cursor ? 4 : 8)) {
+        // A short stroke can come back inside the tap radius while we
+        // are waiting for a second finger. Discard its stale excursion.
+        if (gesture.pendingMove) {
+          clearTimeout(gesture.settle);
+          gesture.settle = gesture.pendingMove = null;
+          gesture.moved = true;
+        }
+        return;
+      }
       clearTimeout(gesture.hold);
       // The first finger can travel a little before the second lands.
       // Buffer only that small initial movement, never a click or armed drag.
@@ -2206,8 +2410,10 @@
     }
     if (cursor && (gesture?.mode === "move" || gesture?.mode === "drag")) {
       const previous = gesture.last;
-      gesture.last = event;
-      moveAim(event.clientX - previous.clientX, event.clientY - previous.clientY);
+      const next = padPosition(gesture, event);
+      gesture.last = next;
+      moveAim(next.clientX - previous.clientX, next.clientY - previous.clientY);
+      if (event.pointerType === "touch" && factor < 2.5) showLoupe(cursor);
       send({ type: "move", ...cursor });
     } else if (gesture?.mode === "drag") {
       const target = point(event, true);
@@ -2228,9 +2434,9 @@
       cancelAnimationFrame(gesture.frame);
       updatePair();
     }
-    if (gesture?.pendingMove) moveFinger(gesture.pendingMove, true);
+    if (gesture?.pendingMove) moveFinger(event, true);
     if (!gesture) return;
-    const action = gesture.mode;
+    const action = gesture.moved && gesture.mode === "tap" ? "wait" : gesture.mode;
     const start = gesture.start;
     const readTap = reading && fingers.size === 1 && !gesture.moved && performance.now() < gesture.tapUntil;
     resetGesture();
@@ -2368,6 +2574,7 @@
   function keepTypingFocus(event) {
     if (document.activeElement === typing && event.target.closest("button")) event.preventDefault();
   }
+  toolbar.addEventListener("mousedown", keepTypingFocus);
   toolTabs.addEventListener("mousedown", keepTypingFocus);
   toolTabs.addEventListener("click", event => {
     const name = event.target.closest("[data-bank]")?.dataset.bank;
@@ -2765,6 +2972,19 @@
   window.visualViewport?.addEventListener("resize", fitKeyboard);
   window.visualViewport?.addEventListener("scroll", fitKeyboard);
   typing.addEventListener("focus", () => {
+    if (session?.ready && !fillCenter && !panMode) {
+      const { lastTarget } = session, image = imageBounds();
+      let target = cursor || viewCenter;
+      if (!cursor && lastTarget && performance.now() - lastTarget.time < 8000) {
+        // A recent tap can belong to a different window after a pan.
+        // Keep the new view if the user moved that field off screen.
+        const view = stage.getBoundingClientRect();
+        const x = image.left + lastTarget.x * image.width, y = image.top + lastTarget.y * image.height;
+        if (x >= view.left && x <= view.right && y >= view.top && y <= view.bottom) target = lastTarget;
+      }
+      if (target) keyboardView = { factor, target, width: image.width };
+      byId("notice").hidden = mark.hidden = true;
+    }
     remote.toggleAttribute("data-typing", true);
     keyPage("basic");
     fitKeyboard();
@@ -2775,6 +2995,11 @@
   typing.addEventListener("blur", () => {
     saveInterruptedLine();
     remote.removeAttribute("data-typing");
+    if (keyboardView) {
+      const original = keyboardView.factor;
+      keyboardView = null;
+      if (session) setZoom(original, { anchor: cursor || resizeCenter, refit: true });
+    }
     stopRepeat();
     lineMode(false);
     keyboard.setAttribute("aria-pressed", "false");
@@ -2902,12 +3127,16 @@
   });
 
   window.addEventListener("blur", interrupt);
-  window.addEventListener("resize", () => { if (gesture) interrupt(); });
+  window.addEventListener("resize", () => {
+    finishLocate();
+    if (gesture) interrupt();
+  });
   new ResizeObserver(fitSurface).observe(outerStage);
   new ResizeObserver(() => {
+    finishLocate();
     if (session?.monitor) fitDisplay();
     refreshZoomButtons();
-    if (factor === 1 && !fillCenter && !cursor) return;
+    if (factor === 1 && !fillCenter && !cursor && !keyboardView) return;
     if (gesture) interrupt();
     refitZoom();
   }).observe(stage);

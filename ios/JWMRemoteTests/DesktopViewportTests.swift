@@ -177,6 +177,185 @@ final class DesktopViewportTests: XCTestCase {
     }
 
     @MainActor
+    func testLocatorCancelsCleanlyAndCommitsOnlyOnLiftInside() {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var scale: CGFloat = 1
+        let image = surface(pointer, send: { _ in }).image
+        let canvas = DesktopCanvas(DesktopSurface(image: image, control: true,
+            zoom: Binding(get: { scale }, set: { scale = $0 }), pointer: pointer, send: { sent.append($0) }))
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let key = CGRect(x: 60, y: 406, width: 48, height: 44)
+        // The 264 x 132 thumbnail is centered below the picture.
+        let right = CGPoint(x: 216, y: 320)
+        let left = CGPoint(x: 84, y: 320)
+        canvas.beginLocate(key: key)
+        XCTAssertTrue(pointer.locating)
+        XCTAssertFalse(canvas.stepView(dx: 0.1, dy: 0))
+        canvas.moveLocator(to: left)
+        canvas.moveLocator(to: CGPoint(x: key.midX, y: key.midY))
+        canvas.finishLocate(commit: true)
+        XCTAssertEqual(scale, 1)
+        XCTAssertFalse(pointer.locating)
+        canvas.beginLocate(key: key)
+        canvas.moveLocator(to: right)
+        XCTAssertEqual(scale, 1)
+        canvas.finishLocate(commit: true)
+        XCTAssertEqual(scale, 2.5)
+        canvas.beginLocate(key: key)
+        canvas.moveLocator(to: left)
+        canvas.cancelGesture()
+        canvas.finishLocate(commit: true)
+        XCTAssertFalse(pointer.locating)
+        XCTAssertTrue(sent.isEmpty)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        canvas.beginFinger(at: center)
+        canvas.endFinger(at: center)
+        XCTAssertEqual(sent, [.tap(x: 0.75, y: 0.5)])
+        XCTAssertTrue(canvas.stepView(dx: -0.1, dy: 0))
+        XCTAssertEqual(sent.count, 1)
+        canvas.beginFinger(at: center)
+        canvas.endFinger(at: center)
+        guard case let .tap(x, _)? = sent.last else { return XCTFail("Missing tap") }
+        XCTAssertEqual(x, 0.65, accuracy: 0.00001)
+    }
+
+    @MainActor
+    func testReadOnlyLocatorSurvivesFreshFramesButCancelsOnRotation() {
+        let pointer = TrackpadController()
+        var scale: CGFloat = 1
+        let view = DesktopSurface(image: surface(pointer, send: { _ in }).image, control: false,
+            zoom: Binding(get: { scale }, set: { scale = $0 }), pointer: pointer,
+            send: { _ in XCTFail("View-only input") })
+        let canvas = DesktopCanvas(view)
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let key = CGRect(x: 60, y: 406, width: 48, height: 44)
+        canvas.beginLocate(key: key)
+        canvas.moveLocator(to: CGPoint(x: 150, y: 320))
+        canvas.update(view)
+        canvas.layoutIfNeeded()
+        XCTAssertTrue(pointer.locating)
+        canvas.frame = CGRect(x: 0, y: 0, width: 600, height: 300)
+        canvas.layoutIfNeeded()
+        XCTAssertFalse(pointer.locating)
+        canvas.finishLocate(commit: true)
+        XCTAssertEqual(scale, 1)
+        canvas.beginLocate(key: CGRect(x: -48, y: 140, width: 44, height: 44))
+        canvas.moveLocator(to: CGPoint(x: 90, y: 200))
+        canvas.finishLocate(commit: true)
+        XCTAssertEqual(scale, 2.5)
+    }
+
+    @MainActor
+    func testKeyboardKeepsTheTappedFieldAndRestoresTheUserZoom() {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var view = surface(pointer) { sent.append($0) }
+        view.trackpad = false
+        let canvas = DesktopCanvas(view)
+        func resize(_ width: CGFloat, _ height: CGFloat) {
+            canvas.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            canvas.layoutIfNeeded()
+        }
+        func tap(_ x: CGFloat, _ y: CGFloat) {
+            let point = CGPoint(x: x, y: y)
+            canvas.beginFinger(at: point)
+            canvas.endFinger(at: point)
+        }
+        resize(600, 300)
+        tap(420, 210)
+        view.editing = true
+        canvas.update(view)
+        resize(300, 120)
+        tap(150, 60)
+        XCTAssertEqual(sent, [.tap(x: 0.7, y: 0.7), .tap(x: 0.7, y: 0.7)])
+        XCTAssertEqual(view.zoom, 1)
+
+        view = surface(pointer, zoom: 2) { sent.append($0) }
+        view.trackpad = false
+        canvas.update(view)
+        resize(600, 300)
+        tap(300, 150)
+        let before = sent.last
+        view.editing = true
+        canvas.update(view)
+        resize(600, 50)
+        resize(540, 80)
+        view.editing = false
+        canvas.update(view)
+        resize(600, 300)
+        tap(300, 150)
+        XCTAssertEqual(sent.last, before)
+        XCTAssertEqual(sent.count, 4)
+
+        // A keyboard resize follows the new view after a pan, even with
+        // a fresh tap in the window that is now off screen.
+        tap(540, 150)
+        for _ in 0..<4 { XCTAssertTrue(canvas.stepView(dx: -0.1, dy: 0)) }
+        view.editing = true
+        canvas.update(view)
+        resize(600, 100)
+        tap(300, 50)
+        guard case let .tap(x, _)? = sent.last else { return XCTFail("Missing tap") }
+        XCTAssertEqual(x, 0.3, accuracy: 0.00001)
+    }
+
+    func testLoupeUsesLetterboxOrClearsThePoint() {
+        let fit = DesktopViewport(bounds: bounds, image: size, zoom: 1)
+        let gap = fit.loupeFrame(in: bounds, at: fit.position(CGPoint(x: 0.1, y: 0.1)))
+        XCTAssertTrue(bounds.contains(gap))
+        XCTAssertFalse(fit.frame.intersects(gap))
+        let zoomed = DesktopViewport(bounds: bounds, image: size, zoom: 2)
+        for point in [CGPoint(x: 1, y: 60), CGPoint(x: 299, y: 350)] {
+            let lens = zoomed.loupeFrame(in: bounds, at: point)
+            XCTAssertTrue(bounds.contains(lens))
+            XCTAssertFalse(lens.contains(point))
+        }
+        let compact = CGRect(x: 12, y: 9, width: 300, height: 130)
+        let landscape = DesktopViewport(bounds: compact, image: size, zoom: 1)
+        for x in [compact.midX - 1, compact.midX, compact.midX + 1] {
+            let point = CGPoint(x: x, y: compact.midY + 24)
+            let lens = landscape.loupeFrame(in: compact, at: point)
+            XCTAssertTrue(compact.contains(lens))
+            XCTAssertFalse(lens.insetBy(dx: -12, dy: -12).contains(point))
+        }
+    }
+
+    @MainActor
+    func testTrackpadFineAdjustmentMatchesClickAndOrdinaryTravel() {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        let canvas = DesktopCanvas(surface(pointer) { sent.append($0) })
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let origin = CGPoint(x: 80, y: 340)
+        canvas.beginFinger(at: origin)
+        canvas.moveFinger(to: CGPoint(x: 86, y: 340))
+        canvas.moveFinger(to: origin)
+        canvas.endFinger(at: origin)
+        XCTAssertTrue(sent.isEmpty)
+        canvas.beginFinger(at: origin)
+        canvas.moveFinger(to: CGPoint(x: 84, y: 340), settled: true)
+        canvas.moveFinger(to: CGPoint(x: 86, y: 340), settled: true)
+        canvas.endFinger(at: CGPoint(x: 86, y: 340))
+        pointer.perform(.left)
+        guard case let .tap(x, y)? = sent.last else { return XCTFail("Missing tap") }
+        XCTAssertEqual(x, 0.5 + 1.5 / 300, accuracy: 0.00001)
+        XCTAssertEqual(y, 0.5)
+        XCTAssertEqual(sent.dropLast().last, .move(x: x, y: y))
+
+        canvas.beginFinger(at: origin)
+        canvas.moveFinger(to: CGPoint(x: 74, y: 340), settled: true)
+        canvas.moveFinger(to: CGPoint(x: 56, y: 340), settled: true)
+        canvas.moveFinger(to: CGPoint(x: 74, y: 340), settled: true)
+        canvas.endFinger(at: CGPoint(x: 74, y: 340))
+        guard case let .move(end, _)? = sent.last else { return XCTFail("Missing motion") }
+        XCTAssertEqual(end, x - 6 / 300, accuracy: 0.00001)
+    }
+
+    @MainActor
     func testZoomedTrackpadScrollKeepsCrosshairAndCancelsHold() async {
         let pointer = TrackpadController()
         var sent: [RemoteInput] = []

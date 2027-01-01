@@ -21,6 +21,9 @@ async function mockDesktop(page, control) {
     const ctx = canvas.getContext('2d');
     ctx.fillStyle = '#13625c';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    // Distinct monitor halves make leakage in a cropped preview observable.
+    ctx.fillStyle = '#ad3144';
+    ctx.fillRect(640, 0, 640, canvas.height);
     return canvas.toDataURL('image/jpeg').split(',')[1];
   });
   const host = { inputs: [], frame: 'image', revision: '42', confirmations: [], saving: [], reading: [], disconnects: 0 };
@@ -79,7 +82,7 @@ async function mockDesktop(page, control) {
         host.reading.push(reading === '1');
         if (host.holdFrame) await host.holdFrame;
         if (host.frame === 'offline') return route.abort('connectionreset');
-        if (host.frame !== 'unchanged') {
+        if (host.frame !== 'unchanged' || (host.resendOnReset && revision === '0')) {
           const body = host.frame === 'corrupt' ? 'broken' : Buffer.from(detail ? host.detailImage : jpeg, 'base64');
           host.frame = 'unchanged';
           const headers = host.revision ? { 'X-JWM-Frame': host.revision } : {};
@@ -522,6 +525,19 @@ async function checkTouchScrolling(browser) {
   console.log('Phone gestures passed axis lock, reversal, slow relay, zoomed trackpad and configured JWM swipes');
 }
 
+// Model an IME that moves and shrinks only the visual viewport, leaving
+// the layout viewport at full height. Restore native metrics after use.
+async function keyboardOverlay(page, height, offsetTop = 0) {
+  await page.evaluate(({ height, offsetTop }) => {
+    const view = visualViewport;
+    for (const [key, value] of Object.entries({ height, offsetTop })) {
+      if (height) Object.defineProperty(view, key, { value, configurable: true });
+      else delete view[key];
+    }
+    view.dispatchEvent(new Event('resize'));
+  }, { height, offsetTop });
+}
+
 async function checkTouchDock(browser) {
   const page = await browser.newPage({
     isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 }, serviceWorkers: 'block',
@@ -536,16 +552,7 @@ async function checkTouchDock(browser) {
   host.services = { clipboard: true };
   await page.goto(origin);
   await page.fill('#pin', '01234567');
-  // Model an IME that moves and shrinks only the visual viewport, leaving
-  // the layout viewport at full height. Restore native metrics after use.
-  const overlay = height => page.evaluate(height => {
-    const view = visualViewport;
-    for (const [key, value] of Object.entries({ height, offsetTop: 32 })) {
-      if (height) Object.defineProperty(view, key, { value, configurable: true });
-      else delete view[key];
-    }
-    view.dispatchEvent(new Event('resize'));
-  }, height);
+  const overlay = height => keyboardOverlay(page, height, 32);
   const aboveKeyboard = async (selector, height) => {
     const box = await page.locator(selector).boundingBox();
     assert(box.y >= 32 && box.y + box.height <= 32 + height, selector);
@@ -604,6 +611,90 @@ async function checkTouchDock(browser) {
   }
   await page.close();
   console.log('Touch keyboard, Shift, safe areas and narrow landscape controls passed');
+}
+
+async function checkKeyboardViewport(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 852, height: 393 } });
+  page.setDefaultTimeout(5000);
+  const host = await mockDesktop(page, true);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected]').waitFor();
+  const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const picture = () => page.locator('#picture').boundingBox();
+  const desktop = async () => {
+    const rect = await page.locator('#viewport').boundingBox();
+    const width = Math.min(rect.width, rect.height * 1.6), height = width / 1.6;
+    return { x: rect.x + (rect.width - width) / 2, y: rect.y + (rect.height - height) / 2, width, height };
+  };
+  const open = async () => {
+    await page.tap('#keyboard');
+    await keyboardOverlay(page, 194);
+    await settle();
+  };
+  const close = async () => {
+    await page.tap('#keyboard');
+    await keyboardOverlay(page, 0);
+    await settle();
+  };
+  const initial = await desktop();
+  // Do not crop an overview when there is no recent input target.
+  await open();
+  assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+  await close();
+  const focus = async () => {
+    const d = await picture();
+    await Promise.all([page.waitForResponse('**/input'),
+      page.touchscreen.tap(Math.round(d.x + .68 * d.width), Math.round(d.y + .84 * d.height))]);
+  };
+  await focus();
+  await open();
+  const visible = await picture(), focused = await desktop();
+  const target = host.inputs.at(-1);
+  assert.equal(target.type, 'tap');
+  assert(Math.abs(focused.height - initial.height) < 1);
+  const y = focused.y + focused.height * target.y;
+  assert(y > visible.y && y < visible.y + visible.height);
+  await close();
+  assert.deepEqual(await desktop(), initial);
+
+  // Simulate several IME heights. Clamping a temporary crop must not
+  // overwrite the original off-center view when the keyboard closes.
+  await page.tap('#zoom');
+  await settle();
+  const original = await desktop();
+  assert.equal(await page.innerText('#magnification'), '250%');
+  await focus();
+  await open();
+  for (const h of [230, 166, 194]) {
+    await keyboardOverlay(page, h);
+    await settle();
+    assert((await desktop()).width <= 5 * (await picture()).width + 1);
+  }
+  await close();
+  const restored = await desktop();
+  for (const key of ['x', 'y', 'width', 'height']) assert(Math.abs(original[key] - restored[key]) < .5, key);
+  assert.equal(await page.innerText('#magnification'), '250%');
+  // An old tap should never pull the user back to an offscreen field.
+  await page.focus('#zoom');
+  for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowLeft');
+  await settle();
+  assert(Math.abs((await desktop()).x - (await picture()).x) < .5);
+  await open();
+  assert(Math.abs((await desktop()).x - (await picture()).x) < .5);
+  await page.tap('#zoom');
+  assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'typing');
+  // A toolbar tap must reach its destination before the keyboard reflows.
+  await page.tap('#details');
+  await page.locator('#session-info[open]').waitFor();
+  assert.deepEqual(host.inputs.map(input => input.type), ['tap', 'tap']);
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log('Keyboard viewport kept the input visible, restored the crop and accepted first toolbar taps');
 }
 
 async function checkThumbControls(browser) {
@@ -708,6 +799,218 @@ async function checkThumbControls(browser) {
   await client.detach();
   await page.close();
   console.log('Phone thumb scrolling, fixed dock, session tabs and draft protection passed');
+}
+
+async function checkZoomLocator(browser, touch) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(5000);
+  const host = await mockDesktop(page, touch);
+  host.layout = { schema_version: 1, width: 1280, height: 800, monitors: [
+    { name: 'Left', origin: [0, 0], size: [640, 800] },
+    { name: 'Right', origin: [640, 0], size: [640, 800] },
+  ] };
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  const connected = () => page.locator('body[data-state=connected] #screen').waitFor();
+  await connected();
+  const box = selector => page.locator(selector).boundingBox();
+  const point = async (selector, x = .5, y = .5) => {
+    const r = await box(selector);
+    return { x: Math.round(r.x + r.width * x), y: Math.round(r.y + r.height * y) };
+  };
+  const client = touch && await page.context().newCDPSession(page);
+  const contact = (type, at) => client.send('Input.dispatchTouchEvent', { type, touchPoints: at ? [at] : [] });
+  const move = pos => touch ? contact('touchMove', pos) : page.mouse.move(pos.x, pos.y);
+  const lift = () => touch ? contact('touchEnd') : page.mouse.up();
+  const map = page.locator('#pan-map[data-locate]');
+  const begin = async () => {
+    const key = await point('#zoom');
+    if (touch) await contact('touchStart', key);
+    else { await move(key); await page.mouse.down(); }
+    // Sliding opens the locator without having to wait for a long press.
+    await move({ x: key.x, y: key.y - 20 });
+    await map.waitFor();
+    const panel = await map.boundingBox();
+    const view = await box('#stage');
+    assert(panel.x >= view.x && panel.y >= view.y);
+    assert(panel.x + panel.width <= view.x + view.width + 1);
+    assert(panel.y + panel.height <= view.y + view.height + 1);
+    return key;
+  };
+  const preview = async x => {
+    await move(await point('#overview', x));
+    await page.locator('#pan-map[data-target]').waitFor();
+    return box('#viewport');
+  };
+  const fit = await box('#viewport');
+  // The keyboard alternative is local, including on a view-only grant.
+  await page.press('#zoom', 'ArrowLeft');
+  const shifted = await box('#viewport');
+  assert.equal(await page.innerText('#magnification'), '250%');
+  await page.press('#zoom', 'ArrowRight');
+  const centered = await box('#viewport');
+  assert(Math.abs(shifted.x - centered.x - fit.width * .25) < 1);
+  await page.press('#zoom', 'Enter');
+  assert.deepEqual(await box('#viewport'), fit);
+  const key = await begin();
+  const left = await preview(.02);
+  assert(Math.abs(left.x - fit.x) < 1 && Math.abs(left.width - fit.width * 2.5) < 1);
+  assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+  await move(key);
+  await lift();
+  assert.deepEqual(await box('#viewport'), fit);
+  assert.equal(await box('#pan-map'), null);
+  await begin();
+  const right = await preview(.98);
+  await lift();
+  await map.waitFor({ state: 'hidden' });
+  assert.equal(await page.innerText('#magnification'), '250%');
+  const committed = await box('#viewport');
+  assert(Math.abs(right.x - committed.x) < 1 && Math.abs(committed.x + committed.width - fit.width) < 1);
+  await begin();
+  await preview(.1);
+  if (touch) await contact('touchCancel');
+  else { await page.keyboard.press('Escape'); await lift(); }
+  assert.deepEqual(await box('#viewport'), committed);
+  assert.equal(await page.locator('#overview').evaluate(c => c.width), 0);
+
+  await begin();
+  await preview(.1);
+  await page.setViewportSize({ width: 393, height: 852 });
+  await map.waitFor({ state: 'hidden' });
+  await lift();
+  assert.equal(await page.innerText('#magnification'), '250%');
+
+  // The new crop must be the same one that receives the next explicit tap.
+  assert.deepEqual(host.inputs, []);
+  if (touch) {
+    const center = await point('#picture');
+    await Promise.all([page.waitForResponse('**/input'), page.touchscreen.tap(center.x, center.y)]);
+    assert.equal(host.inputs.length, 1);
+    assert.equal(host.inputs[0].type, 'tap');
+    assert(Math.abs(host.inputs[0].x - .8) < .003);
+  }
+  await page.tap('#zoom');
+  // A normal poll between this tap and the picker must not consume
+  // the fresh frame requested by the monitor switch.
+  host.resendOnReset = true;
+  await page.selectOption('#display', '1');
+  await connected();
+  await begin();
+  await preview(.3);
+  const onlyRight = await page.locator('#overview').evaluate(c => {
+    const ctx = c.getContext('2d');
+    const pixels = ctx.getImageData(1, Math.floor(c.height / 2), c.width - 2, 1).data;
+    return pixels.length > 0 && pixels.every((v, i) => i % 4 !== 0 || v > 150);
+  });
+  assert(onlyRight);
+  await lift();
+  assert.equal(await page.innerText('#magnification'), '250%');
+  await page.tap('#zoom');
+  await page.setViewportSize({ width: 667, height: 375 });
+  await page.tap(touch ? '#reading' : '#focus-mode');
+  await page.locator('#remote[data-reading] #zoom').waitFor();
+  await begin();
+  await preview(.5);
+  await lift();
+  assert.equal(await page.innerText('#magnification'), '250%');
+  assert.equal(host.inputs.length, touch ? 1 : 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log('Zoom locator passed preview, cancellation, edge mapping, monitor crop and reading with', touch ? 'touch' : 'view-only');
+}
+
+async function checkPrecisionPad(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(5000);
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.tap('#pointer-mode');
+  const box = selector => page.locator(selector).boundingBox();
+  const pad = await box('#pad-area');
+  const picture = await box('#picture');
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, dx) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: dx == null ? [] : [{ x: 150 + dx, y: Math.round(pad.y + pad.height / 2) }],
+  });
+  const moved = async dx => {
+    const sent = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'move');
+    await touch('touchMove', dx);
+    await page.clock.runFor(64);
+    return (await sent).request().postDataJSON();
+  };
+  // Returning during the second-finger grace period cancels both the
+  // pending displacement and the tap, even if the finger stays down.
+  for (const wait of [0, 650]) {
+    await touch('touchStart', 0);
+    await touch('touchMove', 6);
+    await touch('touchMove', 0);
+    if (wait) await page.clock.runFor(wait);
+    await touch('touchEnd');
+  }
+  assert.deepEqual(host.inputs, []);
+  // The change is measured from touchdown. More samples of the same
+  // path cannot produce a different final pointer location.
+  await touch('touchStart', 0);
+  const small = await moved(6);
+  assert(Math.abs((small.x - .5) * picture.width - 1.5) < .02);
+  assert.equal(small.y, .5);
+  const lens = await box('#loupe');
+  const top = picture.y + (picture.height - picture.width / 1.6) / 2;
+  assert(lens && lens.y >= picture.y && lens.y + lens.height < top);
+  assert(await page.locator('#loupe canvas').evaluate(canvas => canvas.width > 0));
+  await touch('touchEnd');
+  assert.equal(await box('#loupe'), null);
+  assert.equal(await page.locator('#loupe canvas').evaluate(canvas => canvas.width), 0);
+  await Promise.all([page.waitForResponse('**/input'), page.tap('[data-pointer="tap"]')]);
+  assert.deepEqual(host.inputs.at(-1), { ...small, type: 'tap' });
+  await touch('touchStart', 0);
+  await moved(-4);
+  const center = await moved(-6);
+  assert(Math.abs(center.x - .5) < .00001);
+  const far = await moved(-24);
+  const back = await moved(-6);
+  assert(Math.abs((small.x - far.x) * picture.width - 24) < .02);
+  assert(Math.abs((back.x - far.x) * picture.width - 18) < .02);
+  await touch('touchCancel');
+  assert.equal(await box('#loupe'), null);
+  // A precision drag releases at its exact last aimed pixel.
+  await page.tap('#pad-drag');
+  await touch('touchStart', 0);
+  const drop = await moved(6);
+  await Promise.all([page.waitForResponse('**/input'), touch('touchEnd')]);
+  assert.deepEqual(host.inputs.slice(-3), [{ ...back, type: 'down' }, drop, { ...drop, type: 'up' }]);
+  await page.tap('#zoom');
+  await touch('touchStart', 0);
+  await moved(12);
+  assert.equal(await box('#loupe'), null);
+  await touch('touchEnd');
+
+  // Neither vertical placement fits on a short landscape screen.
+  await page.tap('#zoom');
+  await page.setViewportSize({ width: 480, height: 238 });
+  await page.locator('#pad-area').waitFor({ state: 'hidden' });
+  const compact = await box('#picture');
+  const point = { x: 240, y: Math.round(compact.y + compact.height * .4) };
+  await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+  await client.send('Input.dispatchTouchEvent', {
+    type: 'touchMove', touchPoints: [{ x: point.x + 22, y: point.y + 24 }],
+  });
+  await page.clock.runFor(64);
+  const aim = await box('#aim'), side = await box('#loupe');
+  assert(side && side.x >= compact.x && side.x + side.width <= compact.x + compact.width);
+  assert(side.x + side.width < aim.x || side.x > aim.x + aim.width);
+  await touch('touchEnd');
+  await page.close();
+  console.log('Fine trackpad motion, local magnifier, reversal and accurate drag release passed');
 }
 
 async function checkReading(browser) {
@@ -1549,9 +1852,15 @@ async function mockVideoPage(browser) {
       static async isConfigSupported() { return { supported: true }; }
       constructor({ output }) {
         this.decodeQueueSize = 0;
-        window.paint = timestamp => output(Object.assign(document.createElement('canvas'), {
-          timestamp, displayWidth: 300, displayHeight: 150, close() { closedFrames.push(timestamp); },
-        }));
+        window.paint = timestamp => {
+          const frame = document.createElement('canvas');
+          const ctx = frame.getContext('2d');
+          ctx.fillStyle = timestamp % 2 ? '#f00' : '#00f';
+          ctx.fillRect(0, 0, frame.width, frame.height);
+          output(Object.assign(frame, {
+            timestamp, displayWidth: 300, displayHeight: 150, close() { closedFrames.push(timestamp); },
+          }));
+        };
       }
       configure() {}
       decode({ timestamp }) { if (timestamp === 1 || window.autoPaint) paint(timestamp); }
@@ -1593,6 +1902,63 @@ async function mockVideoPage(browser) {
   await page.clock.runFor(110);
   await page.locator('#video:visible').waitFor();
   return { page, host };
+}
+
+async function checkVideoPreviews(browser) {
+  const { page, host } = await mockVideoPage(browser);
+  const pixel = selector => page.locator(selector).evaluate(c => {
+    const color = c.getContext('2d').getImageData(c.width >> 1, c.height >> 1, 1, 1).data;
+    return [color[0], color[2]];
+  });
+  const next = async () => {
+    await page.evaluate(() => { window.autoPaint = true; packet(2); });
+    await page.clock.runFor(48);
+  };
+  // With the finger still, the map and lens must follow new video
+  // frames. Neither should request a JPEG or replay the last move.
+  await page.hover('#zoom');
+  await page.mouse.down();
+  await page.clock.runFor(300);
+  assert.deepEqual(await pixel('#overview'), [255, 0]);
+  await next();
+  assert.deepEqual(await pixel('#overview'), [0, 255]);
+  await page.mouse.up();
+  await page.tap('#pointer-mode');
+  const client = await page.context().newCDPSession(page);
+  const pad = await page.locator('#pad-area').boundingBox();
+  const touch = (type, x) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: x ? [{ x, y: Math.round(pad.y + pad.height / 2) }] : [],
+  });
+  await touch('touchStart', 100);
+  await Promise.all([page.waitForResponse('**/input'), touch('touchMove', 130)]);
+  await page.clock.runFor(48);
+  assert.deepEqual(await pixel('#loupe canvas'), [0, 255]);
+  await next();
+  assert.deepEqual(await pixel('#loupe canvas'), [255, 0]);
+  await touch('touchEnd');
+  await next();
+  assert.equal(await page.locator('#loupe canvas').evaluate(c => c.width), 0);
+  assert.deepEqual(host.inputs.map(i => i.type), ['move']);
+
+  // An IME resize may magnify the display locally. Sending a key must
+  // leave the original video running, even though the view now says >1×.
+  await page.setViewportSize({ width: 852, height: 393 });
+  await page.locator('#pad-area').waitFor({ state: 'hidden' });
+  await page.tap('#keyboard');
+  await keyboardOverlay(page, 194);
+  // ResizeObserver delivery follows the browser's real layout clock.
+  await page.locator('#zoom[aria-pressed=true]').waitFor();
+  await Promise.all([page.waitForResponse('**/input'), page.keyboard.press('Enter')]);
+  await next();
+  assert.deepEqual(host.inputs.map(i => i.type), ['move', 'key']);
+  assert(await page.isVisible('#video'));
+  assert.deepEqual(await page.evaluate(() => closedFrames), [1, 2, 3, 4, 5]);
+  await page.tap('#keyboard');
+  await keyboardOverlay(page, 0);
+  await page.locator('#zoom[aria-pressed=false]').waitFor();
+  assert.deepEqual(host.confirmations, ['0']);
+  await page.close();
+  console.log('Video kept previews current and continued through keyboard resizing without extra requests');
 }
 
 async function checkVideoReceiptPacing(browser) {
@@ -2558,10 +2924,15 @@ async function checkNativeKeys(browser) {
   const browser = onWebKit ? await webkit.launch() : await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
     await checkTouchDock(browser);
+    await checkKeyboardViewport(browser);
+    await checkZoomLocator(browser, false);
     if (onWebKit) return;
+    await checkZoomLocator(browser, true);
     await checkTouchScrolling(browser);
     await checkThumbControls(browser);
+    await checkPrecisionPad(browser);
     await checkReading(browser);
+    await checkVideoPreviews(browser);
     await checkVideoReceiptPacing(browser);
     await checkVideoProgress(browser);
     for (const control of [false, true]) await exercise(browser, control);

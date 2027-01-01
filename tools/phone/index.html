@@ -116,7 +116,7 @@
             </svg>
           </button>
           <button id="details" type="button" aria-label="会话详情" title="会话详情"
-                  aria-controls="session-info" aria-haspopup="dialog" aria-describedby="status">
+                  aria-controls="session-info" aria-haspopup="dialog">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="9"/>
               <path d="M12 7.5v.1M10.5 11h1.5v5h1.5"/>
@@ -144,7 +144,9 @@
             <button type="button" id="zoom-out" aria-label="缩小一级" title="缩小一级" disabled>
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
             </button>
-            <button id="zoom" type="button" aria-pressed="false" aria-label="放大至 250%" title="放大至 250%" disabled>
+            <button id="zoom" type="button" aria-pressed="false" aria-label="100%，放大至 250%" title="放大至 250%"
+                    aria-description="按住滑进定位图，松手查看选区。滑回按钮取消。方向键移动视窗。"
+                    aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown" disabled>
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
                 <circle cx="10" cy="10" r="7"/>
                 <path d="m15 15 6 6M7 10h6M10 7v6"/>
@@ -192,13 +194,14 @@
               <path d="m8 6 4-4 4 4m-4-4v20m-4-4 4 4 4-4"/>
             </svg>
             <strong>单指滑动滚屏</strong>
-            <span>在画面上轻点单击，长按右击</span>
+            <span>轻点画面单击 · 长按右击</span>
+            <span class="locate-hint">按住倍率，滑到想看的位置</span>
           </div>
           <div id="pad-area" aria-hidden="true" hidden>
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
               <path d="m5 3 4 17 3.5-6 5 5 2-2-5-5 6-3z"/>
             </svg>
-            <strong>滑动控制鼠标</strong>
+            <strong>滑动瞄准 · 短划微调</strong>
             <span>轻点左键 · 长按右键 · 双指滚动</span>
           </div>
         </div>
@@ -319,7 +322,7 @@
             </svg>
             <span>阅读</span>
           </button>
-          <button type="button" id="ime" data-key="Ctrl+Space" aria-label="切换电脑输入法 Ctrl 加空格" title="切换电脑输入法"><small>电脑</small>中/英</button>
+          <button type="button" id="ime" data-key="Ctrl+Space" aria-label="电脑中/英，切换输入法，Ctrl 加空格" title="切换电脑输入法"><small>电脑</small>中/英</button>
           <button type="button" id="more-keys" aria-controls="typing-edit basic-keys bank-keys" aria-expanded="false">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3H9"/></svg>
             <span>快捷键</span>
@@ -387,10 +390,11 @@
               </label>
               <details>
                 <summary id="gesture-help">手势与按键</summary>
+                <p><strong>单手定位</strong>　按住倍率或放大镜，滑进定位图预览。松手放大，滑回按钮取消。放大后可用同样的操作换位置。聚焦倍率按钮后也能用方向键移动视窗。</p>
                 <p id="view-help">点“阅读”或四角图标全屏阅读，轻点画面调出工具，点“退出”返回。双指捏合缩放，单指拖动平移，点倍率还原。仅查看时，触摸不会操作电脑。</p>
                 <p id="reading-help">点“阅读”进入全屏。单指或双指滑动滚动内容，留白处也能滑。轻点画面收放工具，点“退出”返回。阅读时不会点击、拖选或切换工作区。需要点击时，可用四角图标全屏操作。</p>
                 <p id="control-help">轻点左键，长按右键。单指或双指下滑看终端历史，上滑看新内容<span id="horizontal-help" hidden>，左右滑动可横向滚动</span>。在画面下方的滚屏区单指滑动，可滚动对应列，轻点和长按不会点击电脑。捏合放大后，松手再滑仍可滚动。点“平移”移动视窗，也可拖动右下角定位图。再点“平移中”退出。点“拖动”可对准放大镜中的准星拖选一次，抬手松开。点倍率还原。</p>
-                <p id="trackpad-help" hidden>滑动瞄准，轻点左键，长按右键。双指滑动可滚动准星处的内容，放大后也能滚动。在下方触控板捏合可围绕准星缩放。把准星滑到边缘可平移画面。点“拖动”后单指滑动，抬手松开。点“双击”可打开文件。横屏时点“快捷键”显示鼠标按键。点“触控板”切回直触。</p>
+                <p id="trackpad-help" hidden>短划微调准星，长划快速移动。低倍率下移动时会显示放大镜。轻点左键，长按右键，双指滑动滚屏。捏合可围绕准星缩放，靠近边缘可平移。点“拖动”后单指滑动，抬手松开。横屏时点“快捷键”显示鼠标按键。再点“触控板”切回直触。</p>
                 <p id="swipe-help" hidden></p>
                 <p id="jwm-help" hidden>点 JWM 可启动应用、切换窗口、工作区或调整布局。“分屏”操作电脑上的窗口和屏幕焦点。只想换个屏幕看，请用切屏按钮。</p>
                 <p id="typing-help" hidden>点“键盘”，用手机中文输入法选字即可发送。“中/英”只切换电脑输入法。点“快捷键”（输入时点“更多”）使用 Shift 和终端快捷键，复制粘贴使用电脑剪贴板。长按方向键或退格可连发。点“整行”先编辑再发送，不会自动回车。收起键盘后，点“草稿”继续编辑，点“取消”丢弃。草稿只保留到本次连接结束。</p>

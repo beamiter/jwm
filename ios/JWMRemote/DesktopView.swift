@@ -55,7 +55,9 @@ struct DesktopView: View {
         .persistentSystemOverlays(immersive ? .hidden : .automatic)
         .task(id: readingTools) {
             guard readingTools != nil, !UIAccessibility.isVoiceOverRunning else { return }
-            do { try await Task.sleep(for: .milliseconds(2600)) } catch { return }
+            repeat {
+                do { try await Task.sleep(for: .milliseconds(2600)) } catch { return }
+            } while pointer.locating
             if !Task.isCancelled { handleReading(.hideTools) }
         }
         .onAppear { if phase == .active { session.resume() } }
@@ -103,7 +105,7 @@ struct DesktopView: View {
                                horizontalScroll: session.grant.horizontalScroll,
                                swipes: session.grant.swipes,
                                reading: mode == .reading ? handleReading : nil,
-                               filling: fillView, thumbScrolling: !immersive && !typing,
+                               filling: fillView, thumbScrolling: !immersive && !typing, editing: typing,
                                send: session.send)
                     .id(session.monitor?.id)
             } else {
@@ -260,14 +262,9 @@ struct DesktopView: View {
     }
 
     private var zoomButton: some View {
-        let percent = "\(Int((session.zoom * 100).rounded()))%"
-        return Button { setZoom(session.zoom > 1 ? 1 : 2.5) } label: {
-            Text(percent).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-        }
-        .foregroundColor(Ink.accent)
-        .accessibilityLabel(session.zoom > 1 ? "还原画面" : "放大至 250%")
-        .accessibilityValue(percent)
+        DesktopZoomKey(pointer: pointer, zoom: session.zoom) {
+            setZoom(session.zoom > 1 ? 1 : 2.5)
+        }.frame(width: 48, height: 44)
     }
 
     private var zoomSteps: some View {

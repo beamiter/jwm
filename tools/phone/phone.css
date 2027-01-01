@@ -250,7 +250,7 @@ h1 { font-size: clamp(1.55rem, 6.6vw, 1.9rem); line-height: 1.35; letter-spacing
 #session-bar, #view-tools, #zoom-steps { display: contents; }
 #zoom-out, #zoom-in, #zoom-fill, #touch-mode, #view-tools > button:not(#focus-mode) .icon,
 #focus-mode span, #read-hint, [data-typing] #reading { display: none; }
-#zoom { order: 1; }
+#zoom { order: 1; touch-action: none; -webkit-touch-callout: none; }
 #focus-mode { order: 2; }
 .toolbar button, #view-mode { flex: none; }
 .toolbar button, #close-info { width: var(--target); background: transparent; border: 0; }
@@ -369,7 +369,7 @@ body:not([data-state="connected"]) #display-picker { display: none; }
 [data-reading] #focus-mode .icon { width: 1.1rem; height: 1.1rem; }
 [data-reading] #focus-mode span, [data-reading] #zoom #magnification { display: inline; }
 [data-reading] #zoom .icon, [data-reading] #pad-drag,
-[data-reading] :is(#touch-mark, #swipe-preview, #aim, #pan-map) { display: none; }
+[data-reading] :is(#touch-mark, #swipe-preview, #aim, #pan-map:not([data-locate])) { display: none; }
 [data-reading][data-quiet] .toolbar { visibility: hidden; pointer-events: none; }
 #bookmark-hint, #notice, #preedit, #input-wait, #swipe-preview {
   position: absolute;
@@ -447,6 +447,16 @@ body:not([data-state="connected"]) :is(#screen, #video) { visibility: hidden; }
   max-height: 22rem;
 }
 #scroll-area > * { pointer-events: none; }
+#scroll-area .locate-hint { display: none; }
+@container gesture-area (min-height: 10rem) {
+  body:not([data-zoomed]) #scroll-area .locate-hint {
+    display: block;
+    position: absolute;
+    bottom: .8rem;
+    font-size: .75rem;
+    color: #86c9c4;
+  }
+}
 #scroll-area .icon, #pad-area .icon { color: #72dfcc; }
 #scroll-area:active, #surface:active #pad-area { border-color: #72dfcc; }
 :is([data-drag], [data-pan]) #scroll-area,
@@ -486,6 +496,30 @@ body:not([data-state="connected"]) :is(#scroll-area, #pad-area) { display: none;
   -webkit-tap-highlight-color: transparent;
 }
 #pan-map:active { transform: none; cursor: grabbing; }
+/* The zoom key owns the gesture. Its map is a local preview only. */
+#pan-map[data-locate] {
+  z-index: 1;
+  pointer-events: none;
+  inset: var(--map-y) auto auto var(--map-x);
+  flex-direction: column;
+  gap: 0;
+  padding: 5px;
+  border: 1px solid #72dfcc;
+  border-radius: .875rem;
+  background: #101b25;
+  color: #e8f7f6;
+  box-shadow: 0 4px 20px rgb(0 0 0 / 55%);
+}
+#pan-map[data-locate]::before {
+  content: attr(data-locate);
+  font-size: 13px;
+  line-height: 24px;
+  padding-bottom: 3px;
+  white-space: nowrap;
+}
+#pan-map[data-locate]:not([data-target]) #visible-area { opacity: .65; }
+#pan-map[data-target]::before { color: #72dfcc; }
+#stage:has(#pan-map[data-locate]) :is(#notice, #bookmark-hint, #touch-mark, #aim, #scroll-area, #pad-area) { display: none; }
 #pan-map > span { position: relative; overflow: hidden; border-radius: .45rem; }
 #pan-map > span, #loupe { pointer-events: none; }
 #visible-area {
@@ -495,8 +529,6 @@ body:not([data-state="connected"]) :is(#scroll-area, #pad-area) { display: none;
 }
 #overview, #loupe canvas { display: block; width: 100%; height: 100%; }
 #loupe {
-  width: min(136px, 85%);
-  height: min(72px, 40%);
   border: 2px solid white;
   border-radius: 1rem;
   top: 0;
@@ -1110,7 +1142,17 @@ body:not([data-state="connected"]) #terminal-link { display: none; }
       font-variant-numeric: tabular-nums;
       order: 0;
     }
-    #zoom-steps #zoom { flex-basis: 52px; border-radius: .75rem; color: var(--accent); font-size: .875rem; }
+    #zoom-steps #zoom { position: relative; flex-basis: 52px; border-radius: .75rem; color: var(--accent); font-size: .875rem; }
+    #zoom-steps #zoom::after {
+      content: "";
+      position: absolute;
+      bottom: 4px;
+      width: 16px;
+      height: 2px;
+      border-radius: 2px;
+      background: currentColor;
+      opacity: .6;
+    }
     #zoom-steps #zoom .icon { display: none; }
     #zoom-steps #magnification, #view-tools #focus-mode span { display: inline; }
     #view-tools #focus-mode { color: var(--on-accent); background: var(--accent); }

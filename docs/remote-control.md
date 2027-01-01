@@ -502,6 +502,15 @@ same column at mid-height. Tap **退出** or press Escape to return to
 the previous control mode. In view-only sessions, look for **阅读** or
 the four-corners icon beside the zoom controls. Zoom and pan remain local.
 
+For one-handed zoom, slide from the percentage or magnifying glass onto
+the desktop map. The outline shows what will fit, and the main picture
+previews the result. Lift inside the map to zoom from 100% to 250% or
+move at the current zoom. Slide back onto the button to cancel. This
+works in reading and view-only modes too. In trackpad mode it also places
+the crosshair. Neither previewing nor choosing a location sends mouse
+input. With a physical keyboard, focus the zoom button and press an arrow
+key to move the view.
+
 Use **−** and **+** for smaller zoom changes. At 100%, **铺满** fits
 the screen up to 5× and keeps the aspect ratio. This can crop the sides
 or top and bottom. Rotate back to the original orientation to return to
@@ -541,9 +550,13 @@ For fullscreen control with clicks, tap the four-corners icon. Tap the floating 
 in the upper right or press Escape on a physical keyboard to restore the toolbars.
 In normal pan mode, drag the highlighted rectangle on the small desktop
 map to reposition the view. A one-shot touch drag shows a magnifier
-above or below the fingertip. Both previews stay out of reading mode.
+near the fingertip. Both previews stay out of reading mode.
+
 For small targets, tap **触控板** or turn on
-**精细触控板** in session details. Slide one finger to move the crosshair.
+**精细触控板** in session details. Move near the target with a long stroke,
+lift your finger and use a short stroke for fine adjustments. Below 250%,
+a magnifier shows the pixels under the moving crosshair using the frame
+already on the phone. Lifting after a move leaves the crosshair in place.
 In portrait, a dotted pad appears when there is room below the desktop.
 Slide on the pad to keep your finger clear of the picture. Pinch there
 to zoom around the crosshair, or pinch the picture to zoom around the
@@ -551,8 +564,8 @@ midpoint of your fingers. Tap or hold to left- or right-click at the
 crosshair. Use **双击** to send both
 clicks in one request. Two-finger swipes and the wheel buttons scroll at
 the crosshair at any zoom level. In landscape, tap **快捷键** to show these buttons.
-The magnifier zooms to 250% around the crosshair or a direct tap within
-the last eight seconds.
+Tap the zoom button at 100% to zoom to 250% around the crosshair or
+a direct tap within the last eight seconds.
 To drag, place the crosshair, tap **拖动**, then slide one finger.
 When zoomed in, continue sliding near the edge to pan the view with
 the crosshair. The view stops as soon as your finger stops moving.
@@ -567,6 +580,12 @@ Focus a desktop text field, open the phone keyboard and use the phone's
 Chinese input method. Pick a candidate on the phone. Only the confirmed
 text is sent. The desktop needs no Chinese input method. Leave the desktop
 in English mode for mixed input. **整行** also supports Chinese.
+
+If opening the keyboard would shrink the text, the phone can temporarily
+zoom up to 5× around the crosshair, a visible tap from the last eight
+seconds or the center of an already magnified view. With no target, the
+overview stays in fit mode. Closing the keyboard restores the previous
+view unless you deliberately zoomed or panned while typing.
 
 The browser sends up to 128 Unicode code points per request in input order.
 The host checks the whole run before injecting the first key. ASCII uses
@@ -752,10 +771,12 @@ util-linux. These tests use local servers only.
 
 With Playwright and Chromium installed, run
 `node scripts/test-remote-phone-browser.cjs` to check touch layouts,
-one- and two-finger scrolling, pan mode, dragging, configured JWM swipes, data saving and recovery
-against a simulated desktop. With Playwright WebKit installed, run
+one-handed zoom, precise trackpad motion, one- and two-finger scrolling,
+pan mode, dragging, configured JWM swipes, data saving and recovery against
+a simulated desktop. With Playwright WebKit installed, run
 `node scripts/test-remote-phone-browser.cjs --webkit` to check touch
-activation, keyboard focus and the layout around display cutouts.
+activation, keyboard focus and resizing, view-only zoom previews and
+the layout around display cutouts.
 
 On Linux with Python 3.12+, python-xlib, Playwright Chromium, iproute2,
 nftables and unprivileged user namespaces, run the following against a

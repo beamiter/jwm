@@ -196,6 +196,7 @@ async function render(owner, canvas, controller, current, config, feedback, firs
         }
         ctx.drawImage(frame, 0, 0);
         canvas.hidden = false;
+        owner.onVideoFrame?.();
         if (firstPaint) {
           firstPaint();
           firstPaint = null;

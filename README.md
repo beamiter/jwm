@@ -642,11 +642,15 @@ this session’s permissions.
 With control enabled, swipe with one or two fingers to scroll a page or
 terminal at any zoom level. In portrait, you can also swipe in the scroll
 area below the picture without covering the text or sending a click.
-Swipe down to read earlier output. Pinch to zoom from 1× to 5×, then
-lift your fingers before scrolling. Tap **平移**
-to move the magnified view and **平移中** to resume scrolling. Tap the
-percentage to return to 1×. Tap **拖动** to drag once, or **触控板** to
-aim a crosshair and scroll there with two fingers. On JWM, swipe
+Swipe down to read earlier output. For one-handed zoom, slide from the
+percentage or magnifying glass onto the desktop map. Lift to zoom in
+or slide back to cancel. You can also pinch from 1× to 5×, then lift
+your fingers before scrolling. Tap **平移** to move the magnified view
+and **平移中** to resume scrolling. Tap the percentage to return to 1×.
+
+Tap **拖动** to drag once. In **触控板**, use a long stroke to move
+the crosshair, then a short one to fine-tune your aim. Tap to click
+or swipe with two fingers to scroll there. On JWM, swipe
 left or right with three fingers to switch workspaces by default. Tap the
 device name or the info icon to see the configured gestures.
 
