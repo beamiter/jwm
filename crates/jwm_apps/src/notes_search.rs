@@ -492,6 +492,11 @@ fn open_member_from_procfs(
     Ok(parent)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PATH_METADATA_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn walk(
     root: &Path,
     opened: &File,
@@ -514,7 +519,19 @@ fn walk(
         let name = entry.file_name();
         path.push(&name);
         anchored_path.push(&name);
-        let metadata = fs::symlink_metadata(&anchored_path).map_err(|e| e.to_string())?;
+        // read_dir was opened through our pinned directory descriptor.
+        // DirEntry::metadata does not follow symlinks and on Linux GNU uses
+        // the iterator's directory FD instead of resolving /proc/self/fd
+        // again for every entry. Keep the same anchored path for opens.
+        #[cfg(not(test))]
+        let metadata = entry.metadata().map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        let metadata = if PATH_METADATA_BASELINE.get() {
+            fs::symlink_metadata(&anchored_path)
+        } else {
+            entry.metadata()
+        }
+        .map_err(|e| e.to_string())?;
         if metadata.is_dir() {
             if !name.as_bytes().starts_with(b".") {
                 let child = OpenOptions::new()
@@ -3624,6 +3641,146 @@ needle",
                 stamp_matches(row, 0, "1:2:3").map_err(|e| e.to_string()),
                 baseline
             );
+        }
+    }
+
+    #[test]
+    fn direntry_metadata_keeps_pinned_directory_and_no_follow_semantics() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new("direntry-metadata");
+        let root = fixture.root();
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("note.md"), "needle from pinned directory").unwrap();
+        symlink("note.md", child.join("alias.md")).unwrap();
+        let opened = directory(&child).unwrap();
+        let anchored = PathBuf::from(format!("/proc/self/fd/{}", opened.as_raw_fd()));
+        let mut entries = fs::read_dir(&anchored)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        // Replace the original path while the iterator's entries are live.
+        // Its metadata must still describe the original directory and
+        // must not follow the symlink. The original root verification is
+        // responsible for refusing publication after topology changes.
+        let moved = root.join("moved");
+        fs::rename(&child, &moved).unwrap();
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("note.md"), "replacement").unwrap();
+        for entry in entries {
+            let metadata = entry.metadata().unwrap();
+            let reference = fs::symlink_metadata(anchored.join(entry.file_name())).unwrap();
+            assert_eq!(FileVersion::from(&metadata), FileVersion::from(&reference));
+            if entry.file_name() == "alias.md" {
+                assert!(metadata.file_type().is_symlink());
+            } else {
+                assert_ne!(
+                    FileVersion::from(&metadata),
+                    FileVersion::from(&fs::metadata(child.join("note.md")).unwrap())
+                );
+            }
+        }
+        assert!(
+            check_root(
+                &child,
+                FileVersion::from(&opened.metadata().unwrap()).identity()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "paired actual indexed Notes scan metadata comparison"]
+    fn benchmark_direntry_metadata() {
+        let count = 20_000;
+        let fixture = Fixture::new("direntry-metadata-bench");
+        let root = fixture.root();
+        let mut nested = root.clone();
+        for depth in 0..8 {
+            nested.push(format!("long-directory-{depth:02}-0123456789abcdef"));
+        }
+        fs::create_dir_all(&nested).unwrap();
+        let paths: Vec<_> = (0..count)
+            .map(|i| nested.join(format!("{:05}-测试.md", i * 7919 % count)))
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            fs::write(
+                path,
+                format!(
+                    "# Title {i}\n{} body",
+                    if i % 10 == 0 { "needle" } else { "ordinary" }
+                ),
+            )
+            .unwrap();
+        }
+        let a = fixture.cache().join("a");
+        let b = fixture.cache().join("b");
+        let aa = std::env::var_os("JWM_NOTES_METADATA_AA").is_some();
+        let run = |cache: &Path, baseline| {
+            PATH_METADATA_BASELINE.set(baseline);
+            let _phases = PhaseGuard::enable();
+            let start = Instant::now();
+            let snapshot = indexed_with_observed_layout(
+                &root,
+                None,
+                cache,
+                "needle",
+                Arc::new(AtomicBool::new(false)),
+                OBSERVED_ID_DDL,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            PATH_METADATA_BASELINE.set(false);
+            assert!(snapshot.index_error.is_none());
+            (snapshot, elapsed)
+        };
+        let (first, _) = run(&a, true);
+        let (second, _) = run(&b, aa);
+        assert_eq!(first.rows, second.rows);
+        assert_eq!(first.versions, second.versions);
+        for mode in ["warm", "sparse"] {
+            for trial in 0..6 {
+                if mode == "sparse" {
+                    for i in 0..8 {
+                        let index = trial * 16 + i;
+                        fs::write(
+                            &paths[index],
+                            format!("# Changed {trial}-{i}\nneedle replacement"),
+                        )
+                        .unwrap();
+                        fs::remove_file(&paths[trial * 16 + 8 + i]).unwrap();
+                        fs::write(nested.join(format!("new-{trial}-{i}.md")), "new needle")
+                            .unwrap();
+                    }
+                }
+                let ((a, ta), (b, tb)) = if trial % 2 == 0 {
+                    (run(&a, true), run(&b, aa))
+                } else {
+                    let right = run(&b, aa);
+                    (run(&a, true), right)
+                };
+                assert_eq!(a.rows, b.rows);
+                assert_eq!(a.versions, b.versions);
+                assert_eq!(a.metrics.observed, count);
+                assert_eq!(a.metrics.observed, b.metrics.observed);
+                assert_eq!(a.metrics.reused, b.metrics.reused);
+                assert_eq!(a.metrics.read_files, b.metrics.read_files);
+                assert_eq!(a.metrics.read_files, if mode == "warm" { 0 } else { 16 });
+                assert!(a.metrics.fts_used && b.metrics.fts_used);
+                let ap = a.metrics.phases.as_ref().unwrap();
+                let bp = b.metrics.phases.as_ref().unwrap();
+                println!(
+                    "DIRENTRY_PAIR {mode},{trial},{},{},{},{},{},{},{}",
+                    ta.as_secs_f64() * 1000.,
+                    tb.as_secs_f64() * 1000.,
+                    ap.reconcile.as_secs_f64() * 1000.,
+                    bp.reconcile.as_secs_f64() * 1000.,
+                    a.metrics.observed,
+                    a.metrics.read_files,
+                    a.rows.len()
+                );
+            }
         }
     }
 
