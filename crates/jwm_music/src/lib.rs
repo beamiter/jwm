@@ -875,12 +875,11 @@ impl Library {
         let staging = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let (mut summary, replaced) = {
+        let (mut summary, replaced, prepared_sparse) = {
             let mut scan = Scan {
                 prior_identity: staging
                     .prepare("SELECT track_id,identity FROM scan_prior WHERE path=?1")?,
-                confirm_prior: staging
-                    .prepare("INSERT INTO scan_confirmed(track_id) VALUES(?1)")?,
+                confirm_prior: ConfirmedPrior::new(&staging, original_tracks)?,
                 stage_changed: staging.prepare(
                     "INSERT INTO scan_seen(path,identity,title,artist,album,duration)
                          VALUES(?1,?2,?3,?4,?5,?6)",
@@ -898,7 +897,12 @@ impl Library {
                 scan.visit(directory, &root, 0, &mut pipeline)?;
                 pipeline.drain(&mut scan)
             })?;
-            (scan.summary, scan.replaced)
+            let prepared_sparse = scan.confirm_prior.finish(
+                &staging,
+                original_tracks.saturating_sub(scan.summary.unchanged + scan.replaced),
+                cancelled,
+            )?;
+            (scan.summary, scan.replaced, prepared_sparse)
         };
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
@@ -907,7 +911,8 @@ impl Library {
         // before taking the catalog writer. Do not retain original rowids:
         // an equivalent path/identity can acquire a different rowid.
         let covered = summary.unchanged + replaced;
-        let sparse_removals = stage_sparse_removals(&staging, original_tracks, covered)?;
+        let sparse_removals =
+            prepared_sparse || stage_sparse_removals(&staging, original_tracks, covered)?;
         if cancelled.load(Ordering::Relaxed) {
             return Err("Music scan cancelled".into());
         }
@@ -1344,9 +1349,141 @@ impl PendingProbe {
     }
 }
 
+// A dense, nontrivial prior rowid interval is an exact membership proof:
+// count == max - min + 1 and INTEGER PRIMARY KEY is unique. Record its
+// confirmations in a bounded bitset instead of touching a private SQLite
+// B-tree for every unchanged path. Only removal processing needs the
+// original SQL membership set; reconstruct it before either removal path.
+struct ConfirmedPrior<'db> {
+    insert: rusqlite::Statement<'db>,
+    dense: Option<(i64, usize, Vec<u64>)>,
+}
+
+impl<'db> ConfirmedPrior<'db> {
+    fn new(db: &'db Connection, count: usize) -> rusqlite::Result<Self> {
+        let insert = db.prepare("INSERT INTO scan_confirmed(track_id) VALUES(?1)")?;
+        let dense = if (4096..=MAX_ENTRIES).contains(&count) {
+            let (min, max): (Option<i64>, Option<i64>) = db.query_row(
+                "SELECT (SELECT min(track_id) FROM scan_prior),
+                        (SELECT max(track_id) FROM scan_prior)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            min.zip(max).and_then(|(min, max)| {
+                let span = max.checked_sub(min)?.checked_add(1)?;
+                if usize::try_from(span).ok()? != count {
+                    return None;
+                }
+                let len = count.div_ceil(64);
+                let mut bits = Vec::new();
+                bits.try_reserve_exact(len).ok()?;
+                bits.resize(len, 0);
+                Some((min, count, bits))
+            })
+        } else {
+            None
+        };
+        Ok(Self { insert, dense })
+    }
+
+    fn mark(&mut self, id: i64) -> rusqlite::Result<()> {
+        let Some((min, count, bits)) = &mut self.dense else {
+            self.insert.execute([id])?;
+            return Ok(());
+        };
+        let offset = id.checked_sub(*min).and_then(|n| usize::try_from(n).ok());
+        let Some(offset) = offset.filter(|n| *n < *count) else {
+            return Err(rusqlite::Error::InvalidQuery);
+        };
+        let mask = 1 << (offset % 64);
+        let slot = &mut bits[offset / 64];
+        if *slot & mask != 0 {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
+                Some("UNIQUE constraint failed: scan_confirmed.track_id".into()),
+            ));
+        }
+        *slot |= mask;
+        Ok(())
+    }
+
+    // True only when the existing sparse-removal path set is complete.
+    // For a dense interval every unset bit names one actual prior row,
+    // so a small omission set can be staged by primary key directly.
+    fn finish(&mut self, db: &Connection, missing: usize, cancelled: &AtomicBool) -> Result<bool> {
+        let Some((min, count, bits)) = &self.dense else {
+            return Ok(false);
+        };
+        if missing == 0 {
+            return Ok(false);
+        }
+        if (1..=256).contains(&missing) {
+            db.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS scan_removed(path TEXT PRIMARY KEY) WITHOUT ROWID;
+                 DELETE FROM scan_removed;",
+            )?;
+            let mut insert = db.prepare(
+                "INSERT INTO scan_removed SELECT path FROM scan_prior WHERE track_id=?1",
+            )?;
+            let mut staged = 0;
+            for offset in 0..*count {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err("Music scan cancelled".into());
+                }
+                if bits[offset / 64] & (1 << (offset % 64)) == 0 {
+                    staged += insert.execute([*min + offset as i64])?;
+                }
+            }
+            if staged == missing {
+                return Ok(true);
+            }
+            // Unexpected count: reconstruct the original membership set;
+            // the existing sparse admission will independently recompute it.
+        }
+        // Reconstruct in increasing primary-key order. A bounded multi-row
+        // statement reduces VM/reset overhead; if preparation is unavailable
+        // (for example a lower SQLite parameter limit), use the original
+        // one-row statement. The partial tail is also inserted one at a time.
+        const BATCH: usize = 256;
+        let sql = format!(
+            "INSERT INTO scan_confirmed(track_id) VALUES {}",
+            std::iter::repeat_n("(?)", BATCH)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut batch = db.prepare(&sql).ok();
+        let mut pending = Vec::with_capacity(BATCH);
+        for offset in 0..*count {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Music scan cancelled".into());
+            }
+            if bits[offset / 64] & (1 << (offset % 64)) == 0 {
+                continue;
+            }
+            let id = *min + offset as i64;
+            if let Some(batch) = &mut batch {
+                pending.push(id);
+                if pending.len() == BATCH {
+                    batch.execute(rusqlite::params_from_iter(&pending))?;
+                    pending.clear();
+                }
+            } else {
+                self.insert.execute([id])?;
+            }
+        }
+        for id in pending {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Music scan cancelled".into());
+            }
+            self.insert.execute([id])?;
+        }
+        Ok(false)
+    }
+}
+
 struct Scan<'db> {
     prior_identity: rusqlite::Statement<'db>,
-    confirm_prior: rusqlite::Statement<'db>,
+    confirm_prior: ConfirmedPrior<'db>,
     stage_changed: rusqlite::Statement<'db>,
     entry_limit: usize,
     device: u64,
@@ -1425,7 +1562,7 @@ impl Scan<'_> {
             if let Some((id, identity)) = &prior
                 && identity == &observed
             {
-                self.confirm_prior.execute([id])?;
+                self.confirm_prior.mark(*id)?;
                 self.summary.unchanged += 1;
                 continue;
             }
@@ -1450,7 +1587,7 @@ impl Scan<'_> {
             Ok(track) => {
                 // Keep changed/new rows in exact original visit order.
                 if let Some(id) = job.prior_id {
-                    self.confirm_prior.execute([id])?;
+                    self.confirm_prior.mark(id)?;
                 }
                 let path_text = job.path.to_str().ok_or("Music path must be UTF-8")?;
                 self.stage_changed.execute(params![
@@ -4925,3 +5062,307 @@ mod compact_seen_scan_tests {
 
 #[cfg(test)]
 mod adaptive_scan_tests;
+#[cfg(test)]
+mod confirmed_prior_tests {
+    use super::*;
+
+    fn fixture(count: usize, min: i64, stride: i64) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TEMP TABLE scan_prior(track_id INTEGER PRIMARY KEY,path TEXT NOT NULL,identity TEXT NOT NULL); CREATE TEMP TABLE scan_confirmed(track_id INTEGER PRIMARY KEY); CREATE TEMP TABLE scan_seen(path TEXT PRIMARY KEY,identity TEXT NOT NULL,title TEXT,artist TEXT,album TEXT,duration REAL); CREATE TEMP TABLE scan_keep_paths(path TEXT PRIMARY KEY) WITHOUT ROWID;").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO scan_prior VALUES(?1,?2,'identity')")
+                .unwrap();
+            for i in 0..count {
+                stmt.execute(params![
+                    min + i as i64 * stride,
+                    format!("/owned/folder/{i:09}.wav")
+                ])
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        db
+    }
+
+    fn stage(db: &Connection, count: usize, ids: &[i64], candidate: bool) -> (bool, f64) {
+        db.execute_batch("DELETE FROM scan_confirmed; DELETE FROM scan_keep_paths;")
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let tx = db.unchecked_transaction().unwrap();
+        let prepared = if candidate {
+            let mut seen = ConfirmedPrior::new(&tx, count).unwrap();
+            for &id in ids {
+                seen.mark(id).unwrap();
+            }
+            seen.finish(&tx, count - ids.len(), &stop).unwrap()
+        } else {
+            let mut insert = tx
+                .prepare("INSERT INTO scan_confirmed(track_id) VALUES(?1)")
+                .unwrap();
+            for &id in ids {
+                insert.execute([id]).unwrap();
+            }
+            false
+        };
+        let sparse = prepared || stage_sparse_removals(&tx, count, ids.len()).unwrap();
+        if !sparse && count != ids.len() {
+            materialize_confirmed_paths(&tx).unwrap();
+        }
+        tx.commit().unwrap();
+        (sparse, start.elapsed().as_secs_f64() * 1000.)
+    }
+
+    fn observed(db: &Connection, sparse: bool, missing: usize) -> Vec<String> {
+        if missing == 0 {
+            return Vec::new();
+        }
+        let source = if sparse {
+            "scan_removed"
+        } else {
+            "scan_keep_paths"
+        };
+        db.prepare(&format!("SELECT path FROM {source} ORDER BY path"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn dense_confirmations_match_original_membership_and_sparse_paths() {
+        for (min, stride) in [(-4090, 1), (i64::MAX - 4100, 1), (77, 2)] {
+            let count = 4101;
+            let db = fixture(count, min, stride);
+            for missing in [0, 1, 16, 256, 257, 2000, 4101] {
+                let ids = (missing..count)
+                    .rev()
+                    .map(|i| min + i as i64 * stride)
+                    .collect::<Vec<_>>();
+                let (sparse, _) = stage(&db, count, &ids, false);
+                let expected = observed(&db, sparse, missing);
+                let (actual, _) = stage(&db, count, &ids, true);
+                assert_eq!(actual, sparse);
+                assert_eq!(observed(&db, actual, missing), expected);
+                assert_eq!(
+                    expected.len(),
+                    if missing == 0 {
+                        0
+                    } else if sparse {
+                        missing
+                    } else {
+                        count - missing
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dense_confirmations_reject_duplicates_and_cancel_without_publication() {
+        let count = 4097;
+        for stride in [1, 2] {
+            let db = fixture(count, 0, stride);
+            let tx = db.unchecked_transaction().unwrap();
+            {
+                let mut seen = ConfirmedPrior::new(&tx, count).unwrap();
+                assert_eq!(seen.dense.is_some(), stride == 1);
+                seen.mark(64 * stride).unwrap();
+                let err = seen.mark(64 * stride).unwrap_err();
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::ConstraintViolation)
+                );
+                if stride == 1 {
+                    assert!(seen.mark(count as i64).is_err());
+                }
+                let cancel = AtomicBool::new(true);
+                if stride == 1 {
+                    assert_eq!(
+                        seen.finish(&tx, 16, &cancel).unwrap_err().to_string(),
+                        "Music scan cancelled"
+                    );
+                }
+            }
+            tx.rollback().unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM scan_confirmed", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "paired real SQLite TEMP staging benchmark"]
+    fn dense_confirmations_paired() {
+        let count = 100_000;
+        let db = fixture(count, 1, 1);
+        for order in ["sorted", "shuffled"] {
+            for missing in [0, 16, 256, 5000] {
+                let ids = (0..count)
+                    .map(|i| {
+                        if order == "shuffled" {
+                            i * 7919 % count
+                        } else {
+                            i
+                        }
+                    })
+                    .filter(|&i| i >= missing)
+                    .map(|i| i as i64 + 1)
+                    .collect::<Vec<_>>();
+                for trial in 0..12 {
+                    let candidate_first = trial % 2 != 0;
+                    let aa = trial >= 8;
+                    let (sp_a, a) = stage(&db, count, &ids, candidate_first && !aa);
+                    let first = observed(&db, sp_a, missing);
+                    let (sp_b, b) = stage(&db, count, &ids, !candidate_first && !aa);
+                    assert_eq!(sp_a, sp_b);
+                    assert_eq!(first, observed(&db, sp_b, missing));
+                    let (base, new) = if candidate_first && !aa {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
+                    println!("confirm_pair,{order},{missing},{trial},{aa},{base:.6},{new:.6}");
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod confirmed_full_scan_probe {
+    use super::*;
+    #[test]
+    #[ignore = "owned actual-file scan fixture; explicit external paired runner only"]
+    fn confirmed_full_scan() {
+        let fixture =
+            PathBuf::from(std::env::var_os("JWM_CONFIRM_FIXTURE").expect("owned fixture path"));
+        let root = fixture.join("music");
+        let db = fixture.join("catalog.db");
+        let n = 20_000usize;
+        let stop = AtomicBool::new(false);
+        let extract = |path: &Path, _: &std::fs::File, _: &AtomicBool| -> Result<Track> {
+            Ok(Track {
+                path: path.to_str().unwrap().into(),
+                title: path.file_stem().unwrap().to_str().unwrap().into(),
+                artist: "paired artist".into(),
+                album: "paired album".into(),
+                duration_seconds: Some(1.),
+            })
+        };
+        let path = |i| root.join(format!("tone-{i:05}.wav"));
+        let mode = std::env::var("JWM_CONFIRM_MODE").unwrap();
+        if mode == "seed" {
+            std::fs::create_dir(&root).unwrap();
+            for i in 0..n {
+                std::fs::write(path(i * 7919 % n), b"owned fixture").unwrap();
+            }
+            let mut lib = Library::open(&db).unwrap();
+            lib.add_root(&root).unwrap();
+            assert_eq!(
+                lib.scan_with_probe(&root, &stop, || Ok(()), extract)
+                    .unwrap()
+                    .indexed,
+                n
+            );
+            let id = lib.enqueue(&path(19999)).unwrap();
+            let source = lib.open_queued_session(Some(id)).unwrap();
+            assert!(
+                lib.save_queue_playback(&QueuePlayback {
+                    queue_id: id,
+                    session_epoch: source.session_epoch,
+                    position_us: 1400000,
+                    state: "Paused".into()
+                })
+                .unwrap()
+            );
+            lib.connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            return;
+        }
+        let missing = if mode == "warm" {
+            0
+        } else if mode == "sparse" {
+            16
+        } else {
+            500
+        };
+        let trial_db = fixture.join("trial.db");
+        assert!(!trial_db.exists());
+        std::fs::copy(&db, &trial_db).unwrap();
+        let mut lib = Library::open(&trial_db).unwrap();
+        let queue_before = serde_json::to_string(&lib.queue().unwrap()).unwrap();
+        let start = Instant::now();
+        let summary = lib
+            .scan_with_probe(
+                &root,
+                &stop,
+                || Ok(()),
+                |_, _, _| panic!("unexpected metadata probe"),
+            )
+            .unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(
+            (summary.unchanged, summary.indexed, summary.removed),
+            (n - missing, 0, missing)
+        );
+        assert_eq!(
+            serde_json::to_string(&lib.queue().unwrap()).unwrap(),
+            queue_before
+        );
+        let rows = lib
+            .connection
+            .prepare("SELECT path,identity,title,artist,album,duration FROM tracks ORDER BY path")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, f64>(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), n - missing);
+        for (i, row) in (missing..n).zip(rows) {
+            let p = path(i);
+            assert_eq!(
+                row,
+                (
+                    p.to_str().unwrap().into(),
+                    identity(&std::fs::symlink_metadata(&p).unwrap()),
+                    p.file_stem().unwrap().to_str().unwrap().into(),
+                    "paired artist".into(),
+                    "paired album".into(),
+                    1.
+                )
+            );
+        }
+        lib.connection
+            .execute(
+                "INSERT INTO search(search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+        let checkpoint: (i64, String) = lib
+            .connection
+            .query_row("SELECT position_us,state FROM queue_playback", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(checkpoint, (1400000, "Paused".into()));
+        println!("full_scan,{mode},{ms:.6}");
+        drop(lib);
+        std::fs::remove_file(trial_db).unwrap();
+    }
+}

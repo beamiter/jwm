@@ -1,0 +1,82 @@
+
+running 77 tests
+test adaptive_scan_tests::a_slow_first_probe_allows_refill_without_reordering_ids ... ok
+test adaptive_scan_tests::falling_budget_stops_refills_until_active_probes_drain ... ok
+test adaptive_scan_tests::large_roots_require_an_explicit_finite_entry_budget ... ok
+test adaptive_scan_tests::probe_io_failure_and_late_in_place_edit_cannot_publish_or_delete_queue ... ok
+test compact_seen_scan_tests::compact_seen_broad_removal_retries_and_keeps_changed_new_order ... ok
+test compact_seen_tests::compact_seen_markers_remain_private_and_recover_broad_path_set ... ok
+test compact_seen_tests::removal_admission_boundary_uses_exact_private_path_witnesses ... ok
+test confirmed_full_scan_probe::confirmed_full_scan ... ignored, owned actual-file scan fixture; explicit external paired runner only
+test confirmed_prior_tests::dense_confirmations_match_original_membership_and_sparse_paths ... ok
+test confirmed_prior_tests::dense_confirmations_paired ... ignored, paired real SQLite TEMP staging benchmark
+test confirmed_prior_tests::dense_confirmations_reject_duplicates_and_cancel_without_publication ... ok
+test initialization_tests::fresh_catalog_index_does_not_rebuild_populated_legacy_catalogs ... ok
+test initialization_tests::two_workers_can_initialize_the_same_fresh_wal_library ... ok
+test lyrics::tests::dense_sidecar_worker_rejects_over_budget_refresh_and_recovers ... ok
+test lyrics::tests::directory_replacement_and_nonregular_lyrics_are_refused ... ok
+test lyrics::tests::execute_only_parent_uses_name_authority_without_listing ... ok
+test lyrics::tests::fast_timestamp_matches_general_parser_and_bounds ... ok
+test lyrics::tests::malformed_and_expanding_inputs_have_explicit_budgets ... ok
+test lyrics::tests::pinned_media_and_sidecar_refuse_replacements_and_symlinks ... ok
+test lyrics::tests::simultaneous_lyrics_keep_stable_nonempty_order_and_exact_limits ... ok
+test lyrics::tests::timed_text_and_fixed_tag_buffer_keep_exact_parser_contract ... ok
+test lyrics::tests::timestamps_offset_duplicates_plain_and_bom_are_real_data ... ok
+test lyrics::tests::worker_tracks_latest_source_and_refreshes_without_indexing ... ok
+test prior_index_build::benchmark_prior_index_build ... ignored, paired production prior snapshot build with actual SQLite WAL; use owned empty directory
+test prior_index_build::bulk_prior_index_preserves_lookup_and_repairs_interrupted_private_index ... ok
+test prior_index_build::unordered_prior_real_rescan_keeps_queue_and_exact_removal ... ok
+test probe_budget::tests::cpu_memory_and_pressure_are_independent_caps ... ok
+test probe_budget::tests::live_admission_starts_bounded_and_always_yields_to_playback ... ok
+test probe_budget::tests::playback_preempts_cached_width_and_recovery_requires_fresh_samples ... ok
+test publication_comparison_probe::indexed_catalog_equality_preserves_conflict_detection ... ok
+test publication_comparison_probe::main_catalog_comparison ... ignored, 100K Music scan publication timing; run explicitly
+test publication_comparison_probe::rowid_proof_preserves_original_path_identity_equality ... ok
+test publication_comparison_probe::unchanged_scan_queue_latency ... ignored, 100K WAL queue latency during unchanged catalog validation; run explicitly
+test queue_tests::durable_order_cursor_duplicates_and_identity_scope_are_preserved ... ok
+test rowid_lock_pair::rowid_conflict_cpu_control ... ignored, thread CPU control from owned conflict fixture
+test rowid_lock_pair::rowid_conflict_pair ... ignored, 100K exact conflict validation under a witnessed WAL writer lock
+test rowid_lock_pair::rowid_lock_pair ... ignored, 100K track real WAL writer contention; run explicitly
+test scan_cancellation_flags_are_independent_and_expired_requests_are_pruned ... ok
+test scan_identity_pair::scan_identity_pair ... ignored, owned 30K file Music scan AB/AA; run explicitly
+test search_performance::cancelled_scan_writer_restores_budget_and_leaves_connection_reusable ... ok
+test search_performance::compare_indexed_root_fts ... ignored, paired indexed cascade vs bounded FTS rebuild on disposable WAL copies
+test search_performance::compare_queue_cascade_index ... ignored, paired actual catalog removal on disposable SQLite databases
+test search_performance::compare_ranked_search_paths ... ignored, paired search performance on a disposable 100,000-track SQLite fixture
+test search_performance::compare_scan_cancellation_latency ... ignored, paired cancellation latency from first SQLite track deletion
+test search_performance::compare_scan_delete_queue_writer ... ignored, paired scan publication and actual queue writer on disposable WAL databases
+test search_performance::compare_sparse_removal_queue_admission ... ignored, paired actual WAL queue admission during sparse publication, owned synthetic catalog
+test search_performance::compare_sparse_removal_writer_latency ... ignored, paired sparse deletion writer segment on 100K disposable SQLite catalog
+test search_performance::compare_superseded_query_latency ... ignored, paired supersession latency on a disposable 100,000-track SQLite fixture
+test search_performance::memo_keeps_exact_rank_path_order_and_never_reuses_an_old_catalog ... ok
+test search_performance::memo_rejects_large_entries_and_caps_retained_results ... ok
+test search_performance::near_empty_removal_keeps_wal_reader_and_rolls_back_trigger_on_abort ... ok
+test search_performance::queue_index_rejects_oversized_upgrade_and_rolls_back_with_delete ... ok
+test search_performance::root_removal_indexes_only_at_publication_and_preserves_other_queue ... ok
+test search_performance::scan_cancellation_interrupts_deletion_and_clears_hook ... ok
+test search_performance::scan_cancellation_rolls_back_new_tracks_and_reuses_connection ... ok
+test search_performance::scan_removal_upgrades_legacy_queue_index_and_keeps_live_other_track ... ok
+test search_performance::scan_sparse_removal_keeps_existing_queue_and_resolves_exact_catalog ... ok
+test search_performance::sparse_removal_resolves_live_ids_and_preserves_other_root_queue_and_fts ... ok
+test search_performance::superseded_vm_query_stops_and_next_generation_reuses_the_connection ... ok
+test tests::benchmark_scan_busy_cancellation ... ignored, paired cancellation during a held SQLite writer; run explicitly
+test tests::benchmark_scan_metadata_witnesses ... ignored, paired scan metadata witnesses; run explicitly with a private fixture directory
+test tests::bounded_parallel_cancel_and_replaced_path_preserve_catalog_and_queue ... ok
+test tests::bounded_parallel_probes_keep_visit_order_and_join_before_publication ... ok
+test tests::incremental_metadata_reopen_delete_scope_and_concurrent_read ... ok
+test tests::legacy_search_trigger_upgrades_only_with_a_real_changed_scan_publication ... ok
+test tests::metadata_witness_comparison_matches_persisted_identity ... ok
+test tests::no_change_add_remove_and_rejected_scan_preserve_the_other_queue ... ok
+test tests::parallel_actual_probe_cancellation_keeps_foreground_queue ... ignored, owned two-process ffprobe gate; run with isolated fixture PATH
+test tests::periodic_checkpoint_busy_refusal_does_not_erase_old_state_or_wait_budget ... ok
+test tests::reused_staging_statements_keep_each_nested_track_and_retry_independent ... ok
+test tests::scan_probes_without_blocking_queue_writes_and_publishes_only_at_end ... ok
+test tests::scan_temp_transaction_latency ... ignored, paired 100K TEMP staging latency; run explicitly
+test tests::scan_writer_cancel_timeout_and_success_restore_the_exact_busy_budget ... ok
+test tests::search_snapshot_rejects_same_visible_rows_after_identity_commit ... ok
+test tests::search_trigger_upgrade_is_transactional_and_keeps_payload_and_identity ... ok
+test tests::sqlite_busy_budget_round_trips_all_supported_timeout_boundaries ... ok
+test tests::unchanged_scan_validates_without_waiting_for_a_queue_writer ... ok
+
+test result: ok. 56 passed; 0 failed; 21 ignored; 0 measured; 0 filtered out; finished in 8.33s
+
