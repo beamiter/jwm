@@ -663,8 +663,39 @@ def touch_bulk_metadata(notebook):
             raise ProbeError("metadata-fixture-touch-not-witnessed")
 
 
-def broad_search_records(trace, offset, tagged=False, short=False, metadata=False, case_free=False, expected_matches=None):
+LONG_PATH_COUNT = 20000
+LONG_PATH_TOUCH = 8
+
+
+def add_long_path_fixture(notebook):
+    nested = notebook
+    for depth in range(8):
+        nested /= f"long-directory-{depth:02}-0123456789abcdef0123456789abcdef"
+    nested.mkdir(parents=True)
+    for index in range(LONG_PATH_COUNT - 2048):
+        path = nested / f"{index:05}-测试.md"
+        path.write_text(f"# Background {index}\nordinary body\n", encoding="utf8")
+        # Lower rank than every existing broad-query control.
+        os.utime(path, (1600000000-index, 1600000000-index))
+    return nested
+
+
+def touch_long_path_metadata(nested):
+    for index in range(LONG_PATH_TOUCH):
+        path = nested / f"{index:05}-测试.md"
+        before = path.stat()
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns+1000000))
+        after = path.stat()
+        if ((before.st_dev, before.st_ino, before.st_size) !=
+                (after.st_dev, after.st_ino, after.st_size)
+                or after.st_mtime_ns != before.st_mtime_ns+1000000):
+            raise ProbeError("long-path-touch-not-witnessed")
+
+
+def broad_search_records(trace, offset, tagged=False, short=False, metadata=False, case_free=False, expected_matches=None, long_paths=None):
     """Only completed warm full-index snapshots with the expected count qualify."""
+    observed = LONG_PATH_COUNT if long_paths else 2048
+    read_files = LONG_PATH_TOUCH if long_paths == "sparse" else METADATA_TOUCH_COUNT if metadata else 0
     with trace.open("rb") as stream:
         stream.seek(offset)
         lines = stream.read().splitlines()
@@ -672,9 +703,9 @@ def broad_search_records(trace, offset, tagged=False, short=False, metadata=Fals
         if not line.startswith(b"JWM_NOTES_SEARCH "):
             continue
         record = json.loads(line.removeprefix(b"JWM_NOTES_SEARCH "))
-        if (record.get("matches") == (expected_matches if expected_matches is not None else len(CASE_FREE_POSITIVES) if case_free else 2047) and record.get("observed") == 2048
-                and record.get("reused") == 2048 - (METADATA_TOUCH_COUNT if metadata else 0)
-                and record.get("read_files") == (METADATA_TOUCH_COUNT if metadata else 0)
+        if (record.get("matches") == (expected_matches if expected_matches is not None else len(CASE_FREE_POSITIVES) if case_free else 2047) and record.get("observed") == observed
+                and record.get("reused") == observed - read_files
+                and record.get("read_files") == read_files
                 and record.get("fts_used") is (not tagged and not short and not case_free) and "fallback" in record
                 and record["fallback"] is None):
             yield record
@@ -698,7 +729,7 @@ def single_letter_worker_ms(trace, offset, count, observed_ms):
     return worker
 
 
-def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False, tag_literal=False, tag_letter=False):
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False, tag_literal=False, tag_letter=False, long_paths=None, nested=None):
     """Warm-index clear-filter input to exact (actionable) viewport and open.
 
     Every sample checks the body-only filter first, then the reordered visible
@@ -999,16 +1030,19 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             send("key", "ctrl+f")
             require(lambda: tree(focused_search), "empty-list-filter-refocus-failed")
         require(lambda: tree(filtered), "empty-list-filter-changed-before-clear")
-        if metadata:
+        if metadata or long_paths:
             # Paste the full query in one real Ctrl+V event, rather than
             # letting intermediate prefixes consume edited metadata.
             set_clipboard(BROAD_FILTER_TERM)
             require(lambda: clipboard() == BROAD_FILTER_TERM.encode("ascii"),
                     "metadata-fixture-clipboard-not-ready", 3)
-            touch_bulk_metadata(notebook)
+            if metadata:
+                touch_bulk_metadata(notebook)
+            elif long_paths == "sparse":
+                touch_long_path_metadata(nested)
         trace_offset = trace.stat().st_size if broad else None
         started = time.monotonic_ns()
-        if metadata:
+        if metadata or long_paths:
             send("key", "ctrl+a", "ctrl+v")
         elif broad:
             send("key", "ctrl+a")
@@ -1031,7 +1065,13 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             time.sleep(.005)
         if settled is None or first is None:
             raise ProbeError("empty-list-final-actionable-ordered-rows-not-observed")
-        if broad and not broad_search_witness(trace, trace_offset, tagged=tagged, short=short, metadata=metadata, case_free=case_free):
+        record = None
+        if long_paths:
+            records = list(broad_search_records(trace, trace_offset, long_paths=long_paths))
+            if len(records) != 1:
+                raise ProbeError("long-path-unique-warm-index-not-witnessed")
+            record = records[0]
+        elif broad and not broad_search_witness(trace, trace_offset, tagged=tagged, short=short, metadata=metadata, case_free=case_free):
             raise ProbeError("broad-list-warm-full-index-count-not-witnessed")
         open_started = time.monotonic_ns()
         if not activate(settled[1]):
@@ -1048,6 +1088,11 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                 samples[-1]["verified_matches"] = len(CASE_FREE_POSITIVES) if case_free else 2047
                 if metadata:
                     samples[-1]["metadata_touched"] = METADATA_TOUCH_COUNT
+                if long_paths:
+                    samples[-1]["observed"] = record["observed"]
+                    samples[-1]["reused"] = record["reused"]
+                    samples[-1]["read_files"] = record["read_files"]
+                    samples[-1]["worker_ms"] = record["elapsed_ms"]
     # A same-byte, same-name replacement must not be opened through the old
     # row. Capture the actionable node first, then replace its original inode.
     stale = require(lambda: tree(lambda root: (
@@ -1169,7 +1214,7 @@ def conflict_controls(atspi, current, window, send, source):
 
 
 def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
-                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False, saturated=False, repeated=False, sparse_control=False, sparse_code=False, dense_code_control=False, folded_case=False, normalized_control=False):
+                 provisional_error=None, gap_error=None, empty_error=None, samples=None, broad=False, casefold=False, tagged=False, short=False, metadata=False, special_fold=False, ascii_prefix=False, case_free=False, code_dense=False, single_letter=False, tag_literal=False, tag_letter=False, saturated=False, repeated=False, sparse_control=False, sparse_code=False, dense_code_control=False, folded_case=False, normalized_control=False, long_paths=None):
     env = dict(os.environ)
     launched = []
     code_fixture = (folded_tags if folded_case or normalized_control
@@ -1211,6 +1256,13 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
             write_single_letter_fixture(n)
         elif empty_error is not None:
             write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free, code_dense=code_dense)
+        nested = add_long_path_fixture(n) if long_paths else None
+        nested_original = ({path.relative_to(n): path.read_bytes() for path in nested.glob("*.md")}
+                           if nested else {})
+        if nested and (len(nested_original) != LONG_PATH_COUNT-2048 or
+                       any(BROAD_FILTER_TERM.encode() in body or EMPTY_FILTER_TERM.encode() in body
+                           for body in nested_original.values())):
+            raise ProbeError("long-path-fixture-content")
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         if code_fixture:
             code_fixture.verify_fixture(sys.modules[__name__], original, code_control)
@@ -1351,12 +1403,14 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 elif saturated:
                     check = lambda *a: saturated_tags.check(sys.modules[__name__], *a, send, empty_error, n, samples, clipboard, trace, set_clipboard)
                 else:
-                    check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal, tag_letter=tag_letter)
+                    check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal, tag_letter=tag_letter, long_paths=long_paths, nested=nested)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
             if (keyboard or gap_error is not None or provisional_error is not None or empty_error is not None) and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
                 raise ProbeError("keyboard-navigation-modified-notebook")
+            if nested and {path.relative_to(n): path.read_bytes() for path in nested.glob("*.md")} != nested_original:
+                raise ProbeError("long-path-navigation-modified-notebook")
             return outcome
         finally:
             for child in reversed(launched):
@@ -1407,6 +1461,7 @@ def main():
     special.add_argument("--single-letter-broad", action="store_true")
     special.add_argument("--special-fold-broad", action="store_true")
     special.add_argument("--metadata-broad", action="store_true")
+    special.add_argument("--observed-id-broad", choices=("warm", "sparse"))
     special.add_argument("--case-free-broad", action="store_true")
     special.add_argument("--tag-literal-broad", action="store_true")
     special.add_argument("--tag-letter-broad", action="store_true")
@@ -1438,7 +1493,7 @@ def main():
         args.error("--notes and --expect are required")
     if (opt.expect in ("empty-filter", "broad-filter")) != (opt.benchmark_label is not None):
         args.error("filter benchmark requires an explicit baseline/candidate label")
-    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad or opt.single_letter_broad or opt.tag_literal_broad or opt.tag_letter_broad or receipt_fixture) and opt.expect != "broad-filter":
+    if (opt.casefold_broad or opt.tagged_broad or opt.short_broad or opt.special_fold_broad or opt.metadata_broad or opt.case_free_broad or opt.single_letter_broad or opt.tag_literal_broad or opt.tag_letter_broad or opt.observed_id_broad or receipt_fixture) and opt.expect != "broad-filter":
         args.error("special fixture requires broad-filter")
     import gi
     gi.require_version("Atspi", "2.0")
@@ -1468,7 +1523,7 @@ def main():
                                gap_error=GLib.Error if opt.expect == "clipped-gap" else None,
                                empty_error=GLib.Error if opt.expect in ("empty-filter", "broad-filter") else None,
                                samples=samples, broad=opt.expect == "broad-filter",
-                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad or opt.tag_letter_broad, tag_letter=opt.tag_letter_broad, saturated=opt.saturated_tags, repeated=opt.repeated_tags, sparse_control=opt.sparse_tags_control, sparse_code=opt.sparse_code_tags, dense_code_control=opt.dense_code_control, folded_case=opt.folded_tags, normalized_control=opt.normalized_tags_control)
+                               casefold=opt.casefold_broad, tagged=opt.tagged_broad, short=opt.short_broad or opt.special_fold_broad, metadata=opt.metadata_broad, special_fold=opt.special_fold_broad, ascii_prefix=opt.ascii_prefix, case_free=opt.case_free_broad, code_dense=opt.code_dense, single_letter=opt.single_letter_broad, tag_literal=opt.tag_literal_broad or opt.tag_letter_broad, tag_letter=opt.tag_letter_broad, saturated=opt.saturated_tags, repeated=opt.repeated_tags, sparse_control=opt.sparse_tags_control, sparse_code=opt.sparse_code_tags, dense_code_control=opt.dense_code_control, folded_case=opt.folded_tags, normalized_control=opt.normalized_tags_control, long_paths=opt.observed_id_broad)
     except (ProbeError, GLib.Error, OSError, AttributeError, TypeError,
             subprocess.SubprocessError) as exc:
         print(json.dumps(failure_payload(exc)))
@@ -1514,6 +1569,9 @@ def main():
                 result.update(code_dense_fixture=True, code_dense_rows=CODE_DENSE_ROWS)
         if opt.metadata_broad:
             result.update(metadata_fixture=True, metadata_touched=METADATA_TOUCH_COUNT)
+    if opt.observed_id_broad:
+        result.update(notes=LONG_PATH_COUNT, long_paths=opt.observed_id_broad,
+                      long_path_metadata_touched=LONG_PATH_TOUCH if opt.observed_id_broad == "sparse" else 0)
     print(json.dumps(result))
     expected = {
         "baseline": "notes-no-atspi-application-for-pid",
