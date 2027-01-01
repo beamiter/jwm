@@ -647,7 +647,8 @@
         anchor = list.find(p => p.id === anchors.get(app))?.id ?? list[0]?.id;
         picker.replaceChildren(...list.map(p => {
           const note = notes.get(paneKey(id, p))?.text;
-          const name = [paneName(p), note, paneLabel(id, p), "PID " + p.pid].filter(Boolean).join(" · ");
+          // Keep the window identity ahead of any long label or note.
+          const name = [paneName(p), "PID " + p.pid, note, paneLabel(id, p)].filter(Boolean).join(" · ");
           return new Option(name, p.id, false, p.id === anchor);
         }));
       }
@@ -674,6 +675,7 @@
         return;
       }
       for (const node of panel.querySelectorAll("button, select")) node.disabled = true;
+      panel.dataset.submitted = "true";
       hint.textContent = "正在等待电脑确认。关闭面板将留在原处。";
       submit.textContent = "正在新建…";
       const job = owner.openJob = {origin, id, app, pane, start, submit, hint,
@@ -2539,7 +2541,12 @@
         // Recheck the generation before showing its note in a new view.
         const note = (!t.frame || t.frame.generation !== f.generation) && notes.get(paneKey(t.machine, t.pane));
         if (note && note.generation !== f.generation) forgetNotes(t);
-        if (t.frame && t.frame.generation !== f.generation && sheet.open) closeSheet();
+        // Parking the source tab can republish its frame before the
+        // new tab appears. A submitted sheet only waits for an exact
+        // receipt or shows its result. Keep it until the user dismisses
+        // it, but still retire unsubmitted forms and input controls.
+        if (t.frame && t.frame.generation !== f.generation && sheet.open &&
+            !sheet.querySelector(".open-panel[data-submitted]")) closeSheet();
         if (t.armed && (f.generation !== t.frame?.generation || !f.writable)) {
           disarm();
           toast("终端状态已改变，输入已锁定");

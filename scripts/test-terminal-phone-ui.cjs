@@ -299,16 +299,33 @@ async function nativeTabs(page, fixture) {
   assert.equal(await page.inputValue("#open-source"), panes[4].id);
   await page.tap('.open-apps [value="frost"]');
   assert.equal(await page.inputValue("#open-source"), alt.id);
+  assert.match(await page.textContent("#open-source option:checked"), /^Frost #1 · PID 7820 · /);
   await page.tap('.open-profiles [value="agy"]');
   await shot(page, "open-tab");
-  for (const [width, height] of [[320,568], [667,320], [852,393], [393,852]]) {
+  const cdp = await page.context().newCDPSession(page);
+  for (const [width, height, scale, side = 0] of [
+    [320,568,1], [667,320,1], [852,393,1], [568,320,1,44],
+    [667,320,2], [320,568,2], [393,852,2], [393,852,1],
+  ]) {
     await page.setViewportSize({width,height});
-    await page.waitForFunction(w => visualViewport.width === w, width);
-    assert(await page.locator("#sheet").evaluate(n => n.scrollWidth <= n.clientWidth + 1));
-    assert(await page.locator(".open-panel button").evaluateAll(nodes =>
-      nodes.every(n => n.clientWidth >= 42 && n.clientHeight >= 42)));
-    if (width !== 393) await shot(page, "open-tab-" + width);
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", {insets:{left:side,right:side}});
+    await cdp.send("Emulation.setPageScaleFactor", {pageScaleFactor:scale});
+    await page.waitForFunction(({width, height, scale, side}) => {
+      const style = document.getElementById("sheet").style;
+      return innerWidth === width && innerHeight === height && Math.abs(visualViewport.scale - scale) < .02 &&
+        parseInt(getComputedStyle(document.documentElement).getPropertyValue("--left")) === side &&
+        parseInt(style.getPropertyValue("--vw")) === Math.floor(visualViewport.width) &&
+        parseInt(style.getPropertyValue("--vh")) === Math.floor(visualViewport.height);
+    }, {width, height, scale, side});
+    const size = width + "x" + height + " at " + scale;
+    assert(await page.locator("#sheet").evaluate(n => n.scrollWidth <= n.clientWidth + 1), size);
+    const small = await page.locator(".open-panel button").evaluateAll(nodes =>
+      nodes.filter(n => n.clientWidth < 42 || n.clientHeight < 42 || n.scrollWidth > n.clientWidth + 1)
+        .map(n => [n.textContent, n.clientWidth, n.clientHeight, n.scrollWidth]));
+    assert.deepEqual(small, [], size + " " + JSON.stringify(small));
+    if (width !== 393 && scale === 1) await shot(page, "open-tab-" + width);
   }
+  await cdp.detach();
   fixture.receipt = {status:"opened",pane:created.id};
   const go = fixture.arrival("open");
   await page.tap("#open-confirm");
@@ -384,6 +401,63 @@ async function noRetarget(page, fixture) {
   assert.equal(fixture.opens.length, 1);
   assert.equal(fixture.writes.length, 0);
   console.log("ok  old hosts, stale targets, closing a pending request cancels only the switch");
+}
+
+async function backgroundTabReceipt(page, fixture) {
+  // Aether may republish the original pane when parking a tab. That
+  // frame can arrive before the open receipt, or just after a lost one.
+  const source = panes[3], created = {...source, id:"d".repeat(32), number:2};
+  fixture.panes = [source];
+  fixture.workspace = {windows:["aether"], tabs:[source.id]};
+  await connect(page, fixture);
+  await open(page);
+  async function republish() {
+    const marker = "parked " + ++fixture.generation;
+    fixture.rows = [[[marker, -1, -1, 0]]];
+    fixture.revision++;
+    await page.waitForFunction(text => document.querySelector("#rows").textContent.includes(text), marker);
+  }
+
+  // An unsubmitted form is tied to the old pane, so dismiss it.
+  await page.tap("#new-pane");
+  await republish();
+  assert(!await page.isVisible("#sheet"));
+  assert.equal(fixture.opens.length, 0);
+
+  // The result is informational. A new frame must not hide a warning
+  // or make a second submission possible.
+  fixture.receipt = {status:"unconfirmed"};
+  await page.tap("#new-pane");
+  await page.tap("#open-confirm:enabled");
+  await page.waitForSelector(".open-result");
+  await republish();
+  assert(await page.isVisible(".open-result"));
+  assert.match(await page.innerText(".open-result"), /未确认.*避免重复/);
+  assert.equal(await page.locator(".open-panel button:enabled").count(), 1);
+  await page.tap(".open-panel button.primary");
+
+  let release;
+  fixture.holdOpen = new Promise(done => { release = done; });
+  fixture.receipt = {status:"opened",pane:created.id};
+  await page.tap("#new-pane");
+  await page.tap('.open-profiles [value="agy"]');
+  const pending = fixture.arrival("open");
+  await page.tap("#open-confirm:enabled");
+  await pending;
+  try {
+    await republish();
+    assert(await page.isVisible(".open-panel"));
+    assert.equal(await page.locator(".open-panel button:enabled, .open-panel select:enabled").count(), 0);
+    fixture.panes.push(created);
+    fixture.catalog++;
+  } finally { release(); }
+  await page.waitForFunction(() => document.getElementById("pane-title").textContent === "Aether #2");
+  await page.waitForSelector('#live[data-state="ok"]');
+  assert.equal(fixture.reads.at(-1).pane, created.id);
+  assert(await page.isVisible("#arm"));
+  assert.equal(fixture.opens.length, 2);
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  retain submitted tab receipts and warnings across source frame changes");
 }
 
 async function startupRecovery(page, fixture) {
@@ -3213,6 +3287,7 @@ async function run() {
   try {
     await new Fixture("/terminal", true).run(browser, openFromEmpty);
     await new Fixture("/terminal", true).run(browser, nativeTabs);
+    await new Fixture("/terminal", true).run(browser, backgroundTabReceipt);
     await new Fixture("", false).run(browser, noRetarget);
     await new Fixture("", false).run(browser, startupRecovery);
     await new Fixture("/terminal", true).run(browser, startupRecovery);
