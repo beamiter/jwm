@@ -1,5 +1,6 @@
 """Isolated AT-SPI probe for Notes, with generated test notes only."""
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -680,8 +681,8 @@ def add_long_path_fixture(notebook):
     return nested
 
 
-def touch_long_path_metadata(nested):
-    for index in range(LONG_PATH_TOUCH):
+def touch_long_path_metadata(nested, count=LONG_PATH_TOUCH):
+    for index in range(count):
         path = nested / f"{index:05}-测试.md"
         before = path.stat()
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns+1000000))
@@ -692,10 +693,45 @@ def touch_long_path_metadata(nested):
             raise ProbeError("long-path-touch-not-witnessed")
 
 
+DEEP_MATCH_NAMES = ("z.txt", "bulk-0000.txt")
+
+
+def long_path_snapshot(notebook, nested):
+    return {path.relative_to(notebook): path.read_bytes()
+            for path in nested.iterdir() if path.suffix in {".txt", ".md"}}
+
+
+def move_deep_matches(notebook, nested):
+    for name in DEEP_MATCH_NAMES:
+        source, target = notebook / name, nested / name
+        source.rename(target)
+
+
+def change_deep_target(notebook, nested, expected, cycle):
+    # The current editor is the independent initial note. Modify the
+    # selected source, not its copy, and leave its rank within the fixture.
+    target = nested / DEEP_MATCH_NAMES[0]
+    rel = target.relative_to(notebook)
+    before = target.stat()
+    original = expected[rel]
+    if target.read_bytes() != original:
+        raise ProbeError("deep-target-changed-before-controlled-write")
+    payload = original + f"\nDeep target revision {cycle}\n".encode()
+    target.write_bytes(payload)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns + 1000000))
+    after = target.stat()
+    if ((after.st_dev, after.st_ino) != (before.st_dev, before.st_ino)
+            or after.st_size != len(payload) or target.read_bytes() != payload
+            or after.st_mtime_ns != before.st_mtime_ns + 1000000):
+        raise ProbeError("deep-target-write-not-witnessed")
+    expected[rel] = payload
+    touch_long_path_metadata(nested, LONG_PATH_TOUCH-1)
+
+
 def broad_search_records(trace, offset, tagged=False, short=False, metadata=False, case_free=False, expected_matches=None, long_paths=None):
     """Only completed warm full-index snapshots with the expected count qualify."""
     observed = LONG_PATH_COUNT if long_paths else 2048
-    read_files = LONG_PATH_TOUCH if long_paths == "sparse" else METADATA_TOUCH_COUNT if metadata else 0
+    read_files = LONG_PATH_TOUCH if long_paths in ("sparse", "deep") else METADATA_TOUCH_COUNT if metadata else 0
     with trace.open("rb") as stream:
         stream.seek(offset)
         lines = stream.read().splitlines()
@@ -729,7 +765,7 @@ def single_letter_worker_ms(trace, offset, count, observed_ms):
     return worker
 
 
-def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False, tag_literal=False, tag_letter=False, long_paths=None, nested=None):
+def empty_filter_benchmark(atspi, current, window, send, transport_error, notebook, samples, clipboard, broad=False, trace=None, tagged=False, short=False, metadata=False, set_clipboard=None, special_fold=False, case_free=False, single_letter=False, tag_literal=False, tag_letter=False, long_paths=None, nested=None, nested_expected=None):
     """Warm-index clear-filter input to exact (actionable) viewport and open.
 
     Every sample checks the body-only filter first, then the reordered visible
@@ -1040,6 +1076,8 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                 touch_bulk_metadata(notebook)
             elif long_paths == "sparse":
                 touch_long_path_metadata(nested)
+            elif long_paths == "deep":
+                change_deep_target(notebook, nested, nested_expected, index)
         trace_offset = trace.stat().st_size if broad else None
         started = time.monotonic_ns()
         if metadata or long_paths:
@@ -1078,7 +1116,7 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
             raise ProbeError("empty-list-target-action-rejected")
         require(lambda: editor_matches(TARGET), "empty-list-target-not-open")
         opened = time.monotonic_ns()
-        verify_editor_bytes(notebook/"z.txt")
+        verify_editor_bytes((nested if long_paths == "deep" else notebook)/"z.txt")
         if index:
             prefix = "broad" if broad else "clear"
             samples.append({f"{prefix}_to_first_actionable_ms":(first-started)/1e6,
@@ -1093,12 +1131,17 @@ def empty_filter_benchmark(atspi, current, window, send, transport_error, notebo
                     samples[-1]["reused"] = record["reused"]
                     samples[-1]["read_files"] = record["read_files"]
                     samples[-1]["worker_ms"] = record["elapsed_ms"]
+                    if long_paths == "deep":
+                        samples[-1]["opened_source_sha256"] = hashlib.sha256(
+                            nested_expected[(nested / "z.txt").relative_to(notebook)]
+                        ).hexdigest()
     # A same-byte, same-name replacement must not be opened through the old
     # row. Capture the actionable node first, then replace its original inode.
+    stale_title = EMPTY_BULK_FIRST if long_paths == "deep" else INITIAL
     stale = require(lambda: tree(lambda root: (
-        node if actionable(node := named(root, INITIAL, buttons, fresh=True)) else None
+        node if actionable(node := named(root, stale_title, buttons, fresh=True)) else None
     )), "empty-list-stale-control-not-observed")
-    source = notebook / "a.txt"
+    source = nested / DEEP_MATCH_NAMES[1] if long_paths == "deep" else notebook / "a.txt"
     old = notebook.parent.parent / "held-original-a.txt"
     original = source.read_bytes()
     source.rename(old)
@@ -1257,12 +1300,19 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
         elif empty_error is not None:
             write_long_notes_fixture(n, broad=broad, casefold=casefold, tagged=tagged, short=short, special_fold=special_fold, ascii_prefix=ascii_prefix, case_free=case_free, code_dense=code_dense)
         nested = add_long_path_fixture(n) if long_paths else None
-        nested_original = ({path.relative_to(n): path.read_bytes() for path in nested.glob("*.md")}
-                           if nested else {})
+        nested_original = long_path_snapshot(n, nested) if nested else {}
         if nested and (len(nested_original) != LONG_PATH_COUNT-2048 or
                        any(BROAD_FILTER_TERM.encode() in body or EMPTY_FILTER_TERM.encode() in body
                            for body in nested_original.values())):
             raise ProbeError("long-path-fixture-content")
+        if long_paths == "deep":
+            move_deep_matches(n, nested)
+            nested_original = long_path_snapshot(n, nested)
+            positives = {path.name for path, body in nested_original.items()
+                         if BROAD_FILTER_TERM.encode() in body}
+            if (len(nested_original) != LONG_PATH_COUNT-2046 or positives != set(DEEP_MATCH_NAMES)
+                    or any((n / name).exists() for name in DEEP_MATCH_NAMES)):
+                raise ProbeError("deep-match-fixture-not-witnessed")
         original = {path.name: path.read_bytes() for path in n.glob("*.txt")}
         if code_fixture:
             code_fixture.verify_fixture(sys.modules[__name__], original, code_control)
@@ -1403,13 +1453,13 @@ def run_isolated(notes_path, atspi, set_reader, keyboard=False, conflict=False,
                 elif saturated:
                     check = lambda *a: saturated_tags.check(sys.modules[__name__], *a, send, empty_error, n, samples, clipboard, trace, set_clipboard)
                 else:
-                    check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal, tag_letter=tag_letter, long_paths=long_paths, nested=nested)
+                    check = lambda *a: empty_filter_benchmark(*a, send, empty_error, n, samples, clipboard, broad=broad, trace=trace, tagged=tagged, short=short, metadata=metadata, set_clipboard=set_clipboard, special_fold=special_fold, case_free=case_free, single_letter=single_letter, tag_literal=tag_literal, tag_letter=tag_letter, long_paths=long_paths, nested=nested, nested_expected=nested_original)
             outcome = evaluate(atspi, control.pid, notes.pid, receipt, window, 7,
                                enable_reader=lambda: set_reader(True), keyboard=check,
                                initial_title=initial_title)
             if (keyboard or gap_error is not None or provisional_error is not None or empty_error is not None) and {path.name: path.read_bytes() for path in n.glob("*.txt")} != original:
                 raise ProbeError("keyboard-navigation-modified-notebook")
-            if nested and {path.relative_to(n): path.read_bytes() for path in nested.glob("*.md")} != nested_original:
+            if nested and long_path_snapshot(n, nested) != nested_original:
                 raise ProbeError("long-path-navigation-modified-notebook")
             return outcome
         finally:
@@ -1461,7 +1511,7 @@ def main():
     special.add_argument("--single-letter-broad", action="store_true")
     special.add_argument("--special-fold-broad", action="store_true")
     special.add_argument("--metadata-broad", action="store_true")
-    special.add_argument("--observed-id-broad", choices=("warm", "sparse"))
+    special.add_argument("--observed-id-broad", choices=("warm", "sparse", "deep"))
     special.add_argument("--case-free-broad", action="store_true")
     special.add_argument("--tag-literal-broad", action="store_true")
     special.add_argument("--tag-letter-broad", action="store_true")
@@ -1571,7 +1621,10 @@ def main():
             result.update(metadata_fixture=True, metadata_touched=METADATA_TOUCH_COUNT)
     if opt.observed_id_broad:
         result.update(notes=LONG_PATH_COUNT, long_paths=opt.observed_id_broad,
-                      long_path_metadata_touched=LONG_PATH_TOUCH if opt.observed_id_broad == "sparse" else 0)
+                      long_path_metadata_touched=(LONG_PATH_TOUCH if opt.observed_id_broad == "sparse"
+                                                  else LONG_PATH_TOUCH-1 if opt.observed_id_broad == "deep" else 0))
+        if opt.observed_id_broad == "deep" and outcome == "notes-broad-filter-actionable-order-and-replacement-observed":
+            result.update(deep_matching_source_versions=4, deep_stale_replacement_rejected=True)
     print(json.dumps(result))
     expected = {
         "baseline": "notes-no-atspi-application-for-pid",
