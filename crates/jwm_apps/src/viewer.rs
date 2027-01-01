@@ -1543,8 +1543,8 @@ impl Viewer {
         }
     }
 }
-pub(crate) fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage {
-    for p in decoded.pixels.as_chunks_mut::<4>().0 {
+fn premultiply_cairo_scalar(bytes: &mut [u8]) {
+    for p in bytes.as_chunks_mut::<4>().0 {
         if p[3] == 255 {
             #[cfg(target_endian = "little")]
             p.swap(0, 2);
@@ -1559,6 +1559,63 @@ pub(crate) fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage
             | (u32::from(p[2]) * a / 255);
         p.copy_from_slice(&value.to_ne_bytes());
     }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn premultiply_cairo_sse2(bytes: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let (blocks, tail) = bytes.as_chunks_mut::<16>();
+    // SAFETY: the compile-time target guarantees SSE2. Each iteration uses a complete
+    // 16-byte block and unaligned loads/stores; no references escape.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let ones = _mm_set1_epi16(1);
+        let amask = _mm_set_epi16(-1, 0, 0, 0, -1, 0, 0, 0);
+        let rgbmask = _mm_xor_si128(amask, _mm_set1_epi16(-1));
+        for block in blocks {
+            let raw = _mm_loadu_si128(block.as_ptr().cast());
+            // Opaque blocks only need an endian-local red/blue exchange.
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(raw, _mm_set1_epi8(-1))) & 0x8888 == 0x8888 {
+                let ag = _mm_and_si128(raw, _mm_set1_epi32(0xff00ff00u32 as i32));
+                let red = _mm_slli_epi32::<16>(_mm_and_si128(raw, _mm_set1_epi32(0x000000ff)));
+                let blue = _mm_srli_epi32::<16>(_mm_and_si128(raw, _mm_set1_epi32(0x00ff0000)));
+                _mm_storeu_si128(
+                    block.as_mut_ptr().cast(),
+                    _mm_or_si128(ag, _mm_or_si128(red, blue)),
+                );
+                continue;
+            }
+            let lo = _mm_unpacklo_epi8(raw, zero);
+            let hi = _mm_unpackhi_epi8(raw, zero);
+            // Each 16-bit product is at most 65025. Adding 1 and its
+            // high byte cannot overflow; the final shift is exact floor(x/255).
+            // Preserve alpha rather than multiplying it by itself.
+            let transform = |p: __m128i| {
+                let a = _mm_shufflehi_epi16::<255>(_mm_shufflelo_epi16::<255>(p));
+                let x = _mm_mullo_epi16(p, a);
+                let q = _mm_srli_epi16::<8>(_mm_add_epi16(
+                    _mm_add_epi16(x, ones),
+                    _mm_srli_epi16::<8>(x),
+                ));
+                let q = _mm_or_si128(_mm_and_si128(q, rgbmask), _mm_and_si128(p, amask));
+                // [R,G,B,A] -> [B,G,R,A]
+                _mm_shufflehi_epi16::<198>(_mm_shufflelo_epi16::<198>(q))
+            };
+            let out = _mm_packus_epi16(transform(lo), transform(hi));
+            _mm_storeu_si128(block.as_mut_ptr().cast(), out);
+        }
+    }
+    premultiply_cairo_scalar(tail);
+}
+fn premultiply_cairo(bytes: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    premultiply_cairo_sse2(bytes);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    premultiply_cairo_scalar(bytes);
+}
+
+pub(crate) fn prepare_surface_pixels(mut decoded: DecodedImage) -> PreparedImage {
+    premultiply_cairo(&mut decoded.pixels);
     decoded.into()
 }
 
@@ -1590,6 +1647,63 @@ impl Drop for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cairo_premultiply_matches_all_alpha_channel_pairs_and_unaligned_tails() {
+        let mut input = Vec::with_capacity(4 * 65536);
+        for a in 0..=255u8 {
+            for v in 0..=255u8 {
+                input.extend_from_slice(&[v, v.wrapping_add(37), v.wrapping_sub(97), a]);
+            }
+        }
+        let mut expected = input.clone();
+        super::premultiply_cairo_scalar(&mut expected);
+        let allocation = input.as_ptr();
+        super::premultiply_cairo(&mut input);
+        assert_eq!(input, expected);
+        assert_eq!(input.as_ptr(), allocation);
+
+        for alpha_mask in 0..16 {
+            let mut block = [255u8; 16];
+            for (i, pixel) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *pixel = [
+                    255,
+                    23 + i as u8,
+                    199,
+                    if alpha_mask & (1 << i) != 0 { 255 } else { 113 },
+                ];
+            }
+            let mut expected = block;
+            super::premultiply_cairo_scalar(&mut expected);
+            super::premultiply_cairo(&mut block);
+            assert_eq!(block, expected, "opaque mask={alpha_mask}");
+        }
+
+        // Include opaque blocks, mixed blocks, every sub-vector length,
+        // unaligned addresses and trailing bytes outside a whole pixel.
+        for offset in 0..16 {
+            for length in 0..=79 {
+                let mut data = vec![0xa5; offset + length + 16];
+                for (i, pixel) in data[offset..offset + length]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *pixel = [
+                        i as u8,
+                        127,
+                        255 - i as u8,
+                        if i % 5 == 0 { 19 } else { 255 },
+                    ];
+                }
+                let mut expected = data.clone();
+                super::premultiply_cairo_scalar(&mut expected[offset..offset + length]);
+                super::premultiply_cairo(&mut data[offset..offset + length]);
+                assert_eq!(data, expected, "offset={offset} length={length}");
+            }
+        }
+    }
 
     #[test]
     fn image_completion_resolves_the_live_owner_after_publication() {
