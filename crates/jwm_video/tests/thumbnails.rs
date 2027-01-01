@@ -419,12 +419,33 @@ fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
         pairs.push([a.1, b.1]);
         fresh.shutdown();
     }
+    // An immediate exact revisit still goes through the same bounded
+    // validation child, never the decoder path. An unremembered target
+    // has no early request/packet and retains the UI's cold deadline.
+    let before = read_modes().lines().count();
+    assert!(!cached.request_cached(&engine, 2.125).unwrap());
+    assert_eq!(read_modes().lines().count(), before);
+    assert!(cached.request_cached(&engine, 3.).unwrap());
+    assert_eq!(cached_rx.recv(&mut [0u8]).unwrap(), 1);
+    let early = cached.poll(&engine).expect("cached-only frame").unwrap();
+    assert_eq!(
+        early.actual_seconds.to_bits(),
+        three.actual_seconds.to_bits()
+    );
+    assert_eq!(early.rgba.as_ref(), three.rgba.as_ref());
+    assert_eq!(
+        read_modes().lines().skip(before).collect::<Vec<_>>(),
+        ["--thumbnail-validate"]
+    );
+    assert!(engine.is_paused());
+    assert!((engine.position() - position).abs() < 0.05);
     // Distinct exact timestamps do not alias; the 8-frame cap evicts
     // the earlier tiles. Every displayed hit still goes through validation.
     for i in 0..8 {
         let seconds = 0.125 + i as f64 * 0.25;
         fetch(&cached, &cached_rx, seconds, "--thumbnail-worker");
     }
+    assert!(!cached.request_cached(&engine, 3.).unwrap());
     fetch(&cached, &cached_rx, 3., "--thumbnail-worker");
     fetch(&cached, &cached_rx, 3., "--thumbnail-validate");
 
@@ -432,7 +453,7 @@ fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
     movie(&replacement, "lime");
     std::fs::rename(&replacement, &path).unwrap();
     let before = read_modes().lines().count();
-    cached.request(&engine, 3.).unwrap();
+    assert!(cached.request_cached(&engine, 3.).unwrap());
     assert_eq!(cached_rx.recv(&mut [0u8]).unwrap(), 1);
     assert!(cached.poll(&engine).unwrap().is_err());
     let observed = read_modes();
@@ -443,6 +464,7 @@ fn exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes() {
     cached.shutdown();
     engine.shutdown().unwrap();
     drop(engine);
+    println!("THUMBNAIL_EARLY_CACHE exact=1 miss=1 eviction=1 replaced=1");
     println!("THUMBNAIL_CACHE pairs=14 exact_pixels=14 validation_hits=14 raw_ms={pairs:?}");
     std::fs::remove_dir_all(root).unwrap();
 }

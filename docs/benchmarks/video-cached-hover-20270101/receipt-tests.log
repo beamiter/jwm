@@ -1,0 +1,8 @@
+test_distinct_matched_exact_receipts (test_summarize_validation_revisit.RevisitSummaryTests.test_distinct_matched_exact_receipts) ... ok
+test_mismatched_sources_buckets_or_order_rejected (test_summarize_validation_revisit.RevisitSummaryTests.test_mismatched_sources_buckets_or_order_rejected) ... ok
+test_no_missing_wrong_or_duplicate_gates (test_summarize_validation_revisit.RevisitSummaryTests.test_no_missing_wrong_or_duplicate_gates) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.007s
+
+OK

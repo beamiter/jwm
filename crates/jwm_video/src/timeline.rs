@@ -207,7 +207,8 @@ impl Timeline {
     }
 
     fn sync_target(self: &Rc<Self>, scale: &gtk::Scale, next: Option<PreviewTarget>) {
-        if self.target.replace(next) == next {
+        let previous = self.target.replace(next);
+        if previous == next {
             return;
         }
         self.deadline.cancel();
@@ -217,7 +218,16 @@ impl Timeline {
         self.moved.set(Instant::now());
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
         self.label.set_text("Preview…");
-        if next.is_some() {
+        if let Some((_, seconds)) = next {
+            // On re-entry, a known exact revisit can validate immediately.
+            // In-range motion and misses retain the cold debounce, so rapid
+            // crossing of remembered buckets cannot launch a child each time.
+            if previous.is_none() {
+                let _ = self
+                    .worker
+                    .borrow()
+                    .request_cached(&self.engine, f64::from_bits(seconds));
+            }
             let weak = Rc::downgrade(self);
             let scale = scale.downgrade();
             self.deadline.arm(move || {
@@ -276,6 +286,7 @@ impl Timeline {
             self.validated.set(Instant::now());
             let _ = self.worker.borrow().revalidate(&self.engine);
         }
+        self.consume_result(target);
         if self.moved.get().elapsed() >= HOVER_DEBOUNCE
             && self.requested.get().is_none()
             && let Some((_, seconds)) = target
@@ -299,7 +310,6 @@ impl Timeline {
                 }
             }
         }
-        self.consume_result(target);
     }
 
     fn result_ready(self: &Rc<Self>, scale: &gtk::Scale) {
@@ -325,6 +335,8 @@ impl Timeline {
                         self.requested.set(None);
                         return;
                     }
+                    self.requested.set(target);
+                    self.deadline.cancel();
                     let seconds = frame.actual_seconds;
                     let texture = gtk::gdk::MemoryTexture::new(
                         frame.width as i32,
@@ -341,6 +353,8 @@ impl Timeline {
                     self.show_preview(texture, caption);
                 }
                 Err(error) => {
+                    self.requested.set(target);
+                    self.deadline.cancel();
                     self.worker.borrow().cancel();
                     self.picture.set_paintable(gtk::gdk::Paintable::NONE);
                     self.label.set_text(&error);

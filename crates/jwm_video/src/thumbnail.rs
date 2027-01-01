@@ -72,6 +72,7 @@ struct Request {
     selection: Selection,
     seconds: f64,
     validation: bool,
+    cache_only: bool,
 }
 // Worker-local only: never persist previews or reuse across source or
 // executable generations. A hit still requires the bounded validation child.
@@ -140,6 +141,20 @@ impl FrameCache {
     }
 }
 
+// A bounded advisory mirror for early cache-only admission. The worker's
+// cache, executable and selection identity remain authoritative.
+fn update_cached_targets(shared: &Shared, cache: &FrameCache) {
+    if let Ok(mut mailbox) = shared.mailbox.lock() {
+        mailbox.cached_targets.clear();
+        mailbox.cached_targets.extend(
+            cache
+                .frames
+                .iter()
+                .map(|frame| (frame.source_id, frame.requested_seconds.to_bits())),
+        );
+    }
+}
+
 fn executable_version(path: &Path) -> Option<FileVersion> {
     let metadata = std::fs::metadata(path).ok()?;
     metadata.is_file().then(|| FileVersion::from(&metadata))
@@ -153,6 +168,7 @@ struct ResultFrame {
 }
 #[derive(Default)]
 struct Mailbox {
+    cached_targets: Vec<(u64, u64)>,
     request: Option<Request>,
     result: Option<ResultFrame>,
     closed: bool,
@@ -267,11 +283,21 @@ impl Thumbnailer {
                     if request.validation {
                         if let Err(error) = run_child(&executable, &request, &worker, true) {
                             cache.clear();
+                            update_cached_targets(&worker, &cache);
                             publish(&worker, &request, Err(error));
+                        } else {
+                            update_cached_targets(&worker, &cache);
                         }
                         continue;
                     }
-                    let result = if let Some(frame) = cache.take(request.seconds) {
+                    let cached = cache.take(request.seconds);
+                    if request.cache_only && cached.is_none() {
+                        // A stale advisory key can only miss. Never start
+                        // a decoder before the normal hover deadline.
+                        update_cached_targets(&worker, &cache);
+                        continue;
+                    }
+                    let result = if let Some(frame) = cached {
                         // Even a previously decoded frame is not actionable
                         // until the original descriptor/path/version witness
                         // is rechecked by the same bounded child protocol.
@@ -297,6 +323,7 @@ impl Thumbnailer {
                     } else {
                         cache.clear();
                     }
+                    update_cached_targets(&worker, &cache);
                     publish(&worker, &request, result);
                 }
             })
@@ -316,7 +343,43 @@ impl Thumbnailer {
         if engine.decoded_frames() == 0 {
             return Err("Wait for a displayed video".into());
         }
+        self.enqueue_preview(snapshot(engine)?, seconds, false)
+    }
+
+    /// Start only an exact remembered tile's existing validation child.
+    /// A stale hint is a silent miss; normal admission remains on its
+    /// original deadline. No new decode can originate from this request.
+    pub fn request_cached(&self, engine: &Engine, seconds: f64) -> Result<bool, String> {
+        if !seconds.is_finite() || seconds < 0. || engine.decoded_frames() == 0 {
+            return Ok(false);
+        }
+        let Some(id) = engine.source_generation() else {
+            return Ok(false);
+        };
+        let key = (id, seconds.to_bits());
+        if !self
+            .shared
+            .mailbox
+            .lock()
+            .map_err(|e| e.to_string())?
+            .cached_targets
+            .contains(&key)
+        {
+            return Ok(false);
+        }
         let selection = snapshot(engine)?;
+        if selection.id != id {
+            return Ok(false);
+        }
+        self.enqueue_preview(selection, seconds, true).map(|_| true)
+    }
+
+    fn enqueue_preview(
+        &self,
+        selection: Selection,
+        seconds: f64,
+        cache_only: bool,
+    ) -> Result<u64, String> {
         let epoch = self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let mut m = self.shared.mailbox.lock().map_err(|e| e.to_string())?;
         if m.closed {
@@ -328,6 +391,7 @@ impl Thumbnailer {
             selection,
             seconds,
             validation: false,
+            cache_only,
         });
         self.shared.wake.notify_one();
         Ok(epoch)
@@ -342,6 +406,7 @@ impl Thumbnailer {
                 selection,
                 seconds: 0.,
                 validation: true,
+                cache_only: false,
             });
             self.shared.wake.notify_one();
         }
@@ -1047,6 +1112,7 @@ mod result_wake_tests {
             },
             seconds: 3.,
             validation: false,
+            cache_only: false,
         };
         let executable = executable_version(Path::new("/proc/self/exe")).unwrap();
         let mut packet = vec![0; HEADER + BYTES];
@@ -1083,6 +1149,48 @@ mod result_wake_tests {
         cache.clear();
         assert_eq!(display.as_ref(), expected);
         assert_eq!(display.as_ref().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn cached_targets_are_bounded_exact_advisory_keys() {
+        let file = File::open("/dev/null").unwrap();
+        let selection = Selection {
+            id: 7,
+            path: PathBuf::from("/dev/null"),
+            version: FileVersion::from(&file.metadata().unwrap()),
+            stamp: vec![1],
+            file,
+        };
+        let shared = Shared {
+            mailbox: Mutex::new(Mailbox::default()),
+            wake: Condvar::new(),
+            epoch: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            result_wake: None,
+        };
+        let mut cache = FrameCache::default();
+        cache.prepare(&selection, executable_version(Path::new("/proc/self/exe")));
+        for index in 0..=CACHE_FRAMES {
+            cache.remember(&Thumbnail {
+                source_id: 7,
+                requested_seconds: index as f64,
+                actual_seconds: index as f64,
+                width: WIDTH,
+                height: HEIGHT,
+                rgba: ThumbnailPixels::from_packet(vec![0; HEADER + BYTES]),
+            });
+        }
+        update_cached_targets(&shared, &cache);
+        let mailbox = shared.mailbox.lock().unwrap();
+        assert_eq!(mailbox.cached_targets.len(), CACHE_FRAMES);
+        assert!(!mailbox.cached_targets.contains(&(7, 0f64.to_bits())));
+        assert!(!mailbox.cached_targets.contains(&(7, 1.000001f64.to_bits())));
+        assert!(!mailbox.cached_targets.contains(&(8, 1f64.to_bits())));
+        assert!(mailbox.cached_targets.contains(&(7, 1f64.to_bits())));
+        drop(mailbox);
+        cache.clear();
+        update_cached_targets(&shared, &cache);
+        assert!(shared.mailbox.lock().unwrap().cached_targets.is_empty());
     }
 
     #[test]
@@ -1185,6 +1293,7 @@ mod result_wake_tests {
             },
             seconds: 0.,
             validation: true,
+            cache_only: false,
         };
         let shared = Shared {
             mailbox: Mutex::new(Mailbox::default()),
@@ -1248,6 +1357,7 @@ mod result_wake_tests {
             },
             seconds: 1.,
             validation: false,
+            cache_only: false,
         };
         let mut byte = [0; 1];
         let empty = |receiver: &UnixDatagram| {

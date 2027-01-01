@@ -1,0 +1,87 @@
+name: Video cached hover return paired X11 latency
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/video-cached-hover-x11.yml'
+permissions:
+  contents: read
+jobs:
+  paired:
+    if: github.repository == 'beamiter/jwm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: '1.92.0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      GIO_USE_VFS: local
+      GSK_RENDERER: cairo
+      BASELINE: 84992cfe900a2eee60546a0df6e707a29be57b66
+      CANDIDATE: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check matched receipt contracts
+        run: /usr/bin/python3 -m unittest discover -s crates/jwm_video/tests -p test_summarize_validation_revisit.py
+      - name: Install GTK, GStreamer and isolated desktop dependencies
+        run: |
+          bash scripts/ci-install-deps.sh libgtk-4-dev libjpeg-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl ffmpeg xvfb xauth xdotool xclip dbus-x11 \
+            desktop-file-utils python3-pyatspi python3-pil at-spi2-core gir1.2-gdkpixbuf-2.0 imagemagick x11-utils openssl
+      - name: Select fixed app compiler
+        run: rustup toolchain install 1.92.0 --profile minimal
+      - name: Build exact revisions and original cache-route test
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/video-cached-hover"
+          mkdir -p "$root" artifacts/video-cached-hover
+          for arm in baseline candidate; do
+            if [[ "$arm" == baseline ]]; then sha=$BASELINE; else sha=$CANDIDATE; fi
+            git fetch --depth 1 origin "$sha"
+            checkout="$root/$arm-source"
+            git worktree add --detach "$checkout" "$sha"
+            test "$(git -C "$checkout" rev-parse HEAD)" = "$sha"
+            cargo build --locked --release --manifest-path "$checkout/crates/jwm_video/Cargo.toml" \
+              --target-dir "$root/$arm-target" --bin jwm-video
+            cargo test --locked --release --manifest-path "$checkout/crates/jwm_video/Cargo.toml" \
+              --target-dir "$root/$arm-target" --test thumbnails --no-run
+            sha256sum "$root/$arm-target/release/jwm-video" | tee -a artifacts/video-cached-hover/binaries.sha256
+          done
+          if cmp -s "$root/baseline-target/release/jwm-video" "$root/candidate-target/release/jwm-video"; then
+            echo "Expected distinct exact revisions" >&2
+            exit 1
+          fi
+          rustc --version | tee artifacts/video-cached-hover/toolchain.txt
+      - name: Verify real cached packets and observe native revisit in three ABBA blocks
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/video-cached-hover"
+          index=0
+          for arm in baseline candidate candidate baseline baseline candidate candidate baseline baseline candidate candidate baseline; do
+            index=$((index+1))
+            out="$GITHUB_WORKSPACE/artifacts/video-cached-hover/session-$index-$arm"
+            mkdir -p "$out"
+            checkout="$root/$arm-source"
+            dbus-run-session -- xvfb-run -a cargo test --locked --release \
+              --manifest-path "$checkout/crates/jwm_video/Cargo.toml" \
+              --target-dir "$root/$arm-target" --test thumbnails \
+              exact_revisited_tiles_validate_before_reuse_and_match_fresh_decodes \
+              -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee "$out/worker.log"
+            if [[ "$arm" == candidate ]]; then
+              grep -F 'THUMBNAIL_EARLY_CACHE exact=1 miss=1 eviction=1 replaced=1' "$out/worker.log"
+            fi
+            JWM_VIDEO_THUMB_GUI_EVIDENCE="$out" /usr/bin/python3 crates/jwm_video/tests/gtk-thumbnails.py \
+              --binary "$root/$arm-target/release/jwm-video" --verify-revisit 2>&1 | tee "$out/driver.log"
+          done
+          /usr/bin/python3 crates/jwm_video/tests/summarize_validation_revisit.py artifacts/video-cached-hover \
+            --baseline "$BASELINE" --candidate "$CANDIDATE" --output artifacts/video-cached-hover/summary.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: video-cached-hover-${{ env.CANDIDATE }}-${{ github.run_attempt }}
+          path: artifacts/video-cached-hover
+          if-no-files-found: ignore
+          retention-days: 7

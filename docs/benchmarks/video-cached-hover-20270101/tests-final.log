@@ -1,0 +1,16 @@
+   Compiling video-cached-hover-probe v0.1.0 (/tmp/jwm-cached-hover-final)
+    Finished `release` profile [optimized] target(s) in 1.28s
+     Running unittests src/main.rs (/tmp/jwm-video-cache-target/release/build/video-cached-hover-probe/8362b9d128069e9e/out/video_cached_hover_probe-8362b9d128069e9e)
+
+running 4 tests
+test thumbnail::extracted_tests::frame_cache_is_bounded_exact_and_invalidates_source_and_executable ... ok
+test thumbnail::extracted_tests::notification_tracks_mailbox_not_stale_epochs_or_closed_receiver ... ok
+test thumbnail::extracted_tests::cached_targets_are_bounded_exact_advisory_keys ... ok
+test thumbnail::extracted_tests::validation_wait_retains_exact_packet_and_successful_exit_gates ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+    Checking video-cached-hover-probe v0.1.0 (/tmp/jwm-cached-hover-final)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
+   Compiling video-cached-hover-probe v0.1.0 (/tmp/jwm-cached-hover-final)
+    Finished `release` profile [optimized] target(s) in 1.30s
