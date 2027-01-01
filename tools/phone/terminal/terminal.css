@@ -179,6 +179,7 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
   color: var(--mint); font: 550 .78rem/1.5 system-ui, sans-serif;
 }
 #rows .codex-toggle[aria-expanded=true]::after { content: "收起" }
+#rows .codex-toggle[aria-busy=true]::after { content: "同步" }
 #rows .codex-toggle:active { background: var(--green) }
 #codex { min-height: 40px; padding: 0 8px; color: var(--mint); font-size: .8rem; gap: 5px }
 #codex::after { content: ""; height: 6px; width: 6px; transform: translateY(-2px) rotate(45deg); border: solid currentColor; border-width: 0 1.5px 1.5px 0 }

@@ -151,6 +151,10 @@ class Fixture extends EventEmitter {
       this.writes.push(body);
       this.emit("input");
       if (this.holdWrite) await this.holdWrite;
+      if (this.invalidInput) {
+        this.invalidInput = false;
+        return route.fulfill({json:{status:"invalid"}});
+      }
       if (this.rejectInput) {
         this.rejectInput();
         this.rejectInput = null;
@@ -1024,6 +1028,68 @@ async function codexInline(page, fixture) {
   assert.match(await body.innerText(), /output A[\s\S]+output B/);
   assert.equal(fixture.writes.length, 0);
   console.log("ok  local inline groups retain the selected expansion and raw search without PTY input");
+}
+
+async function codexActivityRefresh(page, fixture) {
+  fixture.screenBound = fixture.alternate = true;
+  fixture.rows = ["OpenAI Codex", "▸ Worked for 1m", "› 继续", "", "• 更新中"].map(textRow);
+  fixture.rows.push(cursorRow());
+  const old = {row:1, id:"ab".repeat(8)}, group = {row:3, id:"cd".repeat(8)};
+  fixture.codex = {mouse:true, prompt:true, toggles:[old]};
+  await connect(page, fixture);
+  await open(page);
+  await arm(page);
+  const toggle = page.locator(".codex-toggle.native");
+  await page.waitForSelector(".codex-toggle.native:enabled");
+  // Step one read at a time through the short-lived tool heading and
+  // its replacement by a summary. No tap on either can be replayed.
+  let release;
+  async function next() {
+    const resume = release, held = fixture.arrival("held-frame");
+    fixture.holdFrame = new Promise(done => { release = done; });
+    resume?.();
+    await held;
+  }
+  await next();
+  try {
+    fixture.rows[3] = textRow("▸ 3 tool calls · Called codex.list_mcp_resources");
+    fixture.codex.toggles = [old, {row:3, id:"ef".repeat(8)}];
+    fixture.revision++;
+    await next();
+    assert.equal(await toggle.count(), 2);
+    assert(await toggle.first().isEnabled());
+    assert(await toggle.last().isDisabled(), "a live tool heading must settle before a tap");
+    assert.equal(await toggle.last().getAttribute("aria-busy"), "true");
+    await toggle.last().evaluate(button => button.click());
+    fixture.rows[3] = textRow("▸ Worked for <1s");
+    fixture.codex.toggles = [old, group];
+    fixture.revision++;
+    await next();
+    assert(await toggle.first().isEnabled());
+    assert(await toggle.last().isDisabled());
+    await toggle.last().evaluate(button => button.click());
+    // A redraw elsewhere is sufficient confirmation. An unrelated
+    // spinner must not keep the same activity disabled indefinitely.
+    fixture.rows[4] = textRow("• 回复完成");
+    fixture.revision++;
+    await next();
+    assert(await toggle.last().isEnabled());
+    assert.equal(await toggle.last().getAttribute("aria-busy"), null);
+    assert.equal(fixture.writes.length, 0);
+    fixture.invalidInput = true;
+    await Promise.all([fixture.arrival("input"), toggle.last().tap()]);
+    await page.waitForSelector("#warning:visible");
+    assert.match(await page.innerText("#warning"), /分组/);
+    assert(await page.isHidden("#text"));
+    assert.deepEqual(fixture.writes.map(packet => packet.input),
+      [{kind:"codex", action:{name:"toggle", ...group}}]);
+  } finally {
+    fixture.holdFrame = null;
+    release();
+  }
+  await page.waitForSelector("#arm:enabled");
+  assert.equal(fixture.writes.length, 1);
+  console.log("ok  moving Codex activities wait for confirmation, keep other groups live, never replay a tap");
 }
 
 async function codexMenuRefresh(page, fixture) {
@@ -2910,6 +2976,7 @@ async function run() {
     await new Fixture("/terminal", true).run(browser, rawHistory);
     await new Fixture("/terminal", true).run(browser, narrowCodex);
     await new Fixture("/terminal", true).run(browser, codexRedraw);
+    await new Fixture("/terminal", true).run(browser, codexActivityRefresh);
     await new Fixture("/terminal", true).run(browser, codexMenuRefresh);
     await new Fixture("/terminal", true).run(browser, codexInline);
     await new Fixture("", false).run(browser, heldPageKeys);

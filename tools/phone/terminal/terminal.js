@@ -923,7 +923,7 @@
       toggle.dataset.caption = (item.open ? "▾ " : "▸ ") + item.label;
     }
     line.prepend(toggle);
-    codexRows.set(line, {key, style, button:toggle, native});
+    codexRows.set(line, {key, style, button:toggle, native, id:item.id});
   }
   function decorateCodex(t, rows) {
     const box = $("rows"), frame = t.frame;
@@ -978,6 +978,18 @@
     return t === target && !!t?.frame?.codex && t.armed && canWrite(t) &&
       session.screen_bound === true && !writing && !composing && !editor && !t.browse;
   }
+  // Codex can replace a live tool heading with a summary at the same
+  // position. Confirm only new targets on the next read. An unrelated
+  // change elsewhere on the screen must not block an existing group.
+  function pendingActivities(before, frame) {
+    const next = frame.codex?.toggles;
+    if (!next?.length) return;
+    const prior = before?.generation === frame.generation ? before?.codex?.toggles : null;
+    const known = new Map(prior?.map(({row, id}) => [row, id]));
+    const pending = new Set();
+    for (const {row, id} of next) if (known.get(row) !== id) pending.add(id);
+    return pending.size ? pending : undefined;
+  }
   function toggleActivity(line, item) {
     const t = item.owner;
     if (t !== target || !line.isConnected || t.browse || inactive() || sheet.open) return;
@@ -987,7 +999,7 @@
       return;
     }
     const {row, id} = item;
-    if (!codexReady(t) || !t.frame.codex.mouse || t.pivot ||
+    if (!codexReady(t) || !t.frame.codex.mouse || t.pivot || t.pendingActivities?.has(id) ||
         !t.frame.codex.toggles?.some(d => d.row === row && d.id === id)) return;
     // Keep the control in reach while the newly opened details push the
     // composer down. A later screen or a failed write cannot replay a tap.
@@ -1903,8 +1915,12 @@
     bottomState();
     if (t.frame?.codex) {
       if (t.pivot && performance.now() > t.pivot.until) t.pivot = null;
-      for (const node of $("rows").querySelectorAll(".codex-toggle.native"))
-        node.disabled = !!writing || composing || !!t.pivot || !t.ready;
+      for (const node of $("rows").querySelectorAll(".codex-toggle.native")) {
+        const pending = t.armed && t.pendingActivities?.has(codexRows.get(node.parentElement)?.id);
+        if (pending) node.setAttribute("aria-busy", "true");
+        else node.removeAttribute("aria-busy");
+        node.disabled = !!pending || !!writing || composing || !!t.pivot || !t.ready;
+      }
     }
     $("wrap").disabled = !t.frame;
     $("review").hidden = t.armed || !!t.browse || !$("find-bar").hidden;
@@ -2277,12 +2293,14 @@
         }
         if (t.draft && (!f.writable || t.draft.generation !== f.generation)) t.draft = null;
         owner.idleSince = performance.now();
+        t.pendingActivities = pendingActivities(t.frame, f);
         t.frame = f;
         if (note && note.generation === f.generation) describePane(t);
         render(f);
         if (data.status === "frame") t.retrying = false;
         t.unchanged = 0;
       } else if (data.status === "unchanged" && t.frame) {
+        t.pendingActivities = undefined;
         t.unchanged++;
         delay = Math.min(t.armed ? 600 : 1400, 300 + 70 * t.unchanged);
       } else throw new Error();
@@ -2301,6 +2319,8 @@
       t.ready = true;
       t.failures = 0;
       t.seen = performance.now();
+      if (t.armed && t.pendingActivities && navigator.connection?.saveData !== true)
+        delay = Math.min(delay, 90);
       if (data.status === "unchanged" && paceReads(owner, t.shortIdle)) {
         const saving = navigator.connection?.saveData === true;
         if (saving) delay = 2200;
@@ -2446,7 +2466,8 @@
       const reason = {
         read_only: "当前终端只允许查看。",
         busy: "终端正忙，输入未发送。请核对画面再试。",
-        invalid: "终端不支持这次输入。",
+        invalid: input.kind === "codex" && input.action.name === "toggle" ?
+          "未切换活动。请核对最新分组，再启用输入。" : "终端不支持这次输入。",
         gone: "画面或会话已变化，输入未发送。请先核对终端。",
       };
       failedWrite(t, reason[result.status] || "未收到回执，输入可能已执行。请先核对画面，切勿重复发送。");
