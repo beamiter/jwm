@@ -8,8 +8,8 @@ use jwm_music::lyrics::{
 use jwm_music::{
     Library, QueueEntry, QueuePlayback, ScanCancellationSet, SearchRevision, Track, audio::Engine,
 };
-use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
     Arc, Mutex, OnceLock,
@@ -157,6 +157,36 @@ impl MusicCommand {
 struct NowPlaying {
     id: u64,
     path: String,
+    uri: OnceCell<String>,
+}
+impl NowPlaying {
+    fn new(id: u64, path: String) -> Self {
+        Self {
+            id,
+            path,
+            uri: OnceCell::new(),
+        }
+    }
+
+    // The absolute display path belongs to this source occurrence. Avoid
+    // recreating a GFile at every MPRIS publication. Relative paths retain
+    // the original current-directory-dependent conversion.
+    fn mpris_uri(&self) -> String {
+        let convert = || gtk::gio::File::for_path(&self.path).uri().to_string();
+        if Path::new(&self.path).is_absolute() {
+            self.uri.get_or_init(convert).clone()
+        } else {
+            convert()
+        }
+    }
+
+    fn fallback_title(&self) -> String {
+        Path::new(&self.path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 #[derive(Clone, Copy)]
 struct NavigationProof {
@@ -404,13 +434,9 @@ impl jwm_mpris::Controls for MusicControls {
         };
         if let Some(current) = current.as_ref() {
             snapshot.track_id = Some(format!("/org/jwm/Music/track_{}", current.id));
-            snapshot.uri = gtk::gio::File::for_path(&current.path).uri().to_string();
+            snapshot.uri = current.mpris_uri();
             snapshot.title = if metadata.title.is_empty() {
-                PathBuf::from(&current.path)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
+                current.fallback_title()
             } else {
                 metadata.title
             };
@@ -2557,10 +2583,7 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                     match engine.open_indexed(file, transport, token, prepared) {
                         Ok(()) => {
                             trace_transport("audio-accepted", id, None, queued.is_some());
-                            *current.borrow_mut() = Some(NowPlaying {
-                                id,
-                                path: path.clone(),
-                            });
+                            *current.borrow_mut() = Some(NowPlaying::new(id, path.clone()));
                             status.set_text(&path);
                         }
                         Err(error) => status.set_text(&error),
@@ -2639,10 +2662,10 @@ fn open(app: &gtk::Application) -> ExternalOpen {
                 queue_active.set(Some(handover.target));
                 queue_epoch.set(None);
                 pending_transport.set(Some(PendingTransport::open(generation, engine.status())));
-                *current.borrow_mut() = Some(NowPlaying {
-                    id: generation,
-                    path: handover.path.display().to_string(),
-                });
+                *current.borrow_mut() = Some(NowPlaying::new(
+                    generation,
+                    handover.path.display().to_string(),
+                ));
                 status.set_text(&handover.path.display().to_string());
                 next_proof.set(None);
                 previous_proof.set(None);
@@ -2898,6 +2921,40 @@ fn open(app: &gtk::Application) -> ExternalOpen {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mpris_source_uri_is_lazy_exact_and_scoped_to_each_occurrence() {
+        for path in [
+            "/tmp/music/中文 #?🎵.flac",
+            "/tmp/music/../a%20b.wav",
+            "/",
+            "relative song.ogg",
+            "../relative #.wav",
+        ] {
+            let source = NowPlaying::new(7, path.into());
+            assert!(source.uri.get().is_none());
+            let expected = gtk::gio::File::for_path(path).uri().to_string();
+            let expected_title = PathBuf::from(path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            for _ in 0..32 {
+                assert_eq!(source.mpris_uri(), expected);
+                assert_eq!(source.fallback_title(), expected_title);
+            }
+            assert_eq!(source.uri.get().is_some(), Path::new(path).is_absolute());
+            let next = NowPlaying::new(8, path.into());
+            assert!(next.uri.get().is_none());
+            assert_eq!(next.mpris_uri(), expected);
+            assert_ne!(next.id, source.id);
+        }
+        let a = NowPlaying::new(9, "/tmp/first.wav".into());
+        let b = NowPlaying::new(10, "/tmp/second.wav".into());
+        assert_ne!(a.mpris_uri(), b.mpris_uri());
+        assert_eq!(a.fallback_title(), "first.wav");
+        assert_eq!(b.fallback_title(), "second.wav");
+    }
+
     fn transport_controls() -> (MusicControls, mpsc::Receiver<PlaybackJob>) {
         let (jobs, receive) = mpsc::sync_channel(1);
         let controls = MusicControls {
@@ -2949,10 +3006,9 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         controls.engine.open_in_state(file, "Stopped").unwrap();
-        controls.current.replace(Some(NowPlaying {
-            id: 7,
-            path: path.display().to_string(),
-        }));
+        controls
+            .current
+            .replace(Some(NowPlaying::new(7, path.display().to_string())));
         controls.generation.set(8);
         controls
             .pending_transport

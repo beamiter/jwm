@@ -243,6 +243,11 @@ os.execv(real, [real, *sys.argv[1:]])
         media_wait(lambda: property_value("Metadata").lookup_value("xesam:title",None).unpack() == "Native Library Fixture")
         call(player_interface,"Pause")
         media_wait(lambda: property_value("PlaybackStatus").unpack() == "Paused")
+        for _ in range(16):
+            metadata = property_value("Metadata")
+            assert metadata.lookup_value("mpris:trackid", None).unpack() == track_id.unpack()
+            assert metadata.lookup_value("xesam:url", None).unpack() == wave.as_uri()
+            assert metadata.lookup_value("xesam:title", None).unpack() == "Native Library Fixture"
         slider = wait(lambda all_nodes: next((
             node.queryValue() for node in all_nodes
             if node.getRoleName() == "slider" and node.name == "Playback position"
@@ -306,7 +311,7 @@ os.execv(real, [real, *sys.argv[1:]])
         stop = wait(lambda all_nodes: next((node for node in all_nodes if node.name == "Stop"),None))
         assert stop.queryAction().doAction(0)
         wait(lambda all_nodes: any(node.name == "Play" for node in all_nodes))
-        explicit = root / "outside.wav"
+        explicit = root / "outside 中文 #?.wav"
         explicit.write_bytes(wave.read_bytes())
         subprocess.run([str(binary_dir / "jwm-music"), str(explicit)],env=environment,check=True,timeout=10)
         wait(lambda all_nodes: any(node.name == "Pause" for node in all_nodes))
@@ -328,6 +333,14 @@ os.execv(real, [real, *sys.argv[1:]])
         assert output.strip() == "[]", "Explicit playback must not opt a new folder into indexing"
         new_track = property_value("Metadata").lookup_value("mpris:trackid",None).unpack()
         assert new_track != track_id.unpack()
+        media_wait(lambda: property_value("Metadata").lookup_value("xesam:url", None).unpack() == explicit.as_uri()
+                   and property_value("Metadata").lookup_value("xesam:title", None).unpack() == "Native Library Fixture")
+        for _ in range(16):
+            metadata = property_value("Metadata")
+            assert metadata.lookup_value("mpris:trackid", None).unpack() == new_track
+            assert metadata.lookup_value("xesam:url", None).unpack() == explicit.as_uri()
+            assert metadata.lookup_value("xesam:title", None).unpack() == "Native Library Fixture"
+        print("MUSIC_MPRIS_URI 32 repeated metadata observations, two source occurrences, exact escaped URI and live title", flush=True)
         call(player_interface,"Stop")
         def queue_state():
             with sqlite3.connect(root / "state/jwm/music/library.sqlite3") as database:
