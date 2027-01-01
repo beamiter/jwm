@@ -125,6 +125,8 @@ struct JWMGrant {
     let zoomDetail: Bool
     let monitors: [JWMMonitor]
     let shortcuts: [JWMShortcutGroup]
+    let horizontalScroll: Bool
+    let swipes: DesktopSwipes?
     let clipboard: Bool
     let video: Bool
     let audio: Bool
@@ -154,10 +156,11 @@ struct JWMGrant {
         struct Services: Decodable { let clipboard, audio, files: Bool? }
         let video: String?
         let token, remembered, browserId, lockKeyboard: String?
-        let allowInput, relayed, unicodeInput, zoomDetail: Bool?
+        let allowInput, relayed, unicodeInput, zoomDetail, horizontalScroll: Bool?
         let textLimit, sessionSeconds, idleSeconds: Int?
         let layout: JWMMonitor.Layout?
         let jwmShortcuts: [JWMShortcutGroup]?
+        let jwmSwipes: DesktopSwipes.Configuration?
         let services: Services?
     }
 
@@ -176,12 +179,16 @@ struct JWMGrant {
               }), let control = body.allowInput else {
             throw JWMError.invalidResponse
         }
+        let shortcuts = control ? (body.jwmShortcuts ?? []) : []
+        let labels = Dictionary(shortcuts.flatMap(\.items).map { ($0.id, $0.label) },
+                                uniquingKeysWith: { first, _ in first })
         return Self(
             token: token, allowInput: control, remembered: body.remembered, browserID: body.browserId,
             relayed: body.relayed == true, textLimit: body.textLimit == 128 ? 128 : 32,
             unicodeInput: control && body.unicodeInput == true, zoomDetail: body.zoomDetail == true,
             monitors: body.layout?.monitors ?? [],
-            shortcuts: control ? (body.jwmShortcuts ?? []) : [],
+            shortcuts: shortcuts, horizontalScroll: control && body.horizontalScroll == true,
+            swipes: DesktopSwipes(body.jwmSwipes, labels: labels),
             clipboard: control && body.services?.clipboard == true,
             video: body.video == "avc1.42C02A",
             audio: control && body.services?.audio == true,
@@ -234,10 +241,11 @@ extension RemoteInput {
         case let .down(x, y): return try point("down", x, y)
         case let .move(x, y): return try point("move", x, y)
         case let .up(x, y): return try point("up", x, y)
-        case let .scroll(x, y, dy):
-            guard (-5...5).contains(dy), dy != 0 else { throw JWMError.http(422) }
+        case let .scroll(x, y, dx, dy):
+            guard (dx == 0) != (dy == 0), dx.magnitude <= Self.maxScroll,
+                  dy.magnitude <= Self.maxScroll else { throw JWMError.http(422) }
             var action = try point("scroll", x, y)
-            action["dy"] = dy
+            if dx != 0 { action["dx"] = dx } else { action["dy"] = dy }
             return action
         case let .key(key): return ["type": "key", "key": key]
         case let .text(text): return ["type": "text", "text": text]

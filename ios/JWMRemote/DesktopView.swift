@@ -8,6 +8,7 @@ struct DesktopView: View {
     @State private var typing = false
     @StateObject private var pointer = TrackpadController()
     @State private var pad = false
+    @State private var panMode = false
     @State private var immersive = false
     @State private var confirming = false
     @State private var details = false
@@ -20,7 +21,9 @@ struct DesktopView: View {
                 Color.black
                 if let image = session.image {
                     DesktopSurface(image: image, control: session.canSend, zoom: $session.zoom,
-                                   trackpad: pad, pointer: pointer, send: session.send)
+                                   trackpad: pad, panMode: panMode, pointer: pointer,
+                                   horizontalScroll: session.grant.horizontalScroll,
+                                   swipes: session.grant.swipes, send: session.send)
                         .id(session.monitor?.id)
                 } else {
                     VStack(spacing: 16) {
@@ -62,7 +65,10 @@ struct DesktopView: View {
         }
         .onChange(of: session.canSend) { _, allowed in
             if !allowed { typing = false }
-            if !session.control { pad = false }
+            if !session.control { pad = false; panMode = false }
+        }
+        .onChange(of: session.zoom > 1) { _, zoomed in
+            if !zoomed { panMode = false }
         }
         .confirmationDialog("结束本次连接？", isPresented: $confirming, titleVisibility: .visible) {
             Button("断开连接", role: .destructive) { close("") }
@@ -100,9 +106,16 @@ struct DesktopView: View {
                 .accessibilityValue(session.audioStatus)
             }
             if !session.monitors.isEmpty { displayMenu }
-            Text(session.control ? "可控制" : "仅查看")
-                .font(.caption.bold()).foregroundColor(Ink.accent)
-                .padding(.horizontal, 9).padding(.vertical, 5).background(Ink.panel, in: Capsule())
+            if session.control && !pad {
+                dragButton
+                    .font(.subheadline.weight(.semibold))
+                    .background(Ink.panel, in: RoundedRectangle(cornerRadius: 10))
+                    .disabled(panMode || !session.canSend)
+            } else {
+                Text(session.control ? "可控制" : "仅查看")
+                    .font(.caption.bold()).foregroundColor(Ink.accent)
+                    .padding(.horizontal, 9).padding(.vertical, 5).background(Ink.panel, in: Capsule())
+            }
             Button { confirming = true } label: {
                 Image(systemName: "power").font(.headline).foregroundColor(Ink.warning)
                     .frame(width: 44, height: 44)
@@ -139,19 +152,23 @@ struct DesktopView: View {
         .accessibilityLabel("切换显示器，当前" + (session.monitor?.name ?? "全部屏幕"))
     }
 
+    private var dragButton: some View {
+        Button {
+            pointer.perform(.drag)
+        } label: {
+            Text(pointer.dragArmed ? "取消" : "拖动")
+                .foregroundColor(pointer.dragArmed ? Ink.background : Ink.accent)
+                .frame(minWidth: 44, minHeight: 44)
+                .background(pointer.dragArmed ? Ink.accent : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+        }.accessibilityHint("按下后单指滑动拖动，抬手松开")
+    }
+
     private var padBar: some View {
         HStack(spacing: 4) {
             Button("左键") { pointer.perform(.left) }
             Button("双击") { pointer.perform(.double) }
             Button("右键") { pointer.perform(.right) }
-            Button {
-                pointer.perform(.drag)
-            } label: {
-                Text(pointer.dragArmed ? "取消" : "拖动")
-                    .foregroundColor(pointer.dragArmed ? Ink.background : Ink.accent)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(pointer.dragArmed ? Ink.accent : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-            }.accessibilityHint("按下后单指滑动拖动，抬手松开")
+            dragButton
             Button { pointer.perform(.scrollUp) } label: {
                 Image(systemName: "chevron.up")
             }.accessibilityLabel("向上滚动")
@@ -173,7 +190,16 @@ struct DesktopView: View {
             }.accessibilityLabel(session.zoom > 1 ? "还原视图" : "放大画面")
             if session.control {
                 Group {
-                    Button { pad.toggle() } label: {
+                    if session.zoom > 1 && !pad {
+                        Button { panMode.toggle() } label: {
+                            tool("arrow.up.and.down.and.arrow.left.and.right", panMode ? "平移中" : "平移",
+                                 selected: panMode)
+                        }
+                        .accessibilityLabel("平移视窗")
+                        .accessibilityValue(panMode ? "开启" : "关闭")
+                        .accessibilityHint("开启后滑动只移动视窗，再点一次恢复直触")
+                    }
+                    Button { panMode = false; pad.toggle() } label: {
                         tool("hand.draw", pad ? "触控板" : "直触", selected: pad)
                     }.accessibilityLabel(pad ? "切换到直触" : "切换到触控板")
                     Button { typing = true } label: {
@@ -310,10 +336,29 @@ private struct SessionDetails: View {
                 }
                 Section("操作提示") {
                     if session.control {
-                        Text("轻点单击，长按右击，单指拖动。选择触控板后，滑动移动准星，轻点点击。点「拖动」后滑动，抬手松开。")
+                        Text("轻点单击，长按右击。点「拖动」后单指拖选一次，抬手松开。")
+                        Text(session.grant.horizontalScroll
+                             ? "单指或双指下滑回看终端历史，上滑看新内容。左右滑动可横向滚动。"
+                             : "单指或双指下滑回看终端历史，上滑看新内容。")
+                        Text("放大后仍可滚动内容。点「平移」后滑动只移动视窗，再点「平移中」恢复直触。")
+                        Text("触控板模式下，单指移动准星，双指滚动准星处的内容。")
                         Text("键盘输入发送到电脑当前聚焦的窗口。实时模式下英文直接输入，中文用手机键盘选词后发送，回车会在电脑上生效。整行模式只发送文字。")
                     }
-                    Text("双指捏合缩放，放大后用双指平移。原始比例下，允许控制时双指滑动可滚动内容。")
+                    Text(session.control ? "双指捏合缩放，点倍率还原。" : "双指捏合缩放，单指平移，点倍率还原。")
+                }
+                if session.control, let swipes = session.grant.swipes {
+                    Section("JWM 手势") {
+                        ForEach(3...5, id: \.self) { n in
+                            let actions = swipes.choices.filter { $0.fingers == n }
+                            if !actions.isEmpty {
+                                let arrows = ["left": "←", "right": "→", "up": "↑", "down": "↓"]
+                                let help = actions.map { (arrows[$0.direction] ?? "") + " " + $0.label }.joined(separator: "　")
+                                Text("\(n) 指　\(help)")
+                            }
+                        }
+                        Text("一起滑动，看到提示后松手执行，滑回起点取消。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
             }
             .navigationTitle("会话详情").navigationBarTitleDisplayMode(.inline)

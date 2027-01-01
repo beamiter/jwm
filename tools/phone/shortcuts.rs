@@ -146,11 +146,79 @@ pub(super) const GROUPS: &[Group] = &[
     },
 ];
 
+fn catalog() -> impl Iterator<Item = &'static Shortcut> {
+    GROUPS.iter().flat_map(|group| group.items)
+}
+
 pub(super) fn find(id: &str) -> Option<&'static Shortcut> {
-    GROUPS
-        .iter()
-        .flat_map(|group| group.items)
-        .find(|s| s.id == id)
+    catalog().find(|s| s.id == id)
+}
+
+#[derive(Serialize)]
+pub(super) struct Swipes {
+    threshold: f64,
+    bindings: Vec<Swipe>,
+}
+
+#[derive(Serialize)]
+struct Swipe {
+    fingers: u64,
+    direction: &'static str,
+    action: &'static str,
+}
+
+/// A phone has its own touch surface, so it only needs the configured
+/// bindings, even on a desktop with no physical touchpad. Send shortcut IDs
+/// only. Custom IPC names, arguments and unlisted actions stay on the host.
+pub(super) fn swipes(status: &serde_json::Value) -> Option<Swipes> {
+    let threshold = status["swipe_threshold"].as_f64().filter(|n| *n > 0.)?;
+    let mut bindings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for binding in status["bindings"].as_array()? {
+        let Some(fingers @ 3..=5) = binding["fingers"].as_u64() else {
+            continue;
+        };
+        let Some(direction) = ["left", "right", "up", "down"].into_iter().find(|d| {
+            binding["direction"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(d))
+        }) else {
+            continue;
+        };
+        // JWM uses the first match, even if it is unavailable on the phone.
+        if !seen.insert((fingers, direction)) {
+            continue;
+        }
+        let arg = &binding["argument"];
+        let Some(function) = binding["function"].as_str() else {
+            continue;
+        };
+        let command = match function {
+            "loop_view" | "loop" => "loopview",
+            "focus_stack" => "focusstack",
+            // The phone commits one step on lift without a held switcher.
+            "window_switcher" | "switcher" if matches!(arg.as_i64(), Some(-1 | 1)) => "focusstack",
+            name => name,
+        };
+        if let Some(item) = catalog().find(|item| {
+            item.command == command
+                && match item.args {
+                    Argument::None => arg.is_null() || arg == 0,
+                    Argument::Number(n) => arg == n,
+                    Argument::Name(name) => arg == name,
+                }
+        }) {
+            bindings.push(Swipe {
+                fingers,
+                direction,
+                action: item.id,
+            });
+        }
+    }
+    (!bindings.is_empty()).then_some(Swipes {
+        threshold,
+        bindings,
+    })
 }
 
 impl Shortcut {
@@ -167,6 +235,42 @@ impl Shortcut {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn swipes_preserve_binding_order_overrides_and_the_shortcut_allowlist() {
+        use serde_json::json;
+        let status = json!({
+            "swipe_threshold": 65.5,
+            "runtime": {"operational": false},
+            "bindings": [
+                {"fingers":3,"direction":"LEFT","function":"loopview","argument":1},
+                {"fingers":3,"direction":"right","function":"spawn","argument":"private"},
+                {"fingers":3,"direction":"right","function":"loopview","argument":-1},
+                {"fingers":4,"direction":"up"},
+                {"fingers":3,"direction":"up","function":"minimize","argument":0},
+                {"fingers":4,"direction":"down","function":"show_desktop","argument":0},
+                {"fingers":4,"direction":"left","function":"window_switcher","argument":-1},
+                {"fingers":5,"direction":"up","function":"setlayout","argument":"grid"},
+                {"fingers":2,"direction":"right","function":"loopview","argument":1},
+                {"fingers":5,"direction":"down","function":"loopview","argument":2},
+            ]
+        });
+        assert_eq!(
+            serde_json::to_value(swipes(&status)).unwrap(),
+            json!({
+                "threshold": 65.5,
+                "bindings": [
+                    {"fingers":3,"direction":"left","action":"next_tag"},
+                    {"fingers":3,"direction":"up","action":"minimize"},
+                    {"fingers":4,"direction":"down","action":"show_desktop"},
+                    {"fingers":4,"direction":"left","action":"prev_window"},
+                    {"fingers":5,"direction":"up","action":"grid"}
+                ]
+            })
+        );
+        assert!(swipes(&json!({"swipe_threshold":80,"bindings":[]})).is_none());
+        assert!(swipes(&json!({})).is_none());
+    }
 
     #[test]
     fn catalog_has_unique_ids_and_only_valid_jwm_actions() {

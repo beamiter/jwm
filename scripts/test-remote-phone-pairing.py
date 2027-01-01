@@ -455,6 +455,7 @@ def run(binary, work, relay_binary, jwm):
             connected(tab, 'office', 'view')
             assert capturing()
             assert tab.is_hidden('#jwm-toggle') and grant.value.json().get('jwm_shortcuts') is None
+            assert grant.value.json().get('jwm_swipes') is None
             assert post_input(grant, dict(type='jwm', action='app_launcher')) == 403
             assert '自动连接' in tab.text_content('#device-hint')
             assert listener.recv(128) == b'STATUS=Phone connected'
@@ -480,6 +481,25 @@ def run(binary, work, relay_binary, jwm):
             assert listener.recv(128) == b'STATUS=Phone connected'
             assert post_input(grant, dict(type='jwm', action='unknown')) == 422
             assert post_input(grant, dict(type='jwm', action='tag1', args=4)) == 400
+            # A private Xvfb has no physical touchpad. The phone can still
+            # use this WM's live bindings, including the configured distance.
+            swipes = grant.value.json()['jwm_swipes']
+            assert swipes['threshold'] == query('get_gesture')['swipe_threshold']
+            assert all(set(item) == {'fingers', 'direction', 'action'} for item in swipes['bindings'])
+            cdp = tab.context.new_cdp_session(tab)
+            box = tab.locator('#picture').bounding_box()
+            x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+            for dx, action, desktop in [(90, 'next_tag', '1'), (-90, 'prev_tag', '0')]:
+                for kind, delta in [('touchStart', 0), ('touchMove', dx)]:
+                    cdp.send('Input.dispatchTouchEvent', dict(type=kind, touchPoints=[
+                        dict(id=i, x=x + (i - 1) * 40 + delta, y=y) for i in range(3)]))
+                tab.wait_for_selector('#swipe-preview')
+                with tab.expect_response('**/input') as sent:
+                    cdp.send('Input.dispatchTouchEvent', dict(type='touchEnd', touchPoints=[]))
+                assert sent.value.status == 204
+                assert sent.value.request.post_data_json == dict(type='jwm', action=action)
+                wait_for('workspace swipe', lambda: xdo('get_desktop') == desktop, worker, wm)
+            cdp.detach()
             xdo('keydown', 'Control_L')
             try:
                 assert post_input(grant, dict(type='jwm', action='app_launcher')) == 422

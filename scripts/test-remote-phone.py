@@ -120,6 +120,7 @@ def run(binary, work, control):
         token = session['token']
         require(session['text_limit'] == 128, 'wrong single-run text limit')
         require(session['unicode_input'] is control, 'wrong Unicode input capability')
+        require(session['horizontal_scroll'] is control, 'wrong horizontal scroll capability')
         require(session.get('layout') is None, 'single screen produced a monitor selector')
         require(session.get('jwm_shortcuts') is None, 'standalone X11 advertised native JWM commands')
         require(isinstance(token, str) and token and session['allow_input'] is control, 'wrong session grant')
@@ -138,6 +139,7 @@ def run(binary, work, control):
         request('/input', 403, tap, token=token, source='https://example.invalid')
         if not control:
             request('/input', 403, tap, token=token)
+            request('/input', 403, tap | {'type': 'scroll', 'dx': 1}, token=token)
             request('/input', 403, {'type': 'key', 'key': 'Ctrl+V'}, token=token)
             request('/input', 403, {'type': 'text', 'text': 'Hello'}, token=token)
             request('/input', 403, {'type': 'text', 'text': '手机中文'}, token=token)
@@ -179,6 +181,8 @@ def run(binary, work, control):
             request('/input', 400, {'type': 'tap', 'x': .5}, token=token)
             request('/input', 422, tap | {'x': 1.01}, token=token)
             request('/input', 422, tap | {'type': 'scroll', 'dy': 6}, token=token)
+            request('/input', 422, tap | {'type': 'scroll', 'dx': -6}, token=token)
+            request('/input', 422, tap | {'type': 'scroll', 'dx': 1, 'dy': 1}, token=token)
             for key in ('Control_L', 'Ctrl+X', 'Ctrl+Shift+X', 'Ctrl+Shift', 'Ctrl+Shift+v',
                         'Shift_L', 'Shift+Delete', 'Shift+Ctrl+C'):
                 request('/input', 422, {'type': 'key', 'key': key}, token=token)
@@ -232,6 +236,9 @@ def run(binary, work, control):
                     and abs(int(position['Y']) - height * tap['y']) <= 1, 'wrong tap coordinates')
             send('right', x=.5, y=.5)
             send('scroll', x=.5, y=.5, dy=1)
+            send('scroll', x=.5, y=.5, dy=-1)
+            send('scroll', x=.5, y=.5, dx=2)
+            send('scroll', x=.5, y=.5, dx=-2)
             for key in ('Ctrl+A', 'Ctrl+C', 'Ctrl+V', 'Ctrl+Z', 'Ctrl+F',
                         'Ctrl+Space', 'Ctrl+S', 'Ctrl+ArrowLeft', 'Ctrl+ArrowRight', 'Ctrl+Backspace',
                         'Ctrl+L', 'Ctrl+R', 'Ctrl+E', 'Ctrl+U', 'Ctrl+Shift+C', 'Ctrl+Shift+V',
@@ -243,7 +250,7 @@ def run(binary, work, control):
             send('move', x=.9, y=.9)
             wait_for('drag with left button held', lambda: observed(rb'MotionNotify .*state 0x100,'),
                      observer, host, server)
-            for button in (b'1', b'3', b'5'):
+            for button in (b'1', b'3', b'4', b'5', b'6', b'7'):
                 for event in (b'ButtonPress', b'ButtonRelease'):
                     require(observed(event + rb' .*button ' + button + rb','), 'missing pointer event')
             for key in (b'A', b'a'):

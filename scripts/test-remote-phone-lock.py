@@ -72,7 +72,14 @@ def fixture(server_pid):
         slow = Path(f'slow-monitor-{pid}')
         with peer, peer.makefile('rb') as reader:
             for line in reader:
-                assert json.loads(line) == {'query': 'get_system_ui'}
+                request = json.loads(line)
+                if request == {'query': 'get_gesture'}:
+                    # A desktop predating gesture discovery must still
+                    # serve controls after unlocking. No gestures in lock mode.
+                    assert not state.exists()
+                    peer.sendall(b'{"success":false,"error":"unknown query"}\n')
+                    continue
+                assert request == {'query': 'get_system_ui'}
                 if slow.exists():
                     # Measure the exact request, excluding independent checks
                     # from desktop clients. Never record the IPC payload.
@@ -313,6 +320,7 @@ def run(binary, work, native, terminal_test=None, relay_binary=None, pin_test_ce
         time.sleep(5)
         worker = start(b'Waiting for phone')
         page.wait_for_selector(connected)
+        assert page.is_visible('#jwm-toggle') and page.get_attribute('#swipe-help', 'hidden') is not None
         assert post('/lock-keys', [65]) == 403
         assert page.is_hidden('#lock-input')
         assert page.evaluate('localStorage.length + sessionStorage.length') == 0

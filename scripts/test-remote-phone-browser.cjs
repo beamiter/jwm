@@ -58,6 +58,7 @@ async function mockDesktop(page, control) {
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
         remembered: host.remembered, services: host.services, layout: host.layout, jwm_shortcuts: host.shortcuts,
+        horizontal_scroll: host.horizontalScroll, jwm_swipes: host.swipes,
         text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage, video: host.video,
       } });
     }
@@ -157,14 +158,48 @@ async function checkGestures(page, host, control) {
     close(tap.x, .62);
     close(tap.y, .58);
   }
-  // A zoomed control session pans with two fingers. View-only can use one.
-  const contacts = dx => control ? pair(cx + dx, cy, 80) : [[cx + dx, cy]];
-  await gesture(contacts(0), contacts(20));
+  // A fresh two-finger stroke after a pinch scrolls the program under
+  // the midpoint. The zoomed viewport must stay still. Pan is explicit.
+  assert.equal(await page.isVisible('#pan-view'), control);
+  if (control) {
+    const [response] = await Promise.all([page.waitForResponse('**/input'),
+      gesture(pair(x + 22, y + 14, 80), pair(x + 22, y + 38, 80))]);
+    const wheel = response.request().postDataJSON();
+    assert.equal(wheel.type, 'scroll');
+    assert.equal(wheel.dy, -1);
+    close(wheel.x, .62);
+    close(wheel.y, .58);
+    assert.deepEqual(await box(), rect);
+    assert.equal(await page.innerText('#pan-view'), '平移');
+    await page.tap('#pan-view');
+    assert.equal(await page.innerText('#pan-view'), '平移中');
+    assert.equal(await page.isDisabled('#pad-drag'), true);
+  }
+  await gesture([[cx, cy]], [[cx + 20, cy]]);
   close((await box()).x, rect.x + 20);
+  if (control) {
+    await gesture(pair(cx, cy, 80), pair(cx - 20, cy, 80));
+    close((await box()).x, rect.x);
+    await page.touchscreen.tap(cx, cy);
+    assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'true');
+    assert.equal(host.inputs.length, initial + 2);
+    await page.tap('#pan-view');
+    assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
+    assert.equal(await page.isDisabled('#pad-drag'), false);
+    const [single] = await Promise.all([page.waitForResponse('**/input'),
+      gesture([[x + 22, y + 14]], [[x + 23, y - 36]])]);
+    const wheel = single.request().postDataJSON();
+    assert.equal(wheel.type, 'scroll');
+    assert.equal(wheel.dy, 2);
+    close(wheel.x, .62);
+    close(wheel.y, .58);
+    assert.deepEqual(await box(), rect);
+  }
   await gesture(pair(cx, cy, 32), pair(cx, cy, 240));
   assert.equal(await page.innerText('#magnification'), '500%');
   await gesture(pair(cx, cy, 240), pair(cx, cy, 32));
   assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+  assert.equal(await page.isVisible('#pan-view'), false);
   close((await box()).x, stage.x);
   close((await box()).width, stage.width);
 
@@ -180,21 +215,26 @@ async function checkGestures(page, host, control) {
   await page.tap('#zoom');
   close((await box()).width, stage.width);
   const swipe = () => gesture(pair(cx, cy + 18, 70), pair(cx, cy - 18, 70));
+  // An old host has no horizontal capability. Do not turn a little
+  // vertical drift during a sideways swipe into a vertical wheel event.
+  await gesture(pair(cx, cy, 70), pair(cx + 90, cy + 32, 70));
   if (control) {
     await Promise.all([page.waitForResponse('**/input'), swipe()]);
-    assert.deepEqual(host.inputs.slice(initial).map(input => input.type), ['tap', 'scroll']);
+    assert.deepEqual(host.inputs.slice(initial).map(input => input.type), ['tap', 'scroll', 'scroll', 'scroll']);
     assert.equal(host.inputs.at(-1).dy, 1);
     close(host.inputs.at(-1).x, .5);
     // A second finger during a drag releases the desktop button exactly
     // once. Cancelling the pair leaves neither a click nor pending motion.
     const seen = kind => page.waitForResponse(response => response.url() === origin + '/input'
       && response.request().postDataJSON().type === kind);
+    await page.tap('#pad-drag');
     await touch('touchStart', [[cx - 40, cy]]);
+    await page.clock.runFor(60);
     await Promise.all([seen('move'), touch('touchMove', [[cx - 30, cy]])]);
     await Promise.all([seen('release'), touch('touchStart', pair(cx, cy, 60))]);
     await touch('touchCancel');
     await page.touchscreen.tap(stage.x + 10, cy); // letterbox
-    assert.deepEqual(host.inputs.slice(initial + 2).map(input => input.type), ['down', 'move', 'release']);
+    assert.deepEqual(host.inputs.slice(initial + 4).map(input => input.type), ['down', 'move', 'release']);
 
     // A connection loss revokes the fingers on the last good view.
     // Moving those contacts must do nothing on recovery.
@@ -212,7 +252,7 @@ async function checkGestures(page, host, control) {
     await touch('touchMove', pair(cx, cy, 180));
     await touch('touchEnd');
     assert.equal(await page.innerText('#magnification'), '200%');
-    assert.equal(host.inputs.length, initial + 5);
+    assert.equal(host.inputs.length, initial + 7);
     await page.tap('#zoom');
   } else {
     await swipe();
@@ -220,6 +260,234 @@ async function checkGestures(page, host, control) {
   }
   assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
   await client.detach();
+}
+
+async function checkTouchScrolling(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 844, height: 390 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  host.horizontalScroll = true;
+  host.shortcuts = [{ title: '常用', items: [
+    { id: 'next_tag', label: '下一区' }, { id: 'show_desktop', label: '桌面' },
+  ] }];
+  host.swipes = { threshold: 60, bindings: [
+    { fingers: 3, direction: 'left', action: 'next_tag' }, // custom, reversed direction
+    { fingers: 3, direction: 'up', action: 'unlisted' },
+    { fingers: 4, direction: 'down', action: 'show_desktop' },
+  ] };
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, points = []) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+  });
+  const stage = await page.locator('#picture').boundingBox();
+  const x = stage.x + stage.width / 2, y = stage.y + stage.height / 2;
+  const pair = (dy = 0, dx = 0, span = 80) => [[x + dx - span / 2, y + dy], [x + dx + span / 2, y + dy]];
+  const move = async points => {
+    // Chromium can acknowledge a touch before dispatching its coalesced
+    // pointer moves. Advance the application clock only after delivery.
+    await page.evaluate(() => {
+      window.moved = new Promise(resolve => addEventListener('pointermove', () => resolve(true), { once: true }));
+    });
+    await touch('touchMove', points);
+    await page.waitForFunction(() => window.moved);
+    await page.clock.runFor(32);
+  };
+  const seen = predicate => page.waitForResponse(r => r.url().endsWith('/input') && predicate(r.request().postDataJSON()));
+  const scroll = (axis, ticks) => seen(action => action.type === 'scroll' && action[axis] === ticks);
+
+  // Tiny parallel drift is quiet. A short stroke with changing finger
+  // spacing is already useful. Lock its direction and its desktop target.
+  await touch('touchStart', pair());
+  await move(pair(-7, 1, 86));
+  assert.deepEqual(host.inputs, []);
+  await Promise.all([scroll('dy', 1), move(pair(-14, 2, 92))]);
+  await move(pair(-32, 28, 126));
+  await Promise.all([scroll('dy', 1), move(pair(-41, 54, 140))]);
+  await move(pair(-34, 60, 130));
+  await Promise.all([scroll('dy', -1), move(pair(-27, 62, 120))]);
+  await touch('touchEnd');
+  assert.deepEqual(host.inputs, [1, 1, -1].map(dy => ({ type: 'scroll', x: .5, y: .5, dy })));
+  assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+
+  // Preserve a fast stroke across the per-request bound, including its
+  // final frame if the first finger lifts before requestAnimationFrame.
+  await touch('touchStart', pair(0, 105));
+  await touch('touchMove', pair(0, -105));
+  await Promise.all([scroll('dx', 3), touch('touchEnd')]);
+  assert.deepEqual(host.inputs.slice(3).map(a => a.dx), [5, 3]);
+  await touch('touchStart', pair());
+  await Promise.all([scroll('dx', -1), move(pair(3, 20))]);
+  await touch('touchEnd');
+  // Both fingers move right, one by 3px and the other by 27px.
+  // This changes their span more than their midpoint but is still a swipe.
+  await touch('touchStart', pair());
+  await Promise.all([scroll('dx', -1), move(pair(0, 15, 104))]);
+  await touch('touchEnd');
+  assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+  // With one thumb nearly stationary, wait for a deliberate pinch.
+  const anchored = host.inputs.length;
+  await touch('touchStart', pair());
+  await move(pair(0, 13, 104));
+  await move(pair(0, 20, 120));
+  await touch('touchEnd');
+  assert.equal(await page.innerText('#magnification'), '150%');
+  assert.equal(host.inputs.length, anchored);
+  await page.tap('#zoom');
+
+  // A slow relay sees the first tick immediately. Merge only adjacent
+  // ticks, and leave the reversal and subsequent tap in order.
+  const blocked = host.inputs.length;
+  let release;
+  host.holdInput = new Promise(resolve => { release = resolve; });
+  await touch('touchStart', pair());
+  await Promise.all([page.waitForRequest('**/input'), move(pair(-13))]);
+  for (const dy of [-42, -70, -98, -126, -105]) await move(pair(dy));
+  await touch('touchEnd');
+  await page.touchscreen.tap(x, y);
+  assert.equal(host.inputs.length, blocked + 1);
+  const tapped = seen(input => input.type === 'tap');
+  release();
+  await tapped;
+  host.holdInput = null;
+  assert.deepEqual(host.inputs.slice(blocked).map(a => a.dy ?? a.type), [1, 4, -1, 'tap']);
+
+  // The leading finger crosses the tap threshold just before the second
+  // one touches down. Neither a remote press nor a long press may escape.
+  const staggered = host.inputs.length;
+  await touch('touchStart', [[x - 40, y + 10]]);
+  await move([[x - 40, y]]);
+  await touch('touchStart', pair());
+  await page.clock.runFor(600);
+  await Promise.all([scroll('dy', 1), move(pair(-20))]);
+  await touch('touchEnd');
+  assert.deepEqual(host.inputs.slice(staggered).map(a => a.type), ['scroll']);
+
+  // A short single-finger swipe starts after the grace period or flushes
+  // on lift. Never press a button, move the target, or switch axes.
+  for (const wait of [false, true]) {
+    const start = host.inputs.length;
+    await touch('touchStart', [[x, y]]);
+    await move([[x, y + 13]]);
+    assert.equal(host.inputs.length, start);
+    if (wait) {
+      await Promise.all([scroll('dy', -1), page.clock.runFor(30)]);
+      await Promise.all([scroll('dy', -2), move([[x + 85, y + 75]])]);
+      await Promise.all([scroll('dy', 1), move([[x + 90, y + 61]])]);
+      await touch('touchEnd');
+    } else await Promise.all([scroll('dy', -1), touch('touchEnd')]);
+    assert.deepEqual(host.inputs.slice(start), (wait ? [-1, -2, 1] : [-1])
+      .map(dy => ({ type: 'scroll', x: .5, y: .5, dy })));
+  }
+  await touch('touchStart', [[x, y]]);
+  await Promise.all([scroll('dx', 2), move([[x - 45, y + 1]])]);
+  await touch('touchEnd');
+  const cancelled = host.inputs.length;
+  await touch('touchStart', [[x, y]]);
+  await move([[x + 13, y]]);
+  await touch('touchCancel');
+  await page.clock.runFor(600);
+  assert.equal(host.inputs.length, cancelled);
+
+  // Only an explicit drag presses the left button. The next stroke scrolls.
+  await page.tap('#pad-drag');
+  await touch('touchStart', [[x, y]]);
+  await Promise.all([seen(a => a.type === 'move'), move([[x, y - 20]])]);
+  await Promise.all([seen(a => a.type === 'up'), touch('touchEnd')]);
+  assert.equal(await page.getAttribute('#pad-drag', 'aria-pressed'), 'false');
+  await touch('touchStart', [[x, y]]);
+  await Promise.all([scroll('dy', 1), move([[x, y - 20]])]);
+  await touch('touchEnd');
+  assert.deepEqual(host.inputs.slice(cancelled).map(a => a.type), ['down', 'move', 'up', 'scroll']);
+
+  // Keep the crosshair and magnification stationary when scrolling on
+  // the pad, even when the picture occupies only part of the screen.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.tap('#pointer-mode');
+  await page.tap('#zoom');
+  const pad = await page.locator('#pad-area').boundingBox();
+  const view = () => page.locator('#viewport').boundingBox();
+  const before = await view();
+  const contacts = dy => [140, 230].map(x => [x, pad.y + pad.height / 2 + dy]);
+  await touch('touchStart', contacts(0));
+  await Promise.all([scroll('dy', -1), move(contacts(18))]);
+  await touch('touchEnd');
+  assert.deepEqual(host.inputs.at(-1), { type: 'scroll', x: .5, y: .5, dy: -1 });
+  assert.deepEqual(await view(), before);
+  await page.tap('#zoom');
+  await page.tap('#pointer-mode');
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.tap('#details');
+  await page.tap('#gesture-help');
+  assert.match(await page.innerText('#swipe-help'), /3 指.*← 下一区/);
+  assert.doesNotMatch(await page.innerText('#swipe-help'), /unlisted/);
+  await page.tap('#close-info');
+
+  // Use only bindings announced for this desktop. Never commit on an
+  // update, a short stroke, a diagonal, a pullback or cancellation.
+  const multiple = (n, dx = 0, dy = 0) => Array.from({ length: n },
+    (_, i) => [x + dx + (i - (n - 1) / 2) * 40, y + dy]);
+  const initial = host.inputs.length;
+  for (const [dx, dy] of [[-45, 0], [-80, 74], [0, -80], [80, 0]]) {
+    await touch('touchStart', multiple(3));
+    await move(multiple(3, dx, dy));
+    await touch('touchEnd');
+  }
+  for (const cancel of [true, false]) {
+    await touch('touchStart', multiple(3));
+    await move(multiple(3, -75));
+    assert.match(await page.innerText('#swipe-preview'), /下一区/);
+    if (!cancel) await move(multiple(3, -8));
+    await touch(cancel ? 'touchCancel' : 'touchEnd');
+    assert.equal(await page.isVisible('#swipe-preview'), false);
+  }
+  assert.equal(host.inputs.length, initial);
+  for (const [n, dx, dy] of [[3, -65, 0], [4, 0, 80]]) {
+    await touch('touchStart', multiple(n));
+    await page.clock.runFor(600);
+    await move(multiple(n, dx, dy));
+    assert.equal(await page.isVisible('#swipe-preview'), true);
+    await Promise.all([seen(a => a.type === 'jwm'), touch('touchEnd')]);
+  }
+  assert.deepEqual(host.inputs.slice(initial), [
+    { type: 'jwm', action: 'next_tag' }, { type: 'jwm', action: 'show_desktop' },
+  ]);
+
+  // A fast stroke must not consume the next toolbar tap. Let Chromium
+  // deliver native events here without stepping the clock between moves.
+  await page.tap('#zoom');
+  const zoomed = await view();
+  const stroke = async dy => {
+    await touch('touchStart', [[x, y]]);
+    await touch('touchMove', [[x, y + dy]]);
+    await touch('touchEnd');
+  };
+  await Promise.all([scroll('dy', -3), stroke(86)]);
+  assert.deepEqual(await view(), zoomed);
+  const afterScroll = host.inputs.length;
+  await page.tap('#pan-view');
+  assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'true');
+  await stroke(-86);
+  assert.equal((await view()).y, zoomed.y - 86);
+  await page.tap('#pan-view');
+  assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
+  assert.equal(host.inputs.length, afterScroll);
+  await Promise.all([scroll('dy', 3), stroke(-86)]);
+  await page.tap('#pointer-mode');
+  assert.equal(await page.getAttribute('#pointer-mode', 'aria-pressed'), 'true');
+  assert.equal(await page.isVisible('#pan-view'), false);
+  assert.deepEqual(errors, []);
+  await client.detach();
+  await page.close();
+  console.log('Phone gestures passed axis lock, reversal, slow relay, zoomed trackpad and configured JWM swipes');
 }
 
 async function checkShortcutKeys(page, host, control) {
@@ -733,7 +1001,7 @@ async function checkMobileTools(page, host, control) {
   await page.keyboard.press('Escape');
   assert.equal(await page.isVisible('#disconnect'), true);
   assert.equal(await page.isVisible('#pointer-mode'), control);
-  assert.equal(await page.isVisible('#pad-drag'), false);
+  assert.equal(await page.isVisible('#pad-drag'), control);
   assert.equal(host.inputs.length, initial);
   if (!control) return;
 
@@ -1437,22 +1705,36 @@ async function checkDisplays(browser) {
   await page.tap('#zoom');
   for (const pad of [false, true]) {
     if (pad) await page.tap('#pointer-mode');
-    for (const [width, height] of [[280, 620], [320, 568], [345, 740], [460, 880], [844, 390], [390, 844]]) {
+    await page.tap('#zoom');
+    for (const [width, height] of [[280, 620], [320, 568], [345, 740], [460, 880], [660, 310], [844, 390], [390, 844]]) {
       await page.setViewportSize({ width, height });
       await checkLayout(page);
+      assert.equal(await page.isVisible('#pan-view'), !pad);
       const picker = await page.locator('#display-picker').boundingBox();
       assert(picker.width >= 44 && picker.height >= 44 && picker.x + picker.width <= width);
     }
+    await page.tap('#zoom');
   }
   await tap();
   await page.tap('#pointer-mode');
   const client = await page.context().newCDPSession(page);
   const touch = (type, points) => client.send('Input.dispatchTouchEvent', { type, touchPoints: points });
+  // Scrolling targets the same point as a tap on this cropped monitor,
+  // even when a fast move takes the fingertips beyond its top edge.
+  const pair = dy => [-35, 35].map((dx, id) => ({ id, x: x + dx, y: y + dy }));
+  await touch('touchStart', pair(0));
+  await touch('touchMove', pair(-130));
+  const [wheel] = await Promise.all([input('scroll'), touch('touchEnd', [])]);
+  const action = wheel.request().postDataJSON();
+  assert.equal(action.dy, 5);
+  assert(Math.abs(action.x - (1120 + 719.5) / 2559) < .002);
+  assert(Math.abs(action.y - (200 + 449.5) / 1599) < .002);
   // If a drag finishes while down is in flight, up carries the final
   // motion on the same monitor. A subsequent tap remains a separate edge.
   const drag = host.inputs.length;
   let acknowledge;
   host.holdInput = new Promise(resolve => { acknowledge = resolve; });
+  await page.tap('#pad-drag');
   await touch('touchStart', [{ x, y }]);
   await Promise.all([page.waitForRequest('**/input'), touch('touchMove', [{ x: x + 24, y }])]);
   await touch('touchMove', [{ x: x + 52, y }]);
@@ -1469,6 +1751,7 @@ async function checkDisplays(browser) {
   // Switch in the middle of a drag. A fresh JPEG must arrive before any
   // further input, and lifting the original finger must not click or move.
   const before = host.inputs.length;
+  await page.tap('#pad-drag');
   await touch('touchStart', [{ x, y }]);
   await Promise.all([input('move'), touch('touchMove', [{ x: x + 24, y }])]);
   let release;
@@ -1835,7 +2118,8 @@ async function checkNativeKeys(browser) {
   assert.equal(await page.textContent('#status'), host.remembered);
   await checkLayout(page);
   assert.equal(await page.locator('#key-switches button:visible').count(), 5);
-  assert.equal(await page.locator('#remote button:visible').count(), 9);
+  assert.equal(await page.locator('#remote button:visible').count(), 10);
+  assert.equal(await page.innerText('#pad-drag'), '拖动');
   assert.equal(await page.isVisible('#basic-keys'), false);
   await page.setViewportSize({ width: 844, height: 390 });
   const safe = await page.addStyleTag({ content: '#remote { padding: 0 47px 21px; }' });
@@ -1875,6 +2159,7 @@ async function checkNativeKeys(browser) {
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
+    await checkTouchScrolling(browser);
     await checkVideoReceiptPacing(browser);
     await checkVideoProgress(browser);
     for (const control of [false, true]) await exercise(browser, control);

@@ -638,10 +638,16 @@ eight-digit PIN session. Tap **断开** to disconnect. Stop sharing on the
 computer, or use **Forget paired phone** to revoke access. **Reopen** lets
 you share a saved display again after confirming this session’s permissions.
 
-Pinch to zoom from 1× to 5×. In control mode, use two fingers to pan
-while zoomed in. Tap the percentage to return to 1× and scroll with
-two fingers. Tap **直触** for a precision trackpad and **拖动** for a
-one-finger drag. Tap **更多** for navigation and editing shortcuts. Copy
+With control enabled, swipe with one or two fingers to scroll a page or
+terminal at any zoom level. Swipe down to read earlier output. Pinch to
+zoom from 1× to 5×, then lift your fingers before scrolling. Tap **平移**
+to move the magnified view and **平移中** to resume scrolling. Tap the
+percentage to return to 1×. Tap **拖动** to drag once, or **触控板** to
+aim a crosshair and scroll there with two fingers. On JWM, swipe
+left or right with three fingers to switch workspaces by default. Tap the
+device name to see the configured gestures.
+
+Tap **更多** for navigation and editing shortcuts. Copy
 and paste use the remote computer's clipboard. With the browser's
 [clipboard permission](docs/remote-control.md#optional-browser-permissions)
 enabled, tap **传输 → 从电脑复制到手机** to copy text to the phone.

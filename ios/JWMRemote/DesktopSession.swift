@@ -380,6 +380,10 @@ final class DesktopSession: ObservableObject {
             guard !isDraft || (!textPending && !composingDraft) else { return }
         }
         if case .move = action, case .move? = queue.last?.action { queue.removeLast() }
+        if let combined = queue.last?.action.mergingScroll(action) {
+            queue[queue.count - 1].action = combined
+            return
+        }
         if action == .release {
             dropPendingInput()
             guard held else { return }

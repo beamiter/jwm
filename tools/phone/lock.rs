@@ -17,6 +17,7 @@ const TIMEOUT: Duration = Duration::from_millis(1500);
 // Pairing and session work still perform their own short, fresh checks.
 const STANDBY_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY: &[u8] = b"{\"query\":\"get_system_ui\"}\n";
+const GESTURES: &[u8] = b"{\"query\":\"get_gesture\"}\n";
 
 pub(crate) struct LockGuard {
     reader: Option<BufReader<UnixStream>>,
@@ -41,6 +42,18 @@ impl LockGuard {
         Ok(response["success"]
             .as_bool()
             .ok_or("Invalid JWM response")?)
+    }
+
+    // Read the live bindings from the same desktop as the shortcut channel.
+    // An older WM may decline this optional query. Never guess its bindings.
+    pub(super) fn swipes(&mut self) -> RemoteResult<Option<super::shortcuts::Swipes>> {
+        let reader = self.reader.as_mut().ok_or("JWM session unavailable")?;
+        let reply = exchange(reader, GESTURES, Instant::now() + TIMEOUT)?;
+        Ok(if reply["success"] == true {
+            super::shortcuts::swipes(&reply["data"])
+        } else {
+            None
+        })
     }
 
     /// Unattended access needs a live lock monitor, even during login.
@@ -147,7 +160,8 @@ fn exchange(
         request,
         deadline.saturating_duration_since(Instant::now()),
     )?;
-    let reply = read_frame_until(reader, 4096, deadline)?;
+    let limit = if request == GESTURES { 64 * 1024 } else { 4096 };
+    let reply = read_frame_until(reader, limit, deadline)?;
     Ok(serde_json::from_slice(&reply)?)
 }
 

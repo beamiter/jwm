@@ -17,6 +17,7 @@
   const trackpad = byId("trackpad");
   const pointerMode = byId("pointer-mode");
   const padDrag = byId("pad-drag");
+  const panToggle = byId("pan-view");
   const focusMode = byId("focus-mode");
   const mark = byId("touch-mark");
   const aim = byId("aim");
@@ -178,6 +179,7 @@
     setTrackpad(false);
     byId("controls").hidden = !allowed;
     byId("typing-help").hidden = !allowed;
+    byId("horizontal-help").hidden = !session.horizontalScroll;
     setupShortcuts(allowed ? session.shortcuts : null);
     const names = { clipboard: "剪贴板", files: "文件", audio: "电脑声音", wake: "唤醒", direct: "局域网直连" };
     const extras = Object.keys(names).filter(key => allowed && session.services[key]).map(key => names[key]);
@@ -482,7 +484,8 @@
       displayChoice.value = session.monitor ? String(session.layout.monitors.indexOf(session.monitor)) : "all";
     }
     zoom.disabled = focusMode.disabled = !value;
-    padDrag.disabled = trackpad.disabled = !value || !session.control;
+    panToggle.disabled = trackpad.disabled = !value || !session.control;
+    padDrag.disabled = panToggle.disabled || panMode;
     aim.hidden = !value || !cursor;
     if (value && cursor) moveAim();
     for (const button of document.querySelectorAll("#controls button, #tool-row button")) {
@@ -790,6 +793,8 @@
       remembered: data.remembered, automatic: data.automatic, token: data.token, queue: [], failures: 0, generation: 0,
       imageBytes: 0, unchanged: 0, showBookmark,
       layout: monitorLayout(data.layout), monitor: null, shortcuts: data.jwm_shortcuts,
+      horizontalScroll: data.horizontal_scroll === true,
+      swipes: swipeBindings(data.jwm_shortcuts, data.jwm_swipes),
       textLimit: data.text_limit === 128 ? 128 : 32,
       unicode: data.unicode_input === true,
       zoomDetail: data.zoom_detail === true, detailRetry: 0,
@@ -1092,8 +1097,9 @@
   const textLength = text => Array.from(text).length;
   const cost = action => action.type === "text" ? textLength(action.text) : 1;
 
-  // Coalesce only adjacent motion or printable text behind an in-flight
-  // request. Never delay the first key or combine text across a shortcut.
+  const maxScroll = 5; // Host limit per input batch.
+  // Coalesce adjacent motion, wheel ticks or text behind an in-flight
+  // request. Never delay the first input or merge across a shortcut.
   function send(action) {
     if (!canControl()) return;
     // Keep a confirmed IME candidate ahead of the next key or pointer action.
@@ -1117,6 +1123,16 @@
     if (previous?.type === "move") {
       const samePoint = previous.x === action.x && previous.y === action.y;
       if (action.type === "move" || (samePoint && (clickTarget || action.type === "up"))) queue.pop();
+    }
+    if (action.type === "scroll" && previous?.type === "scroll" &&
+        previous.x === action.x && previous.y === action.y) {
+      const axis = action.dx ? "dx" : "dy";
+      if (previous[axis] * action[axis] > 0) {
+        const total = previous[axis] + action[axis];
+        previous[axis] = Math.max(-maxScroll, Math.min(maxScroll, total));
+        if (previous[axis] === total) return true;
+        action[axis] = total - previous[axis];
+      }
     }
     // Reserve room for one complete paste. Keep the action backlog bounded
     // separately so a slow link cannot collect hundreds of special keys.
@@ -1217,10 +1233,13 @@
   }
 
   const fingers = new Map();
+  const swipePreview = byId("swipe-preview");
   let gesture;
   function resetGesture() {
+    swipePreview.hidden = true;
     if (dragArmed) armDrag(false);
     clearTimeout(gesture?.hold);
+    clearTimeout(gesture?.settle);
     if (gesture?.frame != null) cancelAnimationFrame(gesture.frame);
     fingers.clear();
     gesture = null;
@@ -1444,6 +1463,7 @@
     }
     const changed = next !== factor;
     factor = next;
+    if (toggle) setPanMode(false);
     // Lay out the image at its final size. A scaled compositor layer can
     // keep the original low-resolution raster even after a sharper decode.
     if (changed) fitDisplay();
@@ -1464,7 +1484,7 @@
     const target = session.lastTarget;
     const recent = target && performance.now() - target.time < 8000;
     setZoom(factor > 1 ? 1 : 2.5, { anchor: cursor || (recent && target) });
-    if (factor > 1) notice(cursor ? "滑动准星，画面随之移动" : session.control ? "双指平移" : "单指平移");
+    if (factor > 1) notice(cursor ? "双指滚动，准星靠边可平移" : session.control ? "单指滚动内容 · 点「平移」移动视窗" : "单指平移");
     else byId("notice").hidden = true;
   });
 
@@ -1552,12 +1572,13 @@
   }
 
   function setTrackpad(enabled) {
-    armDrag(false);
     cursor = null;
     if (enabled) moveAim();
+    armDrag(false);
+    setPanMode(false);
+    padDrag.hidden = !session?.control;
     trackpad.checked = Boolean(cursor);
     remote.toggleAttribute("data-pad", Boolean(cursor));
-    padDrag.hidden = !cursor;
     pointerMode.setAttribute("aria-pressed", String(Boolean(cursor)));
     pointerMode.title = cursor ? "切换到直触" : "切换到触控板";
     byId("pad-buttons").hidden = !cursor;
@@ -1576,18 +1597,39 @@
     setTrackpad(!cursor);
   });
 
-  // Arm one relative drag. Neither arming nor a stationary touch presses
-  // the remote button. Start at the crosshair, not at the fingertip.
+  // Panning is local and stays enabled across strokes, even after a
+  // pointer cancellation. Leaving zoom or direct touch clears the mode.
+  let panMode = false;
+  function setPanMode(enabled) {
+    panToggle.hidden = !session?.control || !!cursor || factor === 1;
+    panMode = enabled && !panToggle.hidden;
+    padDrag.disabled = !session?.ready || !session.control || panMode;
+    panToggle.setAttribute("aria-pressed", String(panMode));
+    panToggle.textContent = panMode ? "平移中" : "平移";
+    panToggle.title = panMode ? "关闭平移，恢复直触" : "平移视窗";
+  }
+  panToggle.addEventListener("click", () => {
+    if (gesture || !canControl() || cursor || factor === 1) return;
+    typing.blur();
+    armDrag(false);
+    setPanMode(!panMode);
+    notice(panMode ? "滑动只移动视窗 · 再点「平移中」退出" : "已恢复直触");
+  });
+
+  // Arm one drag from the fingertip (direct) or crosshair (trackpad).
+  // Neither arming nor a stationary touch presses the remote button.
   let dragArmed = false;
   function armDrag(enabled) {
     if (dragArmed && !enabled) byId("notice").hidden = true;
     dragArmed = enabled;
     padDrag.textContent = enabled ? "取消" : "拖动";
+    padDrag.title = enabled ? "取消拖动" : cursor ? "在准星处拖动一次" : "在指下拖动一次";
+    padDrag.setAttribute("aria-label", padDrag.title);
     padDrag.setAttribute("aria-pressed", String(enabled));
     if (enabled) notice("滑动拖拽，抬手松开");
   }
   padDrag.addEventListener("click", () => {
-    if (!cursor || gesture || !canControl()) return;
+    if (panMode || gesture || !canControl()) return;
     typing.blur();
     armDrag(!dragArmed);
   });
@@ -1604,10 +1646,38 @@
   function pair() {
     const [a, b] = fingers.values();
     return {
+      a, b,
       x: (a.clientX + b.clientX) / 2,
       y: (a.clientY + b.clientY) / 2,
       distance: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
     };
+  }
+
+  // Start and reverse after a short, deliberate movement. Subsequent
+  // notches are further apart so a long stroke remains easy to control.
+  const firstStep = 12, wheelStep = 28;
+  function scrollAxis(dx, dy, horizontal = true, vertical = true) {
+    if (vertical && dy >= Math.max(firstStep, dx * 1.25)) return "dy";
+    if (horizontal && session.horizontalScroll && dx >= Math.max(firstStep, dy * 1.25)) return "dx";
+  }
+
+  function scrollStroke(g, x, y) {
+    const travel = g.axis === "dx" ? g.x - x : g.y - y;
+    if (!g.sign || (g.peak - travel) * g.sign >= firstStep) {
+      g.sign = Math.sign(travel - g.peak);
+      g.next = g.peak + g.sign * firstStep;
+    }
+    if ((travel - g.peak) * g.sign > 0) g.peak = travel;
+    const past = (travel - g.next) * g.sign;
+    if (past < 0) return;
+    let ticks = 1 + Math.floor(past / wheelStep);
+    g.next += g.sign * ticks * wheelStep;
+    // A fast move can span more than one batch before the next refresh.
+    while (ticks > 0) {
+      const batch = Math.min(ticks, maxScroll);
+      if (!send({ type: "scroll", [g.axis]: g.sign * batch, ...g.target })) break;
+      ticks -= batch;
+    }
   }
 
   // Both pointers can move in one display tick. Sample them together so
@@ -1616,21 +1686,30 @@
     const g = gesture;
     g.frame = null;
     const now = pair();
-    const span = now.distance - g.distance;
     if (g.mode === "pair") {
-      // Allow small changes in finger spacing during a parallel swipe.
-      const drift = Math.hypot(now.x - g.x, now.y - g.y);
-      if (Math.abs(span) >= Math.max(8, drift * .3)) g.mode = "pinch";
-      else if (g.scroll && Math.abs(g.y - now.y) >= 28) g.mode = "scroll";
-    }
-    if (g.mode === "scroll") {
-      const dy = Math.max(-5, Math.min(5, Math.trunc((g.y - now.y) / 28)));
-      if (dy) {
-        g.y -= dy * 28;
-        send({ type: "scroll", dy, ...g.scroll });
+      const dx = Math.abs(now.x - g.x), dy = Math.abs(now.y - g.y);
+      const drift = Math.hypot(dx, dy), span = Math.abs(now.distance - g.distance);
+      const ax = now.a.clientX - g.a.clientX, ay = now.a.clientY - g.a.clientY;
+      const bx = now.b.clientX - g.b.clientX, by = now.b.clientY - g.b.clientY;
+      const a = Math.hypot(ax, ay), b = Math.hypot(bx, by);
+      // Parallel fingers can travel at different speeds, changing the
+      // span dramatically. A stationary thumb needs a bigger pinch.
+      const both = Math.min(a, b) >= 2;
+      const parallel = both && ax * bx + ay * by >= .5 * a * b;
+      if (!parallel && span >= Math.max(both ? 10 : 28, drift * 1.2)) {
+        g.mode = "pinch";
+      } else if (g.target) {
+        // Lock only when both fingers are travelling along the same axis.
+        if (!both) return;
+        g.axis = scrollAxis(dx, dy, ax * bx > 0, ay * by > 0);
+        if (!g.axis) return;
+        g.mode = "scroll";
+        g.peak = 0;
+      } else if (!g.pan) {
+        return;
       }
-      return;
     }
+    if (g.mode === "scroll") return scrollStroke(g, now.x, now.y);
     // Keep the desktop point under the original midpoint attached to the
     // moving midpoint, even when scaling and panning in one gesture.
     const requested = g.mode === "pinch" ? g.factor * now.distance / Math.max(1, g.distance) : g.factor;
@@ -1644,7 +1723,55 @@
     }
   }
 
+  function swipeBindings(groups, data) {
+    if (!Array.isArray(groups) || !Array.isArray(data?.bindings) ||
+        !Number.isFinite(data.threshold) || data.threshold <= 0) return null;
+    const items = groups.flatMap(group => group.items);
+    const bindings = [];
+    for (const binding of data.bindings) {
+      if (!binding) continue;
+      const { fingers, direction, action } = binding;
+      const item = items.find(item => item.id === action);
+      if (item && [3, 4, 5].includes(fingers) && ["left", "right", "up", "down"].includes(direction)) {
+        bindings.push({ fingers, direction, action, label: item.label });
+      }
+    }
+    return bindings.length ? { threshold: data.threshold, bindings } : null;
+  }
+
+  // All contacts must agree. Pulling back, adding a finger after the
+  // stroke, or cancelling before lift must not switch a workspace.
+  function swipeChoice() {
+    const { threshold, bindings } = session.swipes;
+    const deltas = Array.from(fingers, ([id, p]) => {
+      const start = gesture.starts.get(id);
+      return { x: p.clientX - start.clientX, y: p.clientY - start.clientY };
+    });
+    const mean = axis => deltas.reduce((sum, p) => sum + p[axis], 0) / deltas.length;
+    const dx = mean("x"), dy = mean("y");
+    const horizontal = Math.abs(dx) >= Math.abs(dy);
+    const travel = horizontal ? dx : dy;
+    if (Math.abs(travel) < Math.max(threshold, 1.5 * Math.abs(horizontal ? dy : dx)) ||
+        !deltas.every(p => Math.sign(travel) * (horizontal ? p.x : p.y) >= threshold / 2)) return;
+    const direction = horizontal ? (dx < 0 ? "left" : "right") : (dy < 0 ? "up" : "down");
+    return bindings.find(b => b.fingers === fingers.size && b.direction === direction);
+  }
+
+  function beginSwipe() {
+    const g = gesture;
+    if (!canControl() || !session.swipes || fingers.size > 5 ||
+        !(g.mode === "pair" && g.target || g.mode === "swipe") || g.moved ||
+        (!cursor && !Array.from(fingers.values()).every(p => point(p)))) return resetGesture();
+    if (g.frame != null) cancelAnimationFrame(g.frame);
+    gesture = { mode: "swipe", starts: new Map(fingers) };
+  }
+
   surface.addEventListener("contextmenu", event => event.preventDefault());
+  // Pointer events handle every touch on the picture. Stop the browser's
+  // own fling here or it can consume the first toolbar tap after a swipe.
+  surface.addEventListener("touchstart", event => {
+    if (event.cancelable) event.preventDefault();
+  }, { passive: false });
   surface.addEventListener("pointerdown", event => {
     if (!session?.ready || document.hidden || info.open || event.button !== 0) return;
     // After a cancelled pinch, a replacement finger is not a fresh tap.
@@ -1654,14 +1781,15 @@
     surface.setPointerCapture(event.pointerId);
     fingers.set(event.pointerId, event);
     if (fingers.size === 1) {
-      if (!session.control || !start) {
+      const pan = !session.control || panMode;
+      if (pan || !start) {
         gesture = {
-          mode: session.control ? "wait" : "pan",
+          mode: pan ? "pan" : "wait",
           x: event.clientX - panX, y: event.clientY - panY,
         };
         return;
       }
-      gesture = { start, last: event, mode: dragArmed ? "pending" : "tap" };
+      gesture = { start, last: event, mode: dragArmed ? "pending" : "tap", settleUntil: performance.now() + 45 };
       if (dragArmed) {
         byId("notice").hidden = true;
         return;
@@ -1670,15 +1798,19 @@
         gesture.mode = "done";
         send({ type: "right", ...start });
       }, 550);
-    } else {
+    } else if (fingers.size === 2) {
       clearTimeout(gesture.hold);
+      clearTimeout(gesture.settle);
       if (gesture.mode === "drag") send({ type: "release" });
-      if (fingers.size !== 2 || !gesture) return interrupt();
+      if (!gesture) return;
       if (dragArmed) armDrag(false);
       const rect = stage.getBoundingClientRect();
       const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
       const initial = pair();
-      const scroll = factor === 1 && gesture.mode === "tap" && start
+      // Zoom only changes the hit test. A fresh two-finger stroke still
+      // scrolls the program under the midpoint unless pan was explicit.
+      const pan = gesture.mode === "pan";
+      const target = (gesture.mode === "tap" || gesture.mode === "move" || gesture.mode === "scroll") && start
         && (cursor || point({ clientX: initial.x, clientY: initial.y }));
       // Fingers below the picture are operating the pad. Magnify the
       // aimed pixel there, and keep direct pinches under the fingertips.
@@ -1689,30 +1821,77 @@
         screenY = image.top + cursor.y * image.height - cy;
       }
       gesture = {
-        mode: "pair", ...initial, factor, screenX, screenY, scroll,
+        mode: "pair", ...initial, factor, screenX, screenY, target, pan,
         anchorX: (screenX - panX) / factor,
         anchorY: (screenY - panY) / factor,
       };
-    }
+    } else beginSwipe();
   });
 
   surface.addEventListener("pointermove", event => {
     if (!fingers.has(event.pointerId)) return;
     fingers.set(event.pointerId, event);
+    if (gesture.mode === "swipe") {
+      const start = gesture.starts.get(event.pointerId);
+      if (Math.hypot(start.clientX - event.clientX, start.clientY - event.clientY) >= firstStep) gesture.moved = true;
+      const choice = swipeChoice();
+      if (gesture.choice === choice) return;
+      gesture.choice = choice;
+      swipePreview.hidden = !choice;
+      if (choice) swipePreview.textContent = "松手执行 · " + choice.label;
+      return;
+    }
     if (fingers.size === 2) {
+      const start = gesture.a.pointerId === event.pointerId ? gesture.a : gesture.b;
+      if (Math.hypot(start.clientX - event.clientX, start.clientY - event.clientY) >= firstStep) gesture.moved = true;
       gesture.frame ??= requestAnimationFrame(updatePair);
       return;
     }
+    moveFinger(event);
+  });
+
+  function moveFinger(event, settled = false) {
     if (gesture.mode === "pan") {
       if (factor > 1) setZoom(factor, { x: event.clientX - gesture.x, y: event.clientY - gesture.y });
       return;
     }
     if (gesture.mode === "tap" || gesture.mode === "pending") {
       const { clientX, clientY } = gesture.last;
-      if (Math.hypot(clientX - event.clientX, clientY - event.clientY) < (cursor ? 4 : 8)) return;
+      const distance = Math.hypot(clientX - event.clientX, clientY - event.clientY);
+      if (distance < (cursor ? 4 : 8)) return;
       clearTimeout(gesture.hold);
-      gesture.mode = cursor && !dragArmed ? "move" : "drag";
-      if (gesture.mode === "drag") send({ type: "down", ...gesture.start });
+      // The first finger can travel a little before the second lands.
+      // Buffer only that small initial movement, never a click or armed drag.
+      const remaining = gesture.settleUntil - performance.now();
+      if (!settled && event.pointerType === "touch" && gesture.mode === "tap" && distance < 16 && remaining > 0) {
+        const g = gesture;
+        g.pendingMove = event;
+        g.settle ??= setTimeout(() => {
+          if (gesture === g) moveFinger(g.pendingMove, true);
+        }, remaining);
+        return;
+      }
+      clearTimeout(gesture.settle);
+      gesture.pendingMove = null;
+      if (dragArmed || (!cursor && event.pointerType !== "touch")) {
+        gesture.mode = "drag";
+        send({ type: "down", ...gesture.start });
+      } else if (cursor) {
+        gesture.mode = "move";
+      } else {
+        // Keep the wheel over the original window even if the finger
+        // crosses a split or leaves the magnified picture.
+        gesture.mode = "scroll";
+        gesture.target = gesture.start;
+        gesture.x = clientX;
+        gesture.y = clientY;
+        gesture.peak = 0;
+      }
+    }
+    if (gesture?.mode === "scroll") {
+      gesture.axis ??= scrollAxis(Math.abs(gesture.x - event.clientX), Math.abs(gesture.y - event.clientY));
+      if (gesture.axis) scrollStroke(gesture, event.clientX, event.clientY);
+      return;
     }
     if (cursor && (gesture?.mode === "move" || gesture?.mode === "drag")) {
       const previous = gesture.last;
@@ -1720,14 +1899,21 @@
       moveAim(event.clientX - previous.clientX, event.clientY - previous.clientY);
       send({ type: "move", ...cursor });
     } else if (gesture?.mode === "drag") send({ type: "move", ...point(event, true) });
-  });
+  }
 
   surface.addEventListener("pointerup", event => {
     if (!fingers.has(event.pointerId)) return;
+    if (gesture.mode === "swipe") {
+      const choice = swipeChoice();
+      resetGesture();
+      if (choice) runShortcut(choice.action);
+      return;
+    }
     if (gesture.frame != null) {
       cancelAnimationFrame(gesture.frame);
       updatePair();
     }
+    if (gesture?.pendingMove) moveFinger(gesture.pendingMove, true);
     if (!gesture) return;
     const action = gesture.mode;
     const start = gesture.start;
@@ -1908,6 +2094,16 @@
   moreKeys.addEventListener("click", () => selectKeyPage(moreKeys.getAttribute("aria-expanded") === "true" ? "basic" : "extra"));
   jwmToggle.addEventListener("click", () => selectKeyPage(jwmKeys.hidden ? "jwm" : "basic"));
 
+  function runShortcut(id) {
+    if (!canControl()) return;
+    if (gesture || dragArmed) interrupt();
+    if (!send({ type: "jwm", action: id })) return;
+    // Leave the arrows, keyboard, Esc and Enter ready for the open panel.
+    if (["app_launcher", "window_switcher", "clipboard_picker", "control_center",
+      "notification_center", "calendar", "layout_picker", "monitor_layout",
+      "toggle_expose", "toggle_tags_overview", "restore_preview"].includes(id)) keyPage("extra");
+  }
+
   function showGroup(group, selected) {
     for (const tab of jwmGroups.children) tab.setAttribute("aria-pressed", String(tab === selected));
     jwmKeys.setAttribute("aria-label", "JWM · " + group.title);
@@ -1931,15 +2127,7 @@
         button.append(icon);
       }
       button.append(label);
-      button.addEventListener("click", () => {
-        if (!canControl()) return;
-        if (gesture || dragArmed) interrupt();
-        send({ type: "jwm", action: id });
-        // Leave the arrows, keyboard, Esc and Enter ready for the open panel.
-        if (["app_launcher", "window_switcher", "clipboard_picker", "control_center",
-          "notification_center", "calendar", "layout_picker", "monitor_layout",
-          "toggle_expose", "toggle_tags_overview", "restore_preview"].includes(id)) keyPage("extra");
-      });
+      button.addEventListener("click", () => runShortcut(id));
       jwmKeys.append(button);
     }
   }
@@ -1950,7 +2138,19 @@
     jwmGroups.replaceChildren();
     const available = Array.isArray(groups) && groups.length > 0;
     jwmToggle.hidden = byId("jwm-help").hidden = !available;
+    const help = byId("swipe-help");
+    help.hidden = !available || !session.swipes;
+    help.replaceChildren();
     if (!available) return;
+    if (session.swipes) {
+      const arrow = { left: "←", right: "→", up: "↑", down: "↓" };
+      for (const n of [3, 4, 5]) {
+        const items = session.swipes.bindings.filter(b => b.fingers === n);
+        if (items.length) help.append(n + " 指  " + items.map(b => arrow[b.direction] + " " + b.label).join("　"),
+          document.createElement("br"));
+      }
+      help.append("一起滑动，看到提示后松手执行，滑回起点取消。");
+    }
     for (const group of groups) {
       const tab = document.createElement("button");
       tab.type = "button";

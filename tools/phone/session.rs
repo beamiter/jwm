@@ -688,6 +688,7 @@ impl Session {
                 (None, true) => self.temporary_permissions,
             };
             let permissions = self.desktop.approved_permissions(permissions);
+            let shortcuts = control && self.jwm_shortcuts;
             let mut info = serde_json::json!({
                 "token": token, "browser_id": browser, "allow_input": control, "relayed": self.relayed,
                 "session_seconds": SESSION_LIMIT.as_secs(), "idle_seconds": IDLE.as_secs(),
@@ -696,7 +697,9 @@ impl Session {
                 "can_unlock": control && self.automatic().and_then(|a| a.lock_keyboard.as_ref())
                     .is_some_and(|key| browser.as_deref().and_then(|id| self.device.as_ref()?.member(id))
                         .is_some_and(|b| b.fingerprint() == *key)),
-                "jwm_shortcuts": (control && self.jwm_shortcuts).then_some(shortcuts::GROUPS),
+                "jwm_shortcuts": shortcuts.then_some(shortcuts::GROUPS),
+                "jwm_swipes": if shortcuts { self.guard.swipes()? } else { None },
+                "horizontal_scroll": control,
                 "text_limit": MAX_PHONE_TEXT_CHARS,
                 "unicode_input": control,
                 "zoom_detail": true,

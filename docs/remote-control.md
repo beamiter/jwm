@@ -426,11 +426,12 @@ removing or changing its route. Other shares can stay connected. Keep
    For a one-time session, open the displayed address manually and enter
    the eight-digit PIN within two minutes. Five incorrect PINs end the
    invitation. A PIN never adds a remembered phone.
-4. Tap to click, hold to right-click, drag to move a selection or window,
-   and swipe with two fingers to scroll at the original scale. Pinch to
-   zoom from 1× to 5× around the midpoint of your fingers, or tap the
-   magnifier for 2.5×. Pan with two fingers in control mode or one in
-   view-only mode. Tap the percentage to restore the original view. The keyboard
+4. Tap to click, hold to right-click, and swipe with one or two fingers
+   to scroll. Tap **拖动** before dragging a selection or window. Pinch
+   to zoom from 1× to 5× around the midpoint of your fingers, or tap the
+   magnifier for 2.5×. Tap **平移** to pan and **平移中** to exit pan mode.
+   In view-only mode, slide one finger to pan directly.
+   Tap the percentage to restore the original view. The keyboard
    supports native phone Chinese input, printable ASCII available in the
    host's first keyboard group and navigation keys. Keyboard events reach the focused X11 window even
    on another monitor. The monitor bounds apply to the image and pointer.
@@ -489,6 +490,29 @@ On wide phones in landscape, the controls stay on the sides as you open
 and close shortcut panels. Tap the device name or the info icon for
 session details and gesture help.
 
+In direct touch mode, swipe down with one finger on the text in Frost
+to read older output. Swipe up to return to newer lines or read further
+down a web page. You can also slide two fingers together. Swipe sideways
+to scroll a wide table on supported hosts. The initial movement picks the
+scroll axis. Wheel events stay at the original touch point or two-finger
+midpoint even if you slide out of the panel. The remote application
+controls how far each wheel step scrolls.
+
+After pinching, lift your fingers and start a fresh swipe to scroll at
+the new zoom level. To move the magnified view, tap **平移** and slide
+one or two fingers. This stays on across strokes and keeps taps local.
+Tap **平移中** to resume direct touch, or tap the percentage to reset
+the view. To select text or drag a window, tap **拖动** and drag from
+the desired starting point. Lifting your finger restores scrolling.
+
+With control enabled on JWM, swipe three fingers left or right to switch
+workspaces by default. Lift when the action appears, or slide back to
+cancel. The phone reads the host's three- to five-finger bindings and
+threshold on connection. Only actions available through the JWM shortcut
+panel are offered. The default four-finger horizontal swipe switches one
+window per gesture. Reconnect after changing the bindings. If the phone
+reserves a gesture for the system, use the JWM panel instead.
+
 Tap the four corners icon to hide the toolbars. Tap the floating button
 in the upper right or press Escape on a physical keyboard to restore them.
 For small targets, tap **触控板** or turn on
@@ -498,8 +522,8 @@ Slide on the pad to keep your finger clear of the picture. Pinch there
 to zoom around the crosshair, or pinch the picture to zoom around the
 midpoint of your fingers. Tap or hold to left- or right-click at the
 crosshair. Use **双击** to send both
-clicks in one request. The mouse buttons also scroll at the crosshair
-even when zoomed. In landscape, tap **快捷键** to show these buttons.
+clicks in one request. Two-finger swipes and the wheel buttons scroll at
+the crosshair at any zoom level. In landscape, tap **快捷键** to show these buttons.
 The magnifier zooms to 250% around the crosshair or a direct tap within
 the last eight seconds.
 To drag, place the crosshair, tap **拖动**, then slide one finger.
@@ -700,7 +724,8 @@ util-linux. These tests use local servers only.
 
 With Playwright and Chromium installed, run
 `node scripts/test-remote-phone-browser.cjs` to check touch layouts,
-data saving and recovery against a simulated desktop.
+one- and two-finger scrolling, pan mode, dragging, configured JWM swipes, data saving and recovery
+against a simulated desktop.
 
 On Linux with Python 3.12+, python-xlib, Playwright Chromium, iproute2,
 nftables and unprivileged user namespaces, run the following against a

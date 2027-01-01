@@ -154,15 +154,44 @@ impl PhoneLayout {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PhoneInput {
-    Tap { x: f64, y: f64 },
-    Double { x: f64, y: f64 },
-    Right { x: f64, y: f64 },
-    Move { x: f64, y: f64 },
-    Down { x: f64, y: f64 },
-    Up { x: f64, y: f64 },
-    Scroll { x: f64, y: f64, dy: i8 },
-    Key { key: String },
-    Text { text: String },
+    Tap {
+        x: f64,
+        y: f64,
+    },
+    Double {
+        x: f64,
+        y: f64,
+    },
+    Right {
+        x: f64,
+        y: f64,
+    },
+    Move {
+        x: f64,
+        y: f64,
+    },
+    Down {
+        x: f64,
+        y: f64,
+    },
+    Up {
+        x: f64,
+        y: f64,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        dx: i8,
+        #[serde(default)]
+        dy: i8,
+    },
+    Key {
+        key: String,
+    },
+    Text {
+        text: String,
+    },
     Release {},
 }
 
@@ -762,12 +791,18 @@ fn pointer_events(input: PhoneInput, (width, height): (u16, u16)) -> RemoteResul
         }),
         // Release only a press made by this injector, even after a remap.
         Up { .. } => events.push(InputEvent::ReleaseAll),
-        Scroll { dy, .. } => {
-            if !(1..=5).contains(&dy.unsigned_abs()) {
-                return Err("invalid phone scroll distance".into());
-            }
-            for _ in 0..dy.unsigned_abs() {
-                events.extend(click(if dy > 0 { 5 } else { 4 }));
+        Scroll { dx, dy, .. } => {
+            // Both desktop injectors use logical wheel buttons 4–7.
+            // A phone gesture locks to one axis and at most five detents.
+            let (button, ticks) = match (dx, dy) {
+                (0, -5..=-1) => (4, -dy),
+                (0, 1..=5) => (5, dy),
+                (-5..=-1, 0) => (6, -dx),
+                (1..=5, 0) => (7, dx),
+                _ => return Err("invalid phone scroll distance".into()),
+            };
+            for _ in 0..ticks {
+                events.extend(click(button));
             }
         }
         Move { .. } => {}
@@ -1222,10 +1257,24 @@ mod tests {
             assert_eq!(events[0], Pointer { x: 0, y: 0 });
             assert_eq!(&events[1..], edges);
         }
-        let scroll = |dy| pointer_events(PhoneInput::Scroll { x: 1., y: 0., dy }, (8, 4));
-        for (dy, button) in [(-5, 4), (2, 5)] {
-            let batch = scroll(dy).unwrap();
-            assert_eq!(batch.len(), 1 + usize::from(dy.unsigned_abs()) * 2);
+        let scroll = |dx, dy| {
+            pointer_events(
+                PhoneInput::Scroll {
+                    x: 1.,
+                    y: 0.,
+                    dx,
+                    dy,
+                },
+                (8, 4),
+            )
+        };
+        for (dx, dy, button) in [(0, -5, 4), (0, 2, 5), (-2, 0, 6), (5, 0, 7)] {
+            let batch = scroll(dx, dy).unwrap();
+            assert_eq!(batch[0], Pointer { x: 7, y: 0 });
+            assert_eq!(
+                batch.len(),
+                1 + usize::from(dx.unsigned_abs() + dy.unsigned_abs()) * 2
+            );
             for pair in batch[1..].chunks_exact(2) {
                 assert_eq!(
                     pair,
@@ -1242,9 +1291,11 @@ mod tests {
                 );
             }
         }
-        for dy in [i8::MIN, -6, 0, 6, i8::MAX] {
-            assert!(scroll(dy).is_err());
+        for ticks in [i8::MIN, -6, 0, 6, i8::MAX] {
+            assert!(scroll(0, ticks).is_err());
+            assert!(scroll(ticks, 0).is_err());
         }
+        assert!(scroll(1, -1).is_err());
     }
 
     #[test]

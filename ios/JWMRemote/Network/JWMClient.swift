@@ -207,6 +207,8 @@ extension JWMGrant {
         case .jwm(let id):
             guard shortcuts.contains(where: { $0.items.contains { $0.id == id } })
             else { throw JWMError.http(422) }
+        case .scroll(_, _, let dx, _) where dx != 0 && !horizontalScroll:
+            throw JWMError.http(422)
         default: break
         }
         // A release must always get through, including during a layout change.

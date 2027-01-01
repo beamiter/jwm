@@ -284,7 +284,7 @@ struct ConnectionView: View {
             step("1", "在电脑上开启共享", "按 Alt + R 打开 Remote Control，再按 Ctrl + P 选择 Share with phone。")
             step("2", "选择连接方式和权限", "同一局域网选 Trusted Wi-Fi，跨网络选 Internet relay。选好屏幕后，选择仅查看或允许控制。")
             step("3", "配对并核对证书", "扫描电脑上的二维码，按提示输入 8 位配对码。遇到自签名证书时，请逐位核对 SHA-256 指纹。")
-            step("4", "操作远程桌面", "轻点单击，长按右击，单指拖动。双指滚动或捏合缩放，放大后用双指平移。")
+            step("4", "操作远程桌面", "轻点单击，长按右击。单指或双指滑动滚动内容，捏合缩放。放大后点「平移」移动视窗，再点一次退出。点「拖动」可拖选一次。")
             action("扫描二维码", symbol: "qrcode.viewfinder", primary: true) { page = .camera }
         }
     }

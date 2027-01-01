@@ -71,6 +71,65 @@ final class DesktopViewportTests: XCTestCase {
     }
 
     @MainActor
+    func testZoomedTrackpadScrollKeepsCrosshairAndCancelsHold() async {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        let canvas = DesktopCanvas(surface(pointer, zoom: 2) { sent.append($0) })
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let first = CGPoint(x: 60, y: 370)
+        canvas.beginFinger(at: first)
+        canvas.beginPair(TouchPair(a: first, b: CGPoint(x: 140, y: 370)))
+        canvas.movePair(to: TouchPair(a: CGPoint(x: 60, y: 350), b: CGPoint(x: 140, y: 350)))
+        canvas.endFinger(at: first)
+        canvas.endFinger(at: first)
+        pointer.perform(.left)
+        XCTAssertEqual(sent, [.scroll(x: 0.5, y: 0.5, dy: 1), .tap(x: 0.5, y: 0.5)])
+    }
+
+    @MainActor
+    func testSecondFingerDuringSmallInitialMovementDoesNotPressMouse() async {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var view = surface(pointer) { sent.append($0) }
+        view.trackpad = false
+        let canvas = DesktopCanvas(view)
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        canvas.beginFinger(at: CGPoint(x: 120, y: 210))
+        canvas.moveFinger(to: CGPoint(x: 120, y: 200))
+        canvas.beginPair(TouchPair(a: CGPoint(x: 120, y: 200), b: CGPoint(x: 180, y: 200)))
+        canvas.movePair(to: TouchPair(a: CGPoint(x: 120, y: 180), b: CGPoint(x: 180, y: 180)))
+        canvas.endFinger(at: .zero)
+        XCTAssertEqual(sent, [.scroll(x: 0.5, y: 0.5, dy: 1)])
+    }
+
+    @MainActor
+    func testWorkspaceSwipeOnlyCommitsOnceOnLiftAndNeverAfterCancellation() async {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var view = surface(pointer) { sent.append($0) }
+        view.swipes = DesktopSwipes(.init(threshold: 60, bindings: [
+            .init(fingers: 3, direction: "left", action: "prev_tag")
+        ]), labels: ["prev_tag": "上一区"])
+        let canvas = DesktopCanvas(view)
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let points = [120, 160, 200].map { CGPoint(x: $0, y: 200) }
+        let left = points.map { CGPoint(x: $0.x - 70, y: $0.y) }
+        for attempt in 0...2 {
+            canvas.beginSwipe(at: points)
+            canvas.moveSwipe(to: left)
+            XCTAssertTrue(sent.isEmpty)
+            if attempt == 0 { canvas.cancelGesture() }
+            if attempt == 1 { canvas.moveSwipe(to: points) }
+            canvas.endFinger(at: left[0])
+            canvas.endFinger(at: left[1])
+        }
+        XCTAssertEqual(sent, [.jwm("prev_tag")])
+    }
+
+    @MainActor
     func testPadDragStartsOnlyAfterMotionAndDropsAtCrosshair() async {
         let pointer = TrackpadController()
         var sent: [RemoteInput] = []
@@ -125,6 +184,52 @@ final class DesktopViewportTests: XCTestCase {
     }
 
     @MainActor
+    func testMagnifiedDirectScrollAndPersistentPan() async {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var view = surface(pointer, zoom: 2) { sent.append($0) }
+        view.trackpad = false
+        let canvas = DesktopCanvas(view)
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let center = CGPoint(x: 150, y: 200)
+        let pair = TouchPair(a: CGPoint(x: 120, y: 200), b: CGPoint(x: 180, y: 200))
+
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: CGPoint(x: 151, y: 245))
+        canvas.endFinger(at: .zero)
+        canvas.beginPair(pair)
+        canvas.movePair(to: TouchPair(a: CGPoint(x: 120, y: 155), b: CGPoint(x: 180, y: 155)))
+        canvas.endFinger(at: .zero)
+        XCTAssertEqual(sent, [.scroll(x: 0.5, y: 0.5, dy: -2), .scroll(x: 0.5, y: 0.5, dy: 2)])
+        sent.removeAll()
+
+        pointer.perform(.drag)
+        view.panMode = true
+        canvas.update(view)
+        pointer.perform(.drag)
+        XCTAssertFalse(pointer.dragArmed)
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: CGPoint(x: 210, y: 200))
+        canvas.endFinger(at: .zero)
+        canvas.beginPair(pair)
+        canvas.movePair(to: TouchPair(a: center, b: CGPoint(x: 210, y: 200)))
+        canvas.endFinger(at: .zero)
+        canvas.beginFinger(at: center)
+        canvas.endFinger(at: center)
+        XCTAssertEqual(sent, [])
+
+        view.panMode = false
+        canvas.update(view)
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: CGPoint(x: 150, y: 187))
+        canvas.endFinger(at: .zero)
+        guard case let .scroll(x, _, _, _)? = sent.first else { return XCTFail("Expected a wheel event") }
+        XCTAssertEqual(x, 0.35, accuracy: 0.000001)
+        XCTAssertEqual(sent, [.scroll(x: x, y: 0.5, dy: 1)])
+    }
+
+    @MainActor
     func testDirectDragStillUsesAbsoluteCoordinatesAndClampsRelease() async {
         let pointer = TrackpadController()
         var sent: [RemoteInput] = []
@@ -134,10 +239,22 @@ final class DesktopViewportTests: XCTestCase {
         canvas.frame = bounds
         canvas.layoutIfNeeded()
         pointer.perform(.drag)
-        XCTAssertFalse(pointer.dragArmed)
+        XCTAssertTrue(pointer.dragArmed)
         canvas.beginFinger(at: CGPoint(x: 75, y: 200))
         canvas.moveFinger(to: CGPoint(x: 225, y: 200))
         canvas.endFinger(at: CGPoint(x: 350, y: 350))
         XCTAssertEqual(sent, [.down(x: 0.25, y: 0.5), .move(x: 0.75, y: 0.5), .up(x: 1, y: 1)])
+        XCTAssertFalse(pointer.dragArmed)
+        canvas.beginFinger(at: CGPoint(x: 75, y: 200))
+        canvas.moveFinger(to: CGPoint(x: 75, y: 180))
+        canvas.endFinger(at: .zero)
+        XCTAssertEqual(sent.last, .scroll(x: 0.25, y: 0.5, dy: 1))
+
+        // A hardware pointer can still drag without first arming a touch.
+        sent.removeAll()
+        canvas.beginFinger(at: CGPoint(x: 75, y: 200), directTouch: false)
+        canvas.moveFinger(to: CGPoint(x: 225, y: 200))
+        canvas.endFinger(at: CGPoint(x: 225, y: 200))
+        XCTAssertEqual(sent, [.down(x: 0.25, y: 0.5), .move(x: 0.75, y: 0.5), .up(x: 0.75, y: 0.5)])
     }
 }
