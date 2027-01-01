@@ -78,12 +78,14 @@ def run(binary, work, control):
         tls.verify_mode = ssl.CERT_NONE
 
         def request(path, expected, data=None, *, token=None, source=origin, method='POST',
-                    frame_id=None, save_data=False):
+                    frame_id=None, save_data=False, reading=False):
             headers = {'Origin': source, 'Content-Type': 'application/json'}
             if frame_id is not None:
                 headers['X-JWM-Frame'] = str(frame_id)
             if save_data:
                 headers['X-JWM-Data-Saver'] = '1'
+            if reading:
+                headers['X-JWM-Reading'] = '1'
             if token is not None:
                 headers['Authorization'] = f'Bearer {token}'
             body = json.dumps(data).encode() if data is not None else None
@@ -121,6 +123,7 @@ def run(binary, work, control):
         require(session['text_limit'] == 128, 'wrong single-run text limit')
         require(session['unicode_input'] is control, 'wrong Unicode input capability')
         require(session['horizontal_scroll'] is control, 'wrong horizontal scroll capability')
+        require(session['cursorless_reading'] is True, 'X11 did not offer cursor-free reading')
         require(session.get('layout') is None, 'single screen produced a monitor selector')
         require(session.get('jwm_shortcuts') is None, 'standalone X11 advertised native JWM commands')
         require(isinstance(token, str) and token and session['allow_input'] is control, 'wrong session grant')
@@ -130,8 +133,9 @@ def run(binary, work, control):
         request('/frame', 401, token=token + 'x')
         request('/disconnect', 401)
 
-        def frame(confirmed=None, save_data=False):
-            return request('/frame', (200, 204), token=token, frame_id=confirmed, save_data=save_data)
+        def frame(confirmed=None, save_data=False, reading=False):
+            return request('/frame', (200, 204), token=token, frame_id=confirmed,
+                           save_data=save_data, reading=reading)
 
         initial, revision = wait_for('first JPEG', frame, host, server)
         require(revision == '1', 'missing initial JPEG revision')
@@ -168,6 +172,15 @@ def run(binary, work, control):
                     'leaving data saver did not restore original quality')
             time.sleep(.11)
             request('/frame', 204, token=token, frame_id=normal_revision)
+            # Reading suppresses only the composited sprite. On a static
+            # desktop both transitions must still produce a fresh frame.
+            stationary = xdo('getmouselocation', '--shell')
+            clean, clean_id = wait_for('cursor-free reading', lambda: frame(normal_revision, reading=True),
+                                       window, host, server)
+            require(clean != restored, 'reading kept the cursor')
+            visible, _ = wait_for('cursor restored', lambda: frame(clean_id), window, host, server)
+            require(visible == restored, 'leaving reading did not restore the pointer')
+            require(xdo('getmouselocation', '--shell') == stationary, 'reading moved the desktop pointer')
         else:
             def send(action, **fields):
                 request('/input', 204, {'type': action, **fields}, token=token)

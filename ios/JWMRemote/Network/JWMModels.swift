@@ -123,6 +123,7 @@ struct JWMGrant {
     let textLimit: Int
     let unicodeInput: Bool
     let zoomDetail: Bool
+    let cursorlessReading: Bool
     let monitors: [JWMMonitor]
     let shortcuts: [JWMShortcutGroup]
     let horizontalScroll: Bool
@@ -156,7 +157,7 @@ struct JWMGrant {
         struct Services: Decodable { let clipboard, audio, files: Bool? }
         let video: String?
         let token, remembered, browserId, lockKeyboard: String?
-        let allowInput, relayed, unicodeInput, zoomDetail, horizontalScroll: Bool?
+        let allowInput, relayed, unicodeInput, zoomDetail, cursorlessReading, horizontalScroll: Bool?
         let textLimit, sessionSeconds, idleSeconds: Int?
         let layout: JWMMonitor.Layout?
         let jwmShortcuts: [JWMShortcutGroup]?
@@ -186,6 +187,7 @@ struct JWMGrant {
             token: token, allowInput: control, remembered: body.remembered, browserID: body.browserId,
             relayed: body.relayed == true, textLimit: body.textLimit == 128 ? 128 : 32,
             unicodeInput: control && body.unicodeInput == true, zoomDetail: body.zoomDetail == true,
+            cursorlessReading: body.cursorlessReading == true,
             monitors: body.layout?.monitors ?? [],
             shortcuts: shortcuts, horizontalScroll: control && body.horizontalScroll == true,
             swipes: DesktopSwipes(body.jwmSwipes, labels: labels),

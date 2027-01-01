@@ -31,12 +31,15 @@ final class ScriptedDesktop: DesktopChannel {
     private(set) var disconnects = 0
     private(set) var layouts: [Bool] = []
     private(set) var details: [Bool] = []
+    private(set) var readings: [Bool] = []
     private(set) var inputScreens: [Int?] = []
 
-    func frame(revision: UInt32, detail: Bool, dataSaver: Bool, checkLayout: Bool) async throws -> JWMFrame? {
+    func frame(revision: UInt32, detail: Bool, dataSaver: Bool, checkLayout: Bool,
+               reading: Bool) async throws -> JWMFrame? {
         revisions.append(revision)
         layouts.append(checkLayout)
         details.append(detail)
+        readings.append(reading)
         return try onFrame(revisions.count)
     }
 
@@ -71,7 +74,7 @@ final class ScriptedDesktop: DesktopChannel {
             {"token":"test-grant","allow_input":\(control),"video":"\(codec)",
              "unicode_input":\(control),"text_limit":128,
              "services":{"clipboard":true,"audio":\(media),"files":\(media)},
-             "zoom_detail":true,"layout":\(layout)}
+             "zoom_detail":true,"cursorless_reading":true,"layout":\(layout)}
             """.utf8))
         return DesktopSession(client: self, grant: grant, host: "desktop.invalid")
     }
@@ -112,6 +115,41 @@ final class DesktopSessionTests: XCTestCase {
         XCTAssertEqual(Array(channel.revisions.prefix(3)), [0, 0, 42])
         XCTAssertTrue(session.canSend)
         XCTAssertTrue(channel.inputs.isEmpty)
+    }
+
+    @MainActor
+    func testReadingRequestsCleanFramesAndForwardsOnlyWheelInput() async throws {
+        let channel = ScriptedDesktop()
+        let session = try channel.session()
+        defer { session.stop() }
+        let frame = channel.jpeg()
+        let restored = expectation(description: "restored cursor")
+        let wheel = expectation(description: "wheel")
+        let scroll = RemoteInput.scroll(x: 0.25, y: 0.5, dy: -2)
+        channel.onInput = { action in
+            XCTAssertEqual(action, scroll)
+            wheel.fulfill()
+        }
+        channel.onFrame = { [weak session] request in
+            switch request {
+            case 1: return frame
+            case 2:
+                session?.reading = true
+                session?.send(.tap(x: 0.25, y: 0.5))
+                session?.send(.key("Tab"))
+                session?.sendLiveText("a")
+                session?.send(scroll)
+            case 3: session?.reading = false
+            case 4: restored.fulfill()
+            default: break
+            }
+            return nil
+        }
+        session.resume()
+        await fulfillment(of: [wheel, restored], timeout: 3)
+        XCTAssertEqual(Array(channel.readings.prefix(4)), [false, false, true, false])
+        XCTAssertEqual(channel.inputs, [scroll])
+        XCTAssertTrue(session.ready)
     }
 
     @MainActor

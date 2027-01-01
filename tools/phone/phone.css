@@ -194,6 +194,12 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
   grid-template-columns: minmax(0, 1fr) auto;
 }
 .toolbar { gap: .25rem; padding: .25rem .5rem; font-size: .875rem; }
+#session-bar, #view-tools, #zoom-steps { display: contents; }
+#zoom-out, #zoom-in, #zoom-fill, #touch-mode, #view-tools > button .icon,
+#focus-mode span, #read-hint, [data-typing] #reading { display: none; }
+#zoom { order: 1; }
+#focus-mode, #disconnect { order: 2; }
+#session-bar, #view-tools, #key-switches { -webkit-tap-highlight-color: transparent; }
 #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #status::before {
   display: inline-block;
@@ -226,12 +232,12 @@ h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
 #display { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; }
 body:not([data-state="connected"]) #display-picker { display: none; }
 #display-hint { overflow-wrap: anywhere; margin-bottom: .5rem; }
-#view-mode { color: var(--accent); font-size: .8rem; }
+#view-mode, #touch-mode { color: var(--accent); font-size: .8rem; white-space: nowrap; }
 #pad-drag, #pan-view { width: 44px; padding-inline: .1rem; font-size: .8rem; }
 :is(#pad-drag, #pan-view)[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 #pan-view[aria-pressed="true"] { font-size: .75rem; }
 .toolbar button, #view-mode { flex: none; }
-.toolbar button:where(:not(#pad-drag, #pan-view)), #close-info { width: 44px; background: transparent; border: 0; }
+.toolbar button:where(:not(#pad-drag, #pan-view, #zoom-fill)), #close-info { width: 44px; background: transparent; border: 0; }
 .toolbar #details:not([hidden]) {
   flex: 0 1 auto;
   width: auto;
@@ -254,7 +260,8 @@ body:not([data-state="connected"]) #display-picker { display: none; }
 #disconnect { color: var(--danger); }
 
 #remote:not([data-focus]) #focus-mode .collapse, [data-focus] #focus-mode .expand,
-[data-focus] .toolbar > :not(#focus-mode), [data-focus] #controls, #remote[data-focus] #tool-row,
+[data-focus] #session-bar > :not(#focus-mode), [data-focus]:not([data-reading]) #view-tools > :not(#pan-view),
+[data-focus] #controls, #remote[data-focus] #tool-row,
 #remote[data-focus] .view-hint, [data-focus] #bookmark-hint { display: none; }
 [data-focus] .toolbar {
   position: absolute;
@@ -263,11 +270,54 @@ body:not([data-state="connected"]) #display-picker { display: none; }
   top: calc(.5rem + env(safe-area-inset-top));
   padding: 0;
 }
-[data-focus] #focus-mode {
+[data-focus] #focus-mode, [data-focus] #pan-view[aria-pressed="false"] {
   color: white;
   background: rgb(8 17 23 / 76%);
   border: 1px solid rgb(255 255 255 / 40%);
 }
+/* The reading palette floats above the picture. Showing or hiding it
+   never changes the scale or the desktop point under the reader. */
+#remote[data-reading] { background: #081117; }
+[data-reading] .toolbar {
+  inset: auto auto calc(.75rem + env(safe-area-inset-bottom)) 50%;
+  transform: translateX(-50%);
+  display: grid;
+  grid-template-columns: repeat(3, 44px) 60px 66px;
+  align-items: center;
+  gap: 2px;
+  padding: .25rem;
+  background: rgb(12 27 38 / 94%);
+  border: 1px solid rgb(255 255 255 / 24%);
+  box-shadow: 0 3px 14px rgb(0 0 0 / 28%);
+  border-radius: 1.25rem;
+}
+[data-read-intro] #read-hint {
+  display: block;
+  grid-column: 1 / -1;
+  padding: .35rem 0;
+  color: #d3e2e8;
+  font-size: .79rem;
+  text-align: center;
+}
+[data-reading] .toolbar :is(#zoom-out, #zoom, #zoom-in, #zoom-fill, #pan-view, #focus-mode) {
+  order: 0;
+  display: inline-flex;
+  background: transparent;
+  color: white;
+  padding: 0;
+  width: 100%;
+  font-size: .8rem;
+  border: 0;
+  border-radius: .875rem;
+}
+[data-reading] .toolbar #pan-view[aria-pressed="true"] { background: #72dfcc; color: #082f30; }
+[data-reading] .toolbar #focus-mode { order: 1; background: #294453; gap: .25rem; grid-column: 5; }
+[data-read-intro] .toolbar #focus-mode { grid-row: 2; }
+[data-reading] #focus-mode .icon { width: 1.1rem; height: 1.1rem; }
+[data-reading] #focus-mode span, [data-reading] #zoom #magnification { display: inline; }
+[data-reading] #zoom .icon, [data-reading] #pad-drag,
+[data-reading] :is(#touch-mark, #swipe-preview, #aim, #pan-map) { display: none; }
+[data-reading][data-quiet] .toolbar { visibility: hidden; pointer-events: none; }
 #bookmark-hint, #notice, #preedit, #input-wait, #swipe-preview {
   position: absolute;
   left: 50%;
@@ -330,6 +380,7 @@ body:not([data-state="connected"]) :is(#screen, #video) { visibility: hidden; }
   color: #acc1cc;
   pointer-events: none;
 }
+#gesture-hint { letter-spacing: .03em; }
 [data-zoomed] #gesture-hint { display: none; }
 #pad-area {
   bottom: 0;
@@ -348,6 +399,56 @@ body:not([data-state="connected"]) :is(#screen, #video) { visibility: hidden; }
 #viewport { position: relative; width: 100%; height: 100%; overflow: hidden; }
 #viewport[data-crop] #screen { object-fit: fill; }
 #screen:not([src]) { visibility: hidden; }
+
+/* Both previews stay in phone coordinates, independent of desktop zoom. */
+#pan-map, #loupe {
+  position: absolute;
+  background: #081117;
+  box-shadow: 0 2px 12px rgb(0 0 0 / 40%);
+  overflow: hidden;
+  border: 1px solid rgb(255 255 255 / 62%);
+  border-radius: .65rem;
+}
+#pan-map {
+  right: .75rem;
+  bottom: .75rem;
+  min-width: 44px;
+  padding: 3px;
+  cursor: grab;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+}
+#pan-map:active { transform: none; cursor: grabbing; }
+#pan-map > span { position: relative; overflow: hidden; border-radius: .45rem; }
+#pan-map > span, #loupe { pointer-events: none; }
+#visible-area {
+  position: absolute;
+  box-shadow: inset 0 0 0 2px #72ffea, 0 0 0 200px rgb(0 10 18 / 56%);
+  border-radius: 2px;
+}
+#overview, #loupe canvas { display: block; width: 100%; height: 100%; }
+#loupe {
+  width: min(136px, 85%);
+  height: min(72px, 40%);
+  border: 2px solid white;
+  border-radius: 1rem;
+  top: 0;
+  left: 0;
+}
+#loupe svg {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  left: calc(50% - 14px);
+  top: calc(50% - 14px);
+  fill: none;
+  stroke: #72ffea;
+  stroke-linecap: round;
+  stroke-width: 2;
+  filter: drop-shadow(0 0 1px #000) drop-shadow(0 0 1px #000);
+}
+[data-typing] #pan-map, body:not([data-state="connected"]) :is(#pan-map, #loupe) { display: none; }
+#stage:has(#loupe:not([hidden])) #notice { display: none; }
 
 #touch-mark {
   position: absolute;
@@ -525,7 +626,7 @@ body:not([data-state="connected"]) #terminal-link { display: none; }
 #session-info #link-address { width: 100%; height: auto; margin-top: .4rem; padding: .5rem; font-size: 1rem; }
 #session-info summary { cursor: pointer; min-height: 44px; line-height: 44px; font-weight: 600; }
 #session-info details p + p { margin-top: .5rem; }
-[data-mode="view"] #control-help, [data-mode="control"] #view-help { display: none; }
+[data-mode="view"] :is(#control-help, #reading-help), [data-mode="control"] #view-help { display: none; }
 @media (min-width: 34rem) and (max-height: 30rem) {
   #session-info[open] {
     --sheet-width: 42rem;
@@ -799,6 +900,88 @@ body:not([data-state="connected"]) #terminal-link { display: none; }
 }
 @media (max-width: 19.5rem) {
   #controls { padding-inline: .15rem; --key-gap: .125rem; grid-template-columns: minmax(0, 1fr) 44px; }
+  #remote:not([data-typing]) #key-switches button { font-size: .74rem; padding-inline: 0; }
+}
+
+/* Share the same controls between the portrait thumb row, the landscape
+   rail and the compact toolbar above a soft keyboard. */
+@media (orientation: portrait) and (min-height: 480px) {
+  #remote:not([data-typing], [data-focus]) .toolbar { display: contents; }
+  #remote:not([data-typing], [data-focus]) #session-bar {
+    display: flex;
+    align-items: center;
+    padding: 2px .5rem;
+    gap: .25rem;
+    grid-row: 1;
+    min-width: 0;
+  }
+  #remote:not([data-typing], [data-focus]) #details :is(#status, .chevron) { display: block; }
+  #remote:not([data-typing], [data-focus]) #details .icon:first-child { display: none; }
+  #remote:not([data-typing], [data-focus]) #touch-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: .3rem;
+    padding: .3rem .6rem;
+    background: var(--soft);
+    border-radius: 2rem;
+    font-weight: 600;
+  }
+  #remote:not([data-typing], [data-focus]) #view-tools {
+    grid-row: 3;
+    display: flex;
+    gap: clamp(4px, 1.6vw, 8px);
+    align-items: center;
+    width: min(100%, 33rem);
+    margin-inline: auto;
+    padding: .375rem clamp(4px, 2.5vw, .65rem) .25rem;
+  }
+  #remote:not([data-typing], [data-focus]) #zoom-steps {
+    display: flex;
+    align-items: center;
+    border-radius: .875rem;
+    background: var(--control);
+    box-shadow: inset 0 0 0 1px var(--line);
+    flex: 1.7 0 140px;
+  }
+  #remote:not([data-typing], [data-focus]) #zoom-steps button {
+    display: inline-flex;
+    padding: 0;
+    color: var(--accent);
+    flex: 1 0 44px;
+    font-size: .875rem;
+    font-variant-numeric: tabular-nums;
+    order: 0;
+  }
+  #remote:not([data-typing], [data-focus]) #zoom-steps #zoom {
+    flex-basis: 52px;
+    border-radius: .55rem;
+  }
+  #remote:not([data-typing], [data-focus]) #zoom .icon { display: none; }
+  #remote:not([data-typing], [data-focus]) #magnification { display: inline; }
+  #remote:not([data-typing], [data-focus]) #view-tools > button {
+    display: inline-flex;
+    flex: 1 0 48px;
+    gap: .3rem;
+    padding-inline: .1rem;
+    white-space: nowrap;
+    font-size: .875rem;
+  }
+  #remote:not([data-typing], [data-focus]) #view-tools > button .icon {
+    display: block;
+    width: 1.1rem;
+    height: 1.1rem;
+  }
+  #remote:not([data-typing], [data-focus]) #controls { padding-top: .125rem; }
+  #remote:not([data-typing], [data-focus]) #key-switches {
+    padding-top: .25rem;
+    border-top: 1px solid var(--line);
+  }
+}
+@media (orientation: portrait) and (max-width: 355px) {
+  #remote:not([data-typing], [data-focus]) #view-tools > button .icon { display: none; }
+  #remote:not([data-typing], [data-focus]) #session-bar { gap: 1px; padding-inline: 2px; }
+  #remote[data-layout]:not([data-typing], [data-focus]) #details :is(#status, .chevron) { display: none; }
+  #remote[data-layout]:not([data-typing], [data-focus]) #details .icon:first-child { display: block; }
 }
 
 /* Keep both thumb rails in place while panels open below the picture.

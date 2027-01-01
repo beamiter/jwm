@@ -485,10 +485,26 @@ This stops the share and revokes automatic access for this route.
 ### Phone controls
 
 Tap the desktop directly. The bottom row opens the phone keyboard, line
-editor, trackpad, shortcut keys and, on supported desktops, JWM actions.
+editor, trackpad, reading mode, shortcut keys and, on supported desktops, JWM actions.
 On wide phones in landscape, the controls stay on the sides as you open
 and close shortcut panels. Tap the device name or the info icon for
 session details and gesture help.
+
+Tap **阅读** for fullscreen reading. The tools disappear when you swipe
+or leave them idle for about three seconds. Tap anywhere to show or hide
+them. In this mode taps, long presses and workspace swipes stay on the
+phone. With control enabled, one or two fingers scroll the computer.
+You can even swipe in the empty band below a wide desktop to scroll the
+same column at mid-height. Tap **退出** or press Escape to return to
+the previous control mode. In view-only sessions, the four-corners
+button opens reading directly. Zoom and pan remain local.
+
+Use **−** and **+** for smaller zoom changes. At 100%, **铺满** fits
+the screen up to 5× and keeps the aspect ratio. This can crop the sides
+or top and bottom. Rotate back to the original orientation to return to
+the area you chose. Tap the percentage to see the entire desktop again.
+On X11 the host omits the mouse pointer from the capture while every
+connected phone is reading. This leaves the computer's own pointer visible.
 
 In direct touch mode, swipe down with one finger on the text in Frost
 to read older output. Swipe up to return to newer lines or read further
@@ -513,8 +529,11 @@ panel are offered. The default four-finger horizontal swipe switches one
 window per gesture. Reconnect after changing the bindings. If the phone
 reserves a gesture for the system, use the JWM panel instead.
 
-Tap the four corners icon to hide the toolbars. Tap the floating button
-in the upper right or press Escape on a physical keyboard to restore them.
+For fullscreen control with clicks, tap the four-corners icon. Tap the floating button
+in the upper right or press Escape on a physical keyboard to restore the toolbars.
+In normal pan mode, drag the highlighted rectangle on the small desktop
+map to reposition the view. A one-shot touch drag shows a magnifier
+above or below the fingertip. Both previews stay out of reading mode.
 For small targets, tap **触控板** or turn on
 **精细触控板** in session details. Slide one finger to move the crosshair.
 In portrait, a dotted pad appears when there is room below the desktop.

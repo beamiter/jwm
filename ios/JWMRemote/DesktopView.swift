@@ -1,7 +1,10 @@
 #if os(iOS)
 import SwiftUI
+import UIKit
 
 struct DesktopView: View {
+    private enum Mode { case controls, fullscreen, reading }
+
     @ObservedObject var session: DesktopSession
     let close: (String) -> Void
     @Environment(\.scenePhase) private var phase
@@ -9,7 +12,12 @@ struct DesktopView: View {
     @StateObject private var pointer = TrackpadController()
     @State private var pad = false
     @State private var panMode = false
-    @State private var immersive = false
+    @State private var mode = Mode.controls
+    @State private var readingTools: UUID?
+    @State private var readingIntro = false
+    @State private var readingPan = false
+    @State private var fillView = false
+    private var immersive: Bool { mode != .controls }
     @State private var confirming = false
     @State private var details = false
     @State private var showingFiles = false
@@ -20,10 +28,13 @@ struct DesktopView: View {
             ZStack {
                 Color.black
                 if let image = session.image {
-                    DesktopSurface(image: image, control: session.canSend, zoom: $session.zoom,
-                                   trackpad: pad, panMode: panMode, pointer: pointer,
+                    DesktopSurface(image: image, control: session.canSend,
+                                   zoom: Binding(get: { session.zoom }, set: { setZoom($0) }),
+                                   trackpad: pad, panMode: mode == .reading ? readingPan : panMode, pointer: pointer,
                                    horizontalScroll: session.grant.horizontalScroll,
-                                   swipes: session.grant.swipes, send: session.send)
+                                   swipes: session.grant.swipes,
+                                   reading: mode == .reading ? handleReading : nil,
+                                   filling: fillView, send: session.send)
                         .id(session.monitor?.id)
                 } else {
                     VStack(spacing: 16) {
@@ -34,18 +45,35 @@ struct DesktopView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .topTrailing) {
-                if immersive {
-                    Button { immersive = false } label: {
+                if mode == .fullscreen {
+                    Button { mode = .controls } label: {
                         Image(systemName: "arrow.down.right.and.arrow.up.left")
                             .frame(width: 46, height: 46).background(.black.opacity(0.64), in: Circle())
                     }.padding(8).accessibilityLabel("退出全屏")
+                }
+            }
+            .overlay {
+                if mode == .reading, let image = session.image {
+                    GeometryReader { proxy in
+                        let scale = DesktopViewport.coverZoom(size: proxy.size, image: image.size)
+                        if readingTools != nil {
+                            readingBar(scale: scale)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                                .padding(.bottom, 10)
+                        }
+                        Color.clear.allowsHitTesting(false)
+                            .onChange(of: proxy.size) { _, _ in
+                                if fillView { session.zoom = scale }
+                            }
+                    }
                 }
             }
             .overlay(alignment: .bottom) {
                 if !session.notice.isEmpty {
                     Text(session.notice).font(.subheadline)
                         .padding(12).background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 14))
-                        .padding(8).allowsHitTesting(false)
+                        .padding(8).padding(.bottom, readingTools == nil ? 0 : 96)
+                        .allowsHitTesting(false)
                 }
             }
             if !immersive {
@@ -59,16 +87,28 @@ struct DesktopView: View {
         }
         .background(Ink.background)
         .statusBarHidden(immersive)
+        .persistentSystemOverlays(immersive ? .hidden : .automatic)
+        .task(id: readingTools) {
+            guard readingTools != nil, !UIAccessibility.isVoiceOverRunning else { return }
+            do { try await Task.sleep(for: .milliseconds(2600)) } catch { return }
+            if !Task.isCancelled { handleReading(.hideTools) }
+        }
         .onAppear { if phase == .active { session.resume() } }
+        .onChange(of: phase) { _, next in
+            if next != .active && mode == .reading { exitReading() }
+        }
+        .onChange(of: session.ready) { _, ready in
+            if !ready && mode == .reading { exitReading() }
+        }
         .onChange(of: session.ended) { _, reason in
             if let reason { close(reason) }
         }
         .onChange(of: session.canSend) { _, allowed in
             if !allowed { typing = false }
-            if !session.control { pad = false; panMode = false }
+            if !session.control { pad = false; panMode = false; readingPan = false }
         }
         .onChange(of: session.zoom > 1) { _, zoomed in
-            if !zoomed { panMode = false }
+            if !zoomed { panMode = false; readingPan = false }
         }
         .confirmationDialog("结束本次连接？", isPresented: $confirming, titleVisibility: .visible) {
             Button("断开连接", role: .destructive) { close("") }
@@ -85,16 +125,31 @@ struct DesktopView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button { details = true } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 5) {
                     Circle().fill(session.ready ? Ink.accent : Ink.warning).frame(width: 8, height: 8)
                     Text(session.grant.remembered ?? session.host)
                         .font(.headline).lineLimit(1).truncationMode(.middle)
                     Image(systemName: "info.circle").foregroundColor(Ink.muted)
-                }.frame(minHeight: 44)
-            }
+                }.frame(minWidth: 44, minHeight: 44)
+            }.accessibilityLabel("会话详情，\(session.grant.remembered ?? session.host)")
             Spacer(minLength: 0)
+            Button {
+                mode = .reading
+                session.reading = true
+                readingIntro = true
+                readingTools = UUID()
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "book")
+                    Text("阅读").font(.caption2.weight(.semibold))
+                }
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .disabled(!session.ready)
+            .accessibilityLabel("全屏阅读")
+            .accessibilityHint("滑动滚动内容，轻点画面显示或隐藏工具")
             if session.control && session.grant.audio {
                 Button { session.setAudio(!session.audioEnabled) } label: {
                     Image(systemName: session.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash")
@@ -120,7 +175,70 @@ struct DesktopView: View {
                 Image(systemName: "power").font(.headline).foregroundColor(Ink.warning)
                     .frame(width: 44, height: 44)
             }.accessibilityLabel("断开连接")
-        }.padding(.leading, 16).padding(.trailing, 6).padding(.vertical, 4)
+        }.padding(.horizontal, 6).padding(.vertical, 4)
+    }
+
+    private func exitReading() {
+        readingTools = nil
+        session.reading = false
+        readingPan = false
+        fillView = false
+        mode = .controls
+    }
+
+    private func handleReading(_ action: DesktopSurface.ReadingAction) {
+        guard mode == .reading else { return }
+        readingIntro = false
+        readingTools = action == .toggleTools && readingTools == nil ? UUID() : nil
+    }
+
+    private func setZoom(_ zoom: CGFloat, fill: Bool = false) {
+        fillView = fill
+        session.zoom = zoom < 1.005 ? 1 : min(5, zoom)
+    }
+
+    private func readingBar(scale: CGFloat) -> some View {
+        VStack(spacing: 2) {
+            if readingIntro {
+                Text(session.control ? "全屏阅读 · 轻点画面收放工具" : "仅查看 · 轻点画面收放工具")
+                    .font(.caption).padding(.vertical, 5)
+            }
+            HStack(spacing: 2) {
+                Button { setZoom(session.zoom - 0.5) } label: {
+                    Image(systemName: "minus").frame(width: 44, height: 44)
+                }.disabled(session.zoom <= 1).accessibilityLabel("缩小一级")
+                Button { setZoom(session.zoom > 1 ? 1 : 2.5) } label: {
+                    Text("\(Int((session.zoom * 100).rounded()))%").monospacedDigit()
+                        .frame(width: 52, height: 44)
+                }.accessibilityLabel(session.zoom > 1 ? "还原画面" : "放大至 250%")
+                Button { setZoom(session.zoom + 0.5) } label: {
+                    Image(systemName: "plus").frame(width: 44, height: 44)
+                }.disabled(session.zoom >= 5).accessibilityLabel("放大一级")
+                if session.zoom > 1 && session.control {
+                    Button { readingPan.toggle() } label: {
+                        Text(readingPan ? "平移中" : "平移").frame(width: 58, height: 44)
+                            .foregroundColor(readingPan ? Ink.background : .white)
+                            .background(readingPan ? Ink.accent : .clear, in: RoundedRectangle(cornerRadius: 12))
+                    }.accessibilityHint("只移动视窗，再点一次恢复滚动")
+                } else {
+                    Button { setZoom(scale, fill: true) } label: {
+                        Text("铺满").frame(width: 58, height: 44)
+                    }.disabled(abs(session.zoom - scale) < 0.005)
+                }
+                Button { exitReading() } label: {
+                    Text("退出").frame(width: 58, height: 44)
+                        .background(Color.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
+                }.accessibilityLabel("退出全屏阅读")
+            }
+            .font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+            .simultaneousGesture(TapGesture().onEnded {
+                if mode == .reading { readingTools = UUID() }
+            })
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .padding(5).background(Ink.panel.opacity(0.96), in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.25)))
     }
 
     private var displayMenu: some View {
@@ -140,13 +258,16 @@ struct DesktopView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "display.2")
-                if let monitor = session.monitor {
-                    Text("\(monitor.id + 1)/\(session.monitors.count)").monospacedDigit()
-                } else {
-                    Text("切屏")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    Image(systemName: "display.2")
+                    if let monitor = session.monitor {
+                        Text("\(monitor.id + 1)/\(session.monitors.count)").monospacedDigit()
+                    } else {
+                        Text("切屏")
+                    }
                 }
+                Image(systemName: "display.2")
             }.font(.subheadline).foregroundColor(Ink.accent).frame(minWidth: 44, minHeight: 44)
         }.disabled(!session.ready)
         .accessibilityLabel("切换显示器，当前" + (session.monitor?.name ?? "全部屏幕"))
@@ -261,7 +382,7 @@ struct DesktopView: View {
                     }
                 }.disabled(!session.canSend)
             }
-            Button { immersive = true } label: {
+            Button { mode = .fullscreen } label: {
                 tool("arrow.up.left.and.arrow.down.right", "全屏")
             }
         }.padding(.vertical, 5)

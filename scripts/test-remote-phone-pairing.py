@@ -575,6 +575,41 @@ def run(binary, work, relay_binary, jwm):
             peer.tap('#zoom')
             resolution(peer, 2560, 1600)
             resolution(tab, 1280, 800)
+            # The high-detail JPEG and the other phone's live stream share
+            # one capture. A reader must not hide another user's pointer.
+            def cursor_patch():
+                return peer.evaluate("""() => {
+                    const image = document.getElementById('screen');
+                    if (!image.complete || image.naturalWidth !== 2560) return null;
+                    const patch = document.createElement('canvas');
+                    patch.width = patch.height = 64;
+                    patch.getContext('2d').drawImage(image, 1504, 768, 64, 64, 0, 0, 64, 64);
+                    return patch.toDataURL();
+                }""")
+
+            def exit_reading(page):
+                if page.is_hidden('#focus-mode'):
+                    page.touchscreen.tap(195, 410)
+                page.tap('#focus-mode')
+                page.wait_for_selector('#remote:not([data-reading]) #disconnect')
+
+            assert post_input(grant, dict(type='move', x=.2, y=.5)) == 204
+            peer.tap('#reading')
+            peer.wait_for_selector('#remote[data-reading]')
+            blank = wait_for('empty cursor region', cursor_patch, wm, worker)
+            assert post_input(grant, dict(type='move', x=.6, y=.5)) == 204
+            wait_for('pointer for second viewer', lambda: cursor_patch() not in (blank, None), wm, worker)
+            stationary = pointer()
+            streaming = tab.is_visible('#video')
+            tab.tap('#reading')
+            wait_for('both phones reading', lambda: cursor_patch() == blank, wm, worker)
+            if streaming:
+                tab.wait_for_selector('#video:visible')
+            exit_reading(tab)
+            wait_for('pointer restored on exit', lambda: cursor_patch() not in (blank, None), wm, worker)
+            exit_reading(peer)
+            assert pointer() == stationary
+            print('Reading shared by two phones hides and restores only the captured cursor.')
             assert post_input(grant, dict(type='down', x=.2, y=.5)) == 204
             assert post_input(other_grant, dict(type='release')) == 429
             assert post_input(grant, dict(type='up', x=.2, y=.5)) == 204

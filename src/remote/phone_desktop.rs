@@ -326,6 +326,18 @@ impl PhoneDesktop {
         None
     }
 
+    /// X11 composites the sprite after readback. Other capture backends
+    /// may already have the pointer in the supplied pixels.
+    pub fn cursorless_reading(&self) -> bool {
+        matches!(self.capture, HostCapture::Desktop(_))
+    }
+
+    pub fn set_cursor_overlay(&mut self, visible: bool) {
+        if let HostCapture::Desktop(capture) = &mut self.capture {
+            capture.set_cursor_overlay(visible);
+        }
+    }
+
     /// Omit the selector on scoped shares, single screens and X servers
     /// without usable RandR monitor metadata.
     pub fn layout(&self) -> Option<PhoneLayout> {

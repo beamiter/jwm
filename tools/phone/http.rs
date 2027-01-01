@@ -19,6 +19,7 @@ pub(super) struct Request {
     pub(super) catalog: Option<u32>,
     pub(super) save_data: bool,
     pub(super) detail: bool,
+    pub(super) reading: bool,
     pub(super) check_layout: bool,
     pub(super) body: Vec<u8>,
     pub(super) keep_alive: bool,
@@ -339,6 +340,11 @@ fn parse_request(
         Some(b"1") if path == "/frame" && !save_data => true,
         _ => return Err(400),
     };
+    let reading = match header("X-JWM-Reading") {
+        None => false,
+        Some(b"1") if path == "/frame" && !terminal => true,
+        _ => return Err(400),
+    };
     let check_layout = match header("X-JWM-Layout") {
         None => false,
         Some(b"1") if matches!(path, "/frame" | "/stream" | "/input" | "/direct") => true,
@@ -381,6 +387,7 @@ fn parse_request(
         catalog,
         save_data,
         detail,
+        reading,
         check_layout,
         body,
         accept_gzip: terminal
@@ -750,6 +757,26 @@ mod tests {
             let header = format!("X-JWM-Detail: {value}\r\n");
             assert_eq!(parse(&post("/frame", &header, "")).err(), Some(400));
         }
+    }
+
+    #[test]
+    fn reading_is_opt_in_for_desktop_frames_only() {
+        let header = "X-JWM-Reading: 1\r\n";
+        assert!(parse(&post("/frame", header, "")).unwrap().reading);
+        assert!(!parse(&post("/frame", "", "")).unwrap().reading);
+        assert_eq!(parse(&post("/input", header, "{}")).err(), Some(400));
+        assert_eq!(
+            parse(&post("/frame", "X-JWM-Reading: 2\r\n", "")).err(),
+            Some(400)
+        );
+        let wire = post("/frame", header, "");
+        assert_eq!(
+            read_terminal_request(&mut wire.as_bytes(), AUTHORITY)
+                .err()
+                .unwrap()
+                .status,
+            400
+        );
     }
 
     #[test]

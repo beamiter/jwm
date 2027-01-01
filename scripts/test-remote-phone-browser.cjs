@@ -22,7 +22,7 @@ async function mockDesktop(page, control) {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     return canvas.toDataURL('image/jpeg').split(',')[1];
   });
-  const host = { inputs: [], frame: 'image', revision: '42', confirmations: [], saving: [], disconnects: 0 };
+  const host = { inputs: [], frame: 'image', revision: '42', confirmations: [], saving: [], reading: [], disconnects: 0 };
   await page.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -38,6 +38,12 @@ async function mockDesktop(page, control) {
     const saving = request.headers()['x-jwm-data-saver'];
     const layout = request.headers()['x-jwm-layout'];
     const detail = request.headers()['x-jwm-detail'];
+    const reading = request.headers()['x-jwm-reading'];
+    if (reading !== undefined) {
+      assert.equal(reading, '1');
+      assert.equal(url.pathname, '/frame');
+      assert.equal(host.cursorlessReading, true);
+    }
     if (detail !== undefined) {
       assert.equal(detail, '1');
       assert.equal(url.pathname, '/frame');
@@ -58,7 +64,7 @@ async function mockDesktop(page, control) {
       return route.fulfill({ json: {
         token: 'test-grant', allow_input: control, relayed: control, session_seconds: 1800, idle_seconds: 90,
         remembered: host.remembered, services: host.services, layout: host.layout, jwm_shortcuts: host.shortcuts,
-        horizontal_scroll: host.horizontalScroll, jwm_swipes: host.swipes,
+        horizontal_scroll: host.horizontalScroll, jwm_swipes: host.swipes, cursorless_reading: host.cursorlessReading,
         text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage, video: host.video,
       } });
     }
@@ -67,6 +73,7 @@ async function mockDesktop(page, control) {
       case '/frame':
         host.confirmations.push(revision);
         host.saving.push(saving);
+        host.reading.push(reading === '1');
         if (host.holdFrame) await host.holdFrame;
         if (host.frame === 'offline') return route.abort('connectionreset');
         if (host.frame !== 'unchanged') {
@@ -79,6 +86,7 @@ async function mockDesktop(page, control) {
       case '/input':
         host.inputs.push(request.postDataJSON());
         if (host.holdInput) await host.holdInput;
+        if (host.viewOnly) return route.fulfill({ status: 403 });
         if (host.rejectInput) return route.fulfill({ status: 422 });
         if (host.dropInput) {
           host.dropInput = false;
@@ -401,7 +409,12 @@ async function checkTouchScrolling(browser) {
   await page.tap('#pad-drag');
   await touch('touchStart', [[x, y]]);
   await Promise.all([seen(a => a.type === 'move'), move([[x, y - 20]])]);
+  const lens = await page.locator('#loupe').boundingBox();
+  assert(lens && lens.y + lens.height < y - 20);
+  assert(await page.locator('#loupe canvas').evaluate(canvas => canvas.width > 0));
   await Promise.all([seen(a => a.type === 'up'), touch('touchEnd')]);
+  assert.equal(await page.isVisible('#loupe'), false);
+  assert.equal(await page.locator('#loupe canvas').evaluate(canvas => canvas.width), 0);
   assert.equal(await page.getAttribute('#pad-drag', 'aria-pressed'), 'false');
   await touch('touchStart', [[x, y]]);
   await Promise.all([scroll('dy', 1), move([[x, y - 20]])]);
@@ -477,7 +490,23 @@ async function checkTouchScrolling(browser) {
   assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'true');
   await stroke(-86);
   assert.equal((await view()).y, zoomed.y - 86);
+  const map = await page.locator('#overview').boundingBox();
+  assert(map && map.width > 44 && map.height > 44);
+  const region = () => page.locator('#visible-area').boundingBox();
+  const original = await region();
+  await page.touchscreen.tap(map.x + map.width - 4, map.y + map.height / 2);
+  assert((await view()).x < zoomed.x);
+  assert((await region()).x > original.x);
+  await page.press('#pan-map', 'ArrowLeft');
+  await page.press('#pan-map', 'Enter');
+  assert.deepEqual(await view(), zoomed);
+  await touch('touchStart', [[map.x + map.width / 2, map.y + map.height / 2]]);
+  await move([[map.x + map.width / 2 - 20, map.y + map.height / 2]]);
+  await touch('touchEnd');
+  assert((await view()).x > zoomed.x);
   await page.tap('#pan-view');
+  assert.equal(await page.isVisible('#pan-map'), false);
+  assert.equal(await page.locator('#overview').evaluate(canvas => canvas.width), 0);
   assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
   assert.equal(host.inputs.length, afterScroll);
   await Promise.all([scroll('dy', 3), stroke(-86)]);
@@ -488,6 +517,162 @@ async function checkTouchScrolling(browser) {
   await client.detach();
   await page.close();
   console.log('Phone gestures passed axis lock, reversal, slow relay, zoomed trackpad and configured JWM swipes');
+}
+
+async function checkReading(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  host.cursorlessReading = true;
+  host.shortcuts = [{ title: '常用', items: [{ id: 'next_tag', label: '下一区' }] }];
+  host.swipes = { threshold: 60, bindings: [{ fingers: 3, direction: 'left', action: 'next_tag' }] };
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, points = []) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+  });
+  async function gesture(from, to) {
+    await touch('touchStart', from);
+    await touch('touchMove', to);
+    await touch('touchEnd');
+  }
+  const view = () => page.locator('#viewport').boundingBox();
+  const center = () => page.touchscreen.tap(195, 422);
+  const tools = () => page.isVisible('#focus-mode');
+  const enter = async () => {
+    await page.tap('#reading');
+    await page.locator('#remote[data-focus][data-reading]').waitFor();
+    assert.equal(await page.isVisible('#controls'), false);
+    assert.equal(await page.isVisible('#disconnect'), false);
+    assert.equal(await page.isVisible('#read-hint'), true);
+    await checkLayout(page);
+  };
+  await enter();
+  // Use native fullscreen for the fast sequence of a swipe, a tap to
+  // reveal the tools and a second tap on the newly revealed button.
+  await page.locator('#remote:fullscreen').waitFor();
+  const full = { x: 0, y: 0, width: 390, height: 844 };
+  assert.deepEqual(await view(), full);
+  await page.clock.runFor(2700);
+  assert.equal(await tools(), false);
+  assert.equal(host.reading[0], false);
+  assert.equal(host.reading.at(-1), true);
+  assert.deepEqual(await view(), full);
+  await center();
+  assert.equal(await tools(), true);
+  assert.equal(await page.isVisible('#read-hint'), false);
+  await page.touchscreen.tap(195, 680); // letterbox
+  assert.equal(await tools(), false);
+  await touch('touchStart', [[195, 422]]);
+  await page.clock.runFor(600);
+  await touch('touchEnd');
+  assert.equal(await tools(), false);
+  await gesture([[145, 410], [195, 410], [245, 410]], [[65, 410], [115, 410], [165, 410]]);
+  assert.deepEqual(host.inputs, []);
+
+  // Thumb strokes in the empty band target the same column at mid-height.
+  await center();
+  await Promise.all([page.waitForResponse('**/input'), gesture([[260, 690]], [[260, 604]])]);
+  assert.equal(await tools(), false);
+  assert.equal(host.inputs.length, 1);
+  assert.equal(host.inputs[0].dy, 3);
+  assert(Math.abs(host.inputs[0].x - 2 / 3) < .001);
+  assert.equal(host.inputs[0].y, .5);
+  assert.deepEqual(await view(), full);
+  await center();
+  await page.tap('#zoom-in');
+  assert.equal(await page.innerText('#magnification'), '150%');
+  await page.tap('#zoom-out');
+  await page.tap('#zoom-fill');
+  assert.equal(await page.innerText('#magnification'), '346%');
+  const filled = await view();
+  await Promise.all([page.waitForResponse('**/input'), gesture([[155, 422], [235, 422]], [[155, 508], [235, 508]])]);
+  const wheel = host.inputs.at(-1);
+  assert.equal(wheel.dy, -3);
+  assert(Math.abs(wheel.x - .5) < .001 && Math.abs(wheel.y - .5) < .001);
+  assert.equal(await tools(), false);
+  assert.deepEqual(await view(), filled);
+  await center();
+  await page.tap('#pan-view');
+  assert.equal(await page.isVisible('#pan-map'), false);
+  await gesture([[195, 422]], [[135, 422]]);
+  assert.equal((await view()).x, filled.x - 60);
+  assert.equal(await tools(), false);
+  await center();
+  await page.tap('#focus-mode');
+  await page.locator('#remote:fullscreen').waitFor({ state: 'detached' });
+  await page.clock.runFor(600);
+  assert.equal(host.reading.at(-1), false);
+  assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
+  assert.equal(await page.isVisible('#controls'), true);
+
+  // Also exercise the fallback for phones without element fullscreen.
+  // The previous control mode, including an explicit pan, is restored.
+  await page.evaluate(() => Object.defineProperty(document, 'fullscreenEnabled', { value: false }));
+  await page.tap('#pan-view');
+  await enter();
+  assert.equal(await page.isVisible('#pan-map'), false);
+  assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
+  // Matching the desktop aspect makes fill and fit temporarily identical.
+  // Rotating back must recover the chosen column as well as the scale.
+  async function rotate(width, height, percent) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(value => document.getElementById('magnification').textContent === value, percent);
+    await checkLayout(page);
+  }
+  await page.waitForFunction(() => document.getElementById('magnification').textContent === '346%');
+  const column = await view();
+  for (const [width, height, percent] of [[640, 400, '100%'], [844, 390, '135%']]) {
+    await rotate(width, height, percent);
+    await rotate(390, 844, '346%');
+    assert.deepEqual(await view(), column);
+  }
+  await rotate(844, 390, '135%');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'true');
+  await page.tap('#pointer-mode');
+  await enter();
+  assert.equal(await page.isVisible('#aim'), false);
+  await page.clock.runFor(2700);
+  await page.keyboard.press('Tab');
+  assert.equal(await tools(), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.isVisible('#aim'), true);
+  assert.equal(await page.getAttribute('#pointer-mode', 'aria-pressed'), 'true');
+  assert.equal(host.inputs.length, 2);
+
+  // Revoking control while reading must leave local zoom and an exit.
+  await enter();
+  host.viewOnly = true;
+  await Promise.all([page.waitForResponse('**/input'), gesture([[422, 195]], [[422, 245]])]);
+  await page.locator('body[data-mode=view]').waitFor();
+  await page.touchscreen.tap(422, 195);
+  assert.equal(await page.isVisible('#pan-view'), false);
+  await page.tap('#focus-mode');
+  assert.equal(await page.isVisible('#view-mode'), true);
+  await page.tap('#focus-mode');
+  await page.locator('#remote[data-reading]').waitFor();
+  await gesture([[382, 195], [462, 195]], [[342, 195], [502, 195]]);
+  assert.equal(await page.textContent('#magnification'), '271%');
+  await gesture([[422, 195]], [[422, 245]]);
+  assert.equal(host.inputs.length, 3);
+  assert(host.inputs.every(input => input.type === 'scroll'));
+  host.frame = 'offline';
+  await page.clock.fastForward(1000);
+  await page.locator('body[data-state=retrying] #retry').waitFor();
+  assert.equal(await page.locator('#remote[data-focus], #remote[data-reading], #remote[data-quiet]').count(), 0);
+  assert.deepEqual(errors, []);
+  await client.detach();
+  await page.close();
+  console.log('Phone fullscreen reading passed auto-hide, local taps, margin scroll, fill, pan, rotation, view-only and recovery');
 }
 
 async function checkShortcutKeys(page, host, control) {
@@ -2117,8 +2302,10 @@ async function checkNativeKeys(browser) {
   // A full-length ID must truncate inside the toolbar, not widen the page.
   assert.equal(await page.textContent('#status'), host.remembered);
   await checkLayout(page);
-  assert.equal(await page.locator('#key-switches button:visible').count(), 5);
-  assert.equal(await page.locator('#remote button:visible').count(), 10);
+  assert.equal(await page.locator('#key-switches button:visible').count(), 6);
+  assert.equal(await page.locator('#session-bar button:visible').count(), 3);
+  assert.deepEqual(await page.locator('#view-tools button:visible').evaluateAll(items => items.map(b => b.id)),
+    ['zoom-out', 'zoom', 'zoom-in', 'zoom-fill', 'pad-drag']);
   assert.equal(await page.innerText('#pad-drag'), '拖动');
   assert.equal(await page.isVisible('#basic-keys'), false);
   await page.setViewportSize({ width: 844, height: 390 });
@@ -2160,6 +2347,7 @@ async function checkNativeKeys(browser) {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
     await checkTouchScrolling(browser);
+    await checkReading(browser);
     await checkVideoReceiptPacing(browser);
     await checkVideoProgress(browser);
     for (const control of [false, true]) await exercise(browser, control);

@@ -224,6 +224,7 @@ struct Client {
     checked_layout: Instant,
     received_frame: bool,
     quality: PhoneQuality,
+    reading: bool,
     video: Weak<Subscription>,
     #[cfg(feature = "remote-direct")]
     probe: Weak<Subscription>,
@@ -703,6 +704,7 @@ impl Session {
                 "text_limit": MAX_PHONE_TEXT_CHARS,
                 "unicode_input": control,
                 "zoom_detail": true,
+                "cursorless_reading": self.desktop.active()?.cursorless_reading(),
                 "video": "avc1.42C02A",
                 "services": permissions.advertised(),
                 "layout": layout,
@@ -720,6 +722,7 @@ impl Session {
                 checked_layout: now,
                 received_frame: false,
                 quality: PhoneQuality::Standard,
+                reading: false,
                 video: Weak::new(),
                 #[cfg(feature = "remote-direct")]
                 probe: Weak::new(),
@@ -814,6 +817,7 @@ impl Session {
                 catalog: None,
                 save_data: false,
                 detail: false,
+                reading: false,
                 check_layout: sub.check_layout,
                 body,
                 keep_alive: false,
@@ -857,6 +861,7 @@ impl Session {
             }
             "/frame" => {
                 client.video = Weak::new();
+                client.reading = request.reading;
                 #[cfg(feature = "remote-direct")]
                 {
                     client.probe = Weak::new();
@@ -995,6 +1000,16 @@ impl Session {
         Ok(true)
     }
 
+    fn capture_views(&mut self) -> RemoteResult<PhoneViews> {
+        // Every JPEG and video subscriber shares the same authorized
+        // readback. Keep the pointer if even one viewer still needs it.
+        let show_cursor = self.clients.iter().any(|client| !client.reading);
+        self.desktop.active()?.set_cursor_overlay(show_cursor);
+        Ok(PhoneViews::requested_by(
+            self.clients.iter().map(|client| client.quality),
+        ))
+    }
+
     // Called only by the owner after active(). An internal timer is never
     // browser activity. A real receipt or input must refresh the idle lease.
     pub(super) fn video(
@@ -1022,7 +1037,7 @@ impl Session {
             self.check_lock()?;
             self.last_video = Some(now);
         }
-        let views = PhoneViews::requested_by(self.clients.iter().map(|client| client.quality));
+        let views = self.capture_views()?;
         Ok(
             match self.desktop.active()?.video_frame(views, since, sample)? {
                 Some((revision, image)) => Reply::Pixels(revision, image),
@@ -1062,7 +1077,7 @@ impl Session {
         {
             self.check_lock()?;
             self.last_capture = Some(now);
-            let views = PhoneViews::requested_by(self.clients.iter().map(|client| client.quality));
+            let views = self.capture_views()?;
             frames = self.desktop.active()?.frames(views)?;
         }
         Ok(self.cached.reply(now, frames, detail, confirmed))

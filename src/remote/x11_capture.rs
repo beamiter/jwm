@@ -1244,6 +1244,7 @@ pub struct X11Capture {
     damage_regions: Option<regions::Regions>,
     cursor: CursorCapture,
     cursor_plane: bool,
+    cursor_overlay: bool,
     last_cursor_sample: Option<CursorSample>,
     cursor_shape_epoch: Option<u64>,
     layout_epoch: u64,
@@ -1508,6 +1509,7 @@ impl X11Capture {
             damage_regions: None,
             cursor,
             cursor_plane: false,
+            cursor_overlay: true,
             last_cursor_sample: None,
             cursor_shape_epoch: None,
             layout_epoch: 1,
@@ -1584,6 +1586,19 @@ impl X11Capture {
     #[must_use]
     pub fn cursor_plane_enabled(&self) -> bool {
         self.cursor_plane
+    }
+
+    // This only affects composition into the captured pixels. Neither the
+    // X server's cursor nor any negotiated cursor plane changes.
+    pub(super) fn set_cursor_overlay(&mut self, visible: bool) {
+        if self.cursor_overlay != visible {
+            self.cursor_overlay = visible;
+            self.damage.invalidate();
+        }
+    }
+
+    fn embeds_cursor(&self) -> bool {
+        self.cursor_overlay && !self.cursor_plane
     }
 
     pub(super) fn cursor_capture_scope(&self) -> CursorCaptureScope {
@@ -1691,12 +1706,13 @@ impl X11Capture {
         let mut source_geometry_epoch = self.root_geometry.epoch();
 
         if self.damage.is_active() {
+            let embedded = self.embeds_cursor();
             let decision = match self.damage.decide_with_cursor_probe(
                 Instant::now(),
                 (source_width, source_height),
-                !self.cursor_plane && self.cursor.needs_shape(),
+                embedded && self.cursor.needs_shape(),
                 || {
-                    if self.cursor_plane {
+                    if !embedded {
                         Ok(Some(CursorSnapshot::Disabled))
                     } else {
                         self.cursor.gate_snapshot(&self.conn, self.root)
@@ -2022,7 +2038,7 @@ impl X11Capture {
             && render_allowed_for_source
             && !self.render_suspended(Instant::now())
         {
-            let pending_cursor = if self.cursor_plane {
+            let pending_cursor = if !self.embeds_cursor() {
                 PendingCursor::Disabled
             } else {
                 prepare_cursor_for_frame(&self.conn, self.root, &mut self.cursor)?
@@ -2076,7 +2092,7 @@ impl X11Capture {
                         return Ok(CaptureDrawableOutcome::RootGeometryChanged);
                     }
                     return Ok(CaptureDrawableOutcome::Frame(CapturedDrawable {
-                        cursor: if self.cursor_plane {
+                        cursor: if !self.embeds_cursor() {
                             CursorSnapshot::Disabled
                         } else {
                             captured_cursor_snapshot(&self.cursor, root_position)
@@ -2096,7 +2112,7 @@ impl X11Capture {
             }
         }
 
-        let pending_cursor = if self.cursor_plane {
+        let pending_cursor = if !self.embeds_cursor() {
             PendingCursor::Disabled
         } else {
             prepare_cursor_for_frame(&self.conn, self.root, &mut self.cursor)?
@@ -2187,7 +2203,7 @@ impl X11Capture {
         };
 
         Ok(CaptureDrawableOutcome::Frame(CapturedDrawable {
-            cursor: if self.cursor_plane {
+            cursor: if !self.embeds_cursor() {
                 CursorSnapshot::Disabled
             } else {
                 captured_cursor_snapshot(&self.cursor, root_position)
@@ -2212,7 +2228,7 @@ impl X11Capture {
         // flight. Consume the notification before using the cached sprite; a
         // serial mismatch suppresses this frame and refreshes on the next one.
         self.drain_dynamic_events()?;
-        if !self.cursor_plane
+        if self.embeds_cursor()
             && let Some((x, y)) = position
         {
             self.cursor

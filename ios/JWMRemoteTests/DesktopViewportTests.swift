@@ -36,6 +36,20 @@ final class DesktopViewportTests: XCTestCase {
         }
     }
 
+    func testReadingFitAndMarginProjection() {
+        let zoom = DesktopViewport.coverZoom(size: bounds.size, image: size)
+        XCTAssertEqual(zoom, 400.0 / 150, accuracy: 0.00001)
+        let filled = DesktopViewport(bounds: bounds, image: size, zoom: zoom)
+        XCTAssertEqual(filled.frame.height, bounds.height, accuracy: 0.00001)
+        let fit = DesktopViewport(bounds: bounds, image: size, zoom: 1)
+        let margin = CGPoint(x: 225, y: 380)
+        XCTAssertNil(fit.normalized(margin))
+        XCTAssertEqual(fit.normalized(margin, reading: true), CGPoint(x: 0.75, y: 0.5))
+        XCTAssertEqual(DesktopViewport.coverZoom(size: .zero, image: size), 1)
+        XCTAssertEqual(DesktopViewport.coverZoom(size: size, image: size), 1)
+        XCTAssertEqual(DesktopViewport.coverZoom(size: CGSize(width: 60, height: 600), image: size), 5)
+    }
+
     @MainActor
     private func surface(_ pointer: TrackpadController, zoom: CGFloat = 1,
                          send: @escaping (RemoteInput) -> Void) -> DesktopSurface {
@@ -227,6 +241,120 @@ final class DesktopViewportTests: XCTestCase {
         guard case let .scroll(x, _, _, _)? = sent.first else { return XCTFail("Expected a wheel event") }
         XCTAssertEqual(x, 0.35, accuracy: 0.000001)
         XCTAssertEqual(sent, [.scroll(x: x, y: 0.5, dy: 1)])
+    }
+
+    @MainActor
+    func testReadingFillRestoresColumnAfterRotationThroughExactFit() async {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        func readingView(_ zoom: CGFloat, pan: Bool) -> DesktopSurface {
+            var view = surface(pointer, zoom: zoom) { sent.append($0) }
+            view.trackpad = false
+            view.reading = { _ in }
+            view.filling = true
+            view.panMode = pan
+            return view
+        }
+        let zoom = DesktopViewport.coverZoom(size: bounds.size, image: size)
+        let canvas = DesktopCanvas(readingView(zoom, pan: true))
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let center = CGPoint(x: 150, y: 200)
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: CGPoint(x: 70, y: 200))
+        canvas.endFinger(at: .zero)
+
+        canvas.frame = CGRect(x: 0, y: 0, width: 600, height: 300)
+        canvas.update(readingView(1, pan: false))
+        canvas.layoutIfNeeded()
+        canvas.frame = bounds
+        canvas.update(readingView(zoom, pan: false))
+        canvas.layoutIfNeeded()
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: CGPoint(x: 150, y: 187))
+        canvas.endFinger(at: .zero)
+        guard case let .scroll(x, _, _, _)? = sent.first else { return XCTFail("Expected a wheel event") }
+        XCTAssertEqual(x, 0.6, accuracy: 0.000001)
+        XCTAssertEqual(sent, [.scroll(x: x, y: 0.5, dy: 1)])
+    }
+
+    @MainActor
+    func testReadingKeepsOnlyWheelEventsAndRestoresTrackpad() async {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var actions: [DesktopSurface.ReadingAction] = []
+        var view = surface(pointer) { sent.append($0) }
+        view.swipes = DesktopSwipes(.init(threshold: 60, bindings: [
+            .init(fingers: 3, direction: "left", action: "prev_tag")
+        ]), labels: ["prev_tag": "上一区"])
+        let canvas = DesktopCanvas(view)
+        canvas.frame = bounds
+        canvas.layoutIfNeeded()
+        let center = CGPoint(x: 150, y: 200)
+        let margin = CGPoint(x: 225, y: 370)
+        canvas.beginFinger(at: center)
+        canvas.moveFinger(to: CGPoint(x: 180, y: 200))
+        canvas.endFinger(at: center)
+        XCTAssertEqual(sent, [.move(x: 0.6, y: 0.5)])
+        sent.removeAll()
+        pointer.perform(.drag)
+        view.reading = { actions.append($0) }
+        canvas.update(view)
+        canvas.layoutIfNeeded()
+        pointer.perform(.drag)
+        pointer.perform(.left)
+        XCTAssertFalse(pointer.dragArmed)
+        canvas.beginFinger(at: center)
+        canvas.endFinger(at: center)
+        canvas.beginFinger(at: margin)
+        canvas.endFinger(at: margin)
+        canvas.beginFinger(at: center)
+        try? await Task.sleep(for: .milliseconds(600))
+        canvas.endFinger(at: center)
+        XCTAssertEqual(actions, [.toggleTools, .toggleTools])
+        XCTAssertTrue(sent.isEmpty)
+        canvas.beginFinger(at: margin, directTouch: false)
+        canvas.moveFinger(to: CGPoint(x: 225, y: 325))
+        canvas.endFinger(at: margin)
+        canvas.beginPair(TouchPair(a: CGPoint(x: 120, y: 330), b: CGPoint(x: 180, y: 330)))
+        canvas.movePair(to: TouchPair(a: CGPoint(x: 120, y: 375), b: CGPoint(x: 180, y: 375)))
+        canvas.endFinger(at: margin)
+        let points = [120, 160, 200].map { CGPoint(x: $0, y: 200) }
+        canvas.beginSwipe(at: points)
+        canvas.moveSwipe(to: points.map { CGPoint(x: $0.x - 70, y: $0.y) })
+        canvas.endFinger(at: center)
+        XCTAssertEqual(actions, [.toggleTools, .toggleTools, .hideTools, .hideTools])
+        XCTAssertEqual(sent, [.scroll(x: 0.75, y: 0.5, dy: 2), .scroll(x: 0.5, y: 0.5, dy: -2)])
+        view.reading = nil
+        canvas.update(view)
+        pointer.perform(.left)
+        XCTAssertEqual(sent.last, .tap(x: 0.6, y: 0.5))
+    }
+
+    @MainActor
+    func testReadingPanAndViewOnlyCanAlwaysRevealTools() async {
+        let pointer = TrackpadController()
+        var sent: [RemoteInput] = []
+        var actions: [DesktopSurface.ReadingAction] = []
+        let source = surface(pointer, zoom: 2) { sent.append($0) }
+        for control in [true, false] {
+            let view = DesktopSurface(image: source.image, control: control, zoom: .constant(2),
+                                      panMode: control, pointer: pointer, reading: { actions.append($0) },
+                                      send: source.send)
+            let canvas = DesktopCanvas(view)
+            canvas.frame = bounds
+            canvas.layoutIfNeeded()
+            let center = CGPoint(x: 150, y: 200)
+            canvas.beginFinger(at: center)
+            canvas.moveFinger(to: CGPoint(x: 210, y: 200))
+            canvas.endFinger(at: center)
+            canvas.beginFinger(at: center)
+            canvas.endFinger(at: center)
+            XCTAssertTrue(canvas.accessibilityActivate())
+            XCTAssertEqual(actions, [.hideTools, .toggleTools, .toggleTools])
+            XCTAssertTrue(sent.isEmpty)
+            actions.removeAll()
+        }
     }
 
     @MainActor

@@ -647,7 +647,13 @@ aim a crosshair and scroll there with two fingers. On JWM, swipe
 left or right with three fingers to switch workspaces by default. Tap the
 device name to see the configured gestures.
 
-Tap **更多** for navigation and editing shortcuts. Copy
+For fullscreen reading, tap **阅读**. Swipe to scroll Frost or a page.
+The tools hide as soon as you swipe. Tap anywhere to bring them back
+without clicking on the computer. Choose **铺满** to fill the screen
+or **退出** to return to the controls. The four-corners button keeps
+desktop clicks available in fullscreen when you have control.
+
+Tap **快捷键** or **更多** above the keyboard for navigation and editing shortcuts. Copy
 and paste use the remote computer's clipboard. With the browser's
 [clipboard permission](docs/remote-control.md#optional-browser-permissions)
 enabled, tap **传输 → 从电脑复制到手机** to copy text to the phone.

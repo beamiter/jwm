@@ -5,7 +5,8 @@ import UIKit
 
 @MainActor
 protocol DesktopChannel: AnyObject {
-    func frame(revision: UInt32, detail: Bool, dataSaver: Bool, checkLayout: Bool) async throws -> JWMFrame?
+    func frame(revision: UInt32, detail: Bool, dataSaver: Bool, checkLayout: Bool,
+               reading: Bool) async throws -> JWMFrame?
     func input(_ action: RemoteInput, monitor: JWMMonitor?) async throws
     func openStream(_ kind: StreamKind, checkLayout: Bool) throws -> MediaStream
     func feedback(_ receipt: VideoReceipt) async throws
@@ -72,6 +73,10 @@ final class DesktopSession: ObservableObject {
     @Published var dataSaver = false {
         didSet { updateQuality() }
     }
+    var reading = false {
+        didSet { if grant.cursorlessReading && reading != oldValue { updateQuality() } }
+    }
+    private var readingFrame = false
     var ready: Bool { image != nil && active && !stopped }
     var canSend: Bool { ready && control }
 
@@ -191,7 +196,9 @@ final class DesktopSession: ObservableObject {
     }
 
     private var wantsVideo: Bool {
+        // A frame request updates cursor composition before resuming video.
         ready && prefersVideo && grant.video && !dataSaver && monitor == nil && zoom <= 1
+            && readingFrame == (grant.cursorlessReading && reading)
     }
 
     private func updateQuality() {
@@ -295,6 +302,7 @@ final class DesktopSession: ObservableObject {
             }
             let saving = dataSaver
             let selected = monitor
+            let hideCursor = grant.cursorlessReading && reading
             let detail = !saving && grant.zoomDetail && (zoom > 1 || selected != nil) && Date() >= retryDetail
             if detail != previousDetail || saving != previousSaver { revision = 0 }
             previousDetail = detail
@@ -302,8 +310,9 @@ final class DesktopSession: ObservableObject {
             var delay = 70
             do {
                 let next = try await client.frame(revision: revision, detail: detail, dataSaver: saving,
-                                                  checkLayout: !monitors.isEmpty)
+                                                  checkLayout: !monitors.isEmpty, reading: hideCursor)
                 guard !Task.isCancelled, epoch == generation else { continue }
+                readingFrame = hideCursor
                 if let next {
                     let picture = try await decodeJPEG(next.data, monitor: selected)
                     guard !Task.isCancelled, epoch == generation else { continue }
@@ -373,6 +382,12 @@ final class DesktopSession: ObservableObject {
 
     private func enqueue(_ action: RemoteInput, live: Bool) {
         guard canSend else { return }
+        if reading {
+            switch action {
+            case .scroll, .release: break
+            default: return
+            }
+        }
         var isDraft = false
         if case .text(let text) = action {
             if let problem = grant.textProblem(text) { return notify(problem) }

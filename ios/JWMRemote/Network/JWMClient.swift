@@ -83,10 +83,10 @@ final class JWMClient {
     /// Acknowledge only revisions the UI successfully decoded. 0 requests a
     /// full image, and 204 never authorizes gestures after a lost connection.
     func frame(revision: UInt32, detail: Bool = false, dataSaver: Bool = false,
-               checkLayout: Bool = true) async throws -> JWMFrame? {
+               checkLayout: Bool = true, reading: Bool = false) async throws -> JWMFrame? {
         let (connection, grant) = try session()
         let request = try grant.frameRequest(origin: origin, revision: revision, detail: detail,
-                                             dataSaver: dataSaver, checkLayout: checkLayout)
+                                             dataSaver: dataSaver, checkLayout: checkLayout, reading: reading)
         let (data, response) = try await connection.send(request, limit: 16 * 1024 * 1024)
         if response.statusCode == 204 { return nil }
         guard response.mimeType == "image/jpeg", !data.isEmpty else { throw JWMError.invalidResponse }
@@ -185,9 +185,12 @@ extension JWMGrant {
     }
 
     func frameRequest(origin: URL, revision: UInt32, detail: Bool, dataSaver: Bool,
-                      checkLayout: Bool) throws -> URLRequest {
+                      checkLayout: Bool, reading: Bool = false) throws -> URLRequest {
         var request = try JWMTransport.request(origin: origin, path: "/frame", token: token)
         request.setValue(String(revision), forHTTPHeaderField: "X-JWM-Frame")
+        if reading && cursorlessReading {
+            request.setValue("1", forHTTPHeaderField: "X-JWM-Reading")
+        }
         if dataSaver {
             request.setValue("1", forHTTPHeaderField: "X-JWM-Data-Saver")
         } else if detail && zoomDetail {

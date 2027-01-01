@@ -42,6 +42,13 @@ import UIKit
 struct DesktopViewport {
     let frame: CGRect
 
+    static func coverZoom(size: CGSize, image: CGSize) -> CGFloat {
+        guard size.width > 0, size.height > 0, image.width > 0, image.height > 0 else { return 1 }
+        let ratio = (size.width / size.height) / (image.width / image.height)
+        let scale = max(ratio, 1 / ratio)
+        return scale < 1.005 ? 1 : min(5, scale)
+    }
+
     init(bounds: CGRect, image: CGSize, zoom: CGFloat, center: CGPoint = CGPoint(x: 0.5, y: 0.5)) {
         guard image.width > 0, image.height > 0, !bounds.isEmpty else {
             frame = .zero
@@ -59,10 +66,15 @@ struct DesktopViewport {
                        width: width, height: height)
     }
 
-    func normalized(_ point: CGPoint, clamped: Bool = false) -> CGPoint? {
+    func normalized(_ point: CGPoint, clamped: Bool = false, reading: Bool = false) -> CGPoint? {
         guard !frame.isEmpty else { return nil }
         let x = (point.x - frame.minX) / frame.width
         let y = (point.y - frame.minY) / frame.height
+        // A stroke in a blank margin scrolls the corresponding column or
+        // row at mid-screen. Ordinary clicks still require a visible pixel.
+        if reading {
+            return CGPoint(x: (0...1).contains(x) ? x : 0.5, y: (0...1).contains(y) ? y : 0.5)
+        }
         guard clamped || (0...1).contains(x) && (0...1).contains(y) else { return nil }
         return CGPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
     }
@@ -94,6 +106,8 @@ extension TrackpadController {
 }
 
 struct DesktopSurface: UIViewRepresentable {
+    enum ReadingAction { case toggleTools, hideTools }
+
     let image: UIImage
     let control: Bool
     @Binding var zoom: CGFloat
@@ -102,6 +116,9 @@ struct DesktopSurface: UIViewRepresentable {
     var pointer: TrackpadController? = nil
     var horizontalScroll = false
     var swipes: DesktopSwipes? = nil
+    var reading: ((ReadingAction) -> Void)? = nil
+    var filling = false
+    var isReading: Bool { reading != nil }
     let send: (RemoteInput) -> Void
 
     func makeUIView(context: Context) -> DesktopCanvas { DesktopCanvas(self) }
@@ -117,9 +134,12 @@ final class DesktopCanvas: UIView {
     private let swipePreview = UILabel()
     private var surface: DesktopSurface
     private var zoom: CGFloat = 1
-    private var panOnly: Bool { !surface.control || (surface.panMode && !surface.trackpad && zoom > 1) }
+    private var panOnly: Bool { !surface.control || (surface.panMode && cursor == nil && zoom > 1) }
     private var focus = CGPoint(x: 0.5, y: 0.5)
+    private var fillCenter: CGPoint?
     private var cursor: CGPoint?
+    private var savedCursor: CGPoint?
+    private var readingTapUntil: TimeInterval?
     private var lastTarget: (point: CGPoint, time: TimeInterval)?
     private var viewBounds = CGRect.zero
     private var viewport: DesktopViewport {
@@ -186,27 +206,38 @@ final class DesktopCanvas: UIView {
 
     func update(_ next: DesktopSurface) {
         if surface.pointer !== next.pointer { detach() }
-        let pad = next.control && next.trackpad
+        let pad = next.control && next.trackpad && !next.isReading
         if next.control != surface.control || pad != (cursor != nil) || zoom != next.zoom ||
-            next.panMode != surface.panMode {
+            next.panMode != surface.panMode || next.isReading != surface.isReading {
             cancelGesture()
         }
+        if next.isReading && !surface.isReading { savedCursor = cursor }
+        fillCenter = next.filling ? (fillCenter ?? focus) : nil
         if next.zoom != zoom {
             zoom = next.zoom
             if let cursor {
                 focus = cursor
-            } else if let lastTarget, CACurrentMediaTime() - lastTarget.time < 8 {
+            } else if !next.isReading, let lastTarget, CACurrentMediaTime() - lastTarget.time < 8 {
                 focus = lastTarget.point
             }
         }
-        if pad && cursor == nil { cursor = focus }
+        if pad && cursor == nil { cursor = savedCursor ?? focus }
+        if !next.isReading || !next.control { savedCursor = nil }
         if !pad { cursor = nil }
         surface = next
         next.pointer?.canvas = self
         picture.image = next.image
-        accessibilityLabel = !next.control ? "远程桌面，仅查看" : (pad ? "远程桌面，触控板模式" : "远程桌面，直触模式")
+        accessibilityTraits = next.isReading ? .button : .image
+        accessibilityLabel = next.isReading ? "全屏阅读，显示或隐藏工具" :
+            (!next.control ? "远程桌面，仅查看" : (pad ? "远程桌面，触控板模式" : "远程桌面，直触模式"))
         aim.isHidden = !pad
         setNeedsLayout()
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard let reading = surface.reading else { return super.accessibilityActivate() }
+        reading(.toggleTools)
+        return true
     }
 
     override func layoutSubviews() {
@@ -216,6 +247,7 @@ final class DesktopCanvas: UIView {
             if let cursor { focus = cursor }
             viewBounds = bounds
         }
+        if let fillCenter { focus = fillCenter }
         placePicture()
     }
 
@@ -240,6 +272,10 @@ final class DesktopCanvas: UIView {
         focus = CGPoint(x: anchor.x + (bounds.midX - point.x) / frame.width,
                         y: anchor.y + (bounds.midY - point.y) / frame.height)
         placePicture()
+        // A rotation can fit either axis in full. Retain the reader's
+        // position along it until a new pan is possible on that axis.
+        if frame.width > bounds.width + 0.01 { fillCenter?.x = focus.x }
+        if frame.height > bounds.height + 0.01 { fillCenter?.y = focus.y }
     }
 
     @objc private func deactivate(_ notification: Notification) {
@@ -251,6 +287,7 @@ final class DesktopCanvas: UIView {
         hold?.cancel()
         hold = nil
         pendingMove = nil
+        readingTapUntil = nil
         stroke = ScrollStroke()
         pairGesture = nil
         swipeOrigins.removeAll()
@@ -263,7 +300,7 @@ final class DesktopCanvas: UIView {
     }
 
     fileprivate func perform(_ command: TrackpadController.Command) {
-        guard !panOnly, !viewport.frame.isEmpty else { return }
+        guard !surface.isReading, !panOnly, !viewport.frame.isEmpty else { return }
         if command == .drag && dragArmed { return cancelGesture() }
         guard fingers.isEmpty, mode == .idle || mode == .armed else { return }
         if command == .drag {
@@ -313,8 +350,9 @@ final class DesktopCanvas: UIView {
 
     func beginFinger(at location: CGPoint, directTouch: Bool = true) {
         start = location
-        self.directTouch = directTouch
-        guard !panOnly, let point = cursor ?? viewport.normalized(start) else {
+        self.directTouch = directTouch || surface.isReading
+        if surface.isReading { readingTapUntil = CACurrentMediaTime() + 0.55 }
+        guard !panOnly, let point = cursor ?? viewport.normalized(start, reading: surface.isReading) else {
             mode = .panning
             target = focus
             return
@@ -325,6 +363,7 @@ final class DesktopCanvas: UIView {
         if mode == .armed { return }
         mode = .pressing
         settleUntil = CACurrentMediaTime() + 0.045
+        if surface.isReading { return }
         hold = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
             guard let self, !Task.isCancelled, self.mode == .pressing else { return }
@@ -343,6 +382,11 @@ final class DesktopCanvas: UIView {
 
     func moveFinger(to p: CGPoint, settled: Bool = false) {
         let dx = p.x - start.x, dy = p.y - start.y
+        if readingTapUntil != nil {
+            guard hypot(dx, dy) >= 8 else { return }
+            readingTapUntil = nil
+            surface.reading?(.hideTools)
+        }
         if mode == .panning && panOnly {
             keep(target, at: CGPoint(x: bounds.midX + dx, y: bounds.midY + dy))
         }
@@ -406,7 +450,10 @@ final class DesktopCanvas: UIView {
 
     func endFinger(at p: CGPoint) {
         if let pendingMove { moveFinger(to: pendingMove, settled: true) }
-        if mode == .swiping, let choice = swipeChoice, surface.control {
+        if let reading = surface.reading {
+            if let readingTapUntil, CACurrentMediaTime() < readingTapUntil,
+               hypot(p.x - start.x, p.y - start.y) < 8 { reading(.toggleTools) }
+        } else if mode == .swiping, let choice = swipeChoice, surface.control {
             surface.send(.jwm(choice.action))
         } else if mode == .pressing && (cursor != nil || viewport.normalized(p) != nil) {
             click(.tap(x: Double(target.x), y: Double(target.y)))
@@ -430,13 +477,15 @@ final class DesktopCanvas: UIView {
     func beginPair(_ pair: TouchPair) {
         let layout = viewport
         let eligible = !panOnly && (mode == .idle || mode == .pressing || mode == .pointing || mode == .scrolling) &&
-            (cursor != nil || (layout.normalized(pair.a) != nil && layout.normalized(pair.b) != nil))
+            (surface.isReading || cursor != nil || (layout.normalized(pair.a) != nil && layout.normalized(pair.b) != nil))
         cancelGesture()
+        surface.reading?(.hideTools)
         mode = .pair
-        canAddFinger = eligible
+        canAddFinger = eligible && !surface.isReading
         start = pair.center
         initialZoom = zoom
-        pairGesture = TwoFingerGesture(initial: pair, scrollTarget: eligible ? (cursor ?? layout.normalized(start)) : nil,
+        let scrollTarget = cursor ?? layout.normalized(start, reading: surface.isReading)
+        pairGesture = TwoFingerGesture(initial: pair, scrollTarget: eligible ? scrollTarget : nil,
                                        horizontalScroll: surface.horizontalScroll)
         // A pinch in the letterbox magnifies the cursor or the nearest
         // edge. Preserve its distance to the midpoint to avoid a jump.
@@ -468,7 +517,7 @@ final class DesktopCanvas: UIView {
     }
 
     func beginSwipe(at points: [CGPoint]) {
-        guard !panOnly, surface.swipes != nil, (3...5).contains(points.count),
+        guard !surface.isReading, !panOnly, surface.swipes != nil, (3...5).contains(points.count),
               mode == .idle || mode == .pressing || canAddFinger,
               cursor != nil || points.allSatisfy({ viewport.normalized($0) != nil })
         else { return cancelGesture() }

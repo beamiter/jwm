@@ -139,6 +139,22 @@ final class PhoneProtocolTests: XCTestCase {
         return try JWMGrant.decode(data)
     }
 
+    func testReadingRequestsCursorFreeFramesOnlyOnSupportingHosts() throws {
+        let origin = try PhoneAddress.parse("https://desktop.invalid").origin
+        for supported in [true, false] {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "token": "test-grant", "allow_input": false, "cursorless_reading": supported
+            ])
+            let viewer = try JWMGrant.decode(data)
+            for reading in [true, false] {
+                let frame = try viewer.frameRequest(origin: origin, revision: 1, detail: false,
+                                                    dataSaver: false, checkLayout: true, reading: reading)
+                XCTAssertEqual(frame.value(forHTTPHeaderField: "X-JWM-Reading"),
+                               reading && supported ? "1" : nil)
+            }
+        }
+    }
+
     func testViewOnlyCanCropBothOverviewAndDetail() throws {
         let view = try grant(layout: layout, control: false)
         XCTAssertEqual(view.monitors.map(\.name), ["Left", "Right"])
