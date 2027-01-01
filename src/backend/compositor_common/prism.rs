@@ -4,6 +4,7 @@
 //! painter order. GPU programs and texture lifetimes stay in the backends.
 
 mod overview;
+#[cfg(any(feature = "x11-backends", feature = "backend-wayland-udev"))]
 pub(crate) use overview::{
     OverviewMotion, OverviewScene, cap_alpha, face_alpha, max_title_texture_width, overview_accent,
     overview_covers_frame, overview_monitor_scissor,
