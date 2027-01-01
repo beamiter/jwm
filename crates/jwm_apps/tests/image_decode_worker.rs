@@ -301,5 +301,61 @@ fn jpeg_worker_batches_exact_pixels_and_refuses_incomplete_streams() {
                 .success()
         );
     }
-    eprintln!("JPEG_REGION_WORKER_NATIVE=1");
+    // The only scaled admission is one full 1/8 raster of an oversized
+    // source. Exercise the real inherited-FD worker, not a mock decoder.
+    let large = dir.join("large.jpg");
+    let size = (8192u32, 8194u32);
+    let pixels = vec![173u8; (size.0 * size.1) as usize];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(File::create(&large).unwrap(), 100)
+        .encode(&pixels, size.0, size.1, image::ExtendedColorType::L8)
+        .unwrap();
+    drop(pixels);
+    let mut large_file = File::open(&large).unwrap();
+    large_file.seek(SeekFrom::Start(7)).unwrap();
+    let plan = BatchPlan::new(
+        size,
+        8,
+        vec![JpegRect {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 1025,
+        }],
+    )
+    .unwrap();
+    let output = request_file(&large_file, &["full", "", "jpeg-batch", &plan.argument()]);
+    assert!(output.status.success(), "{output:?}");
+    let got = plan
+        .read_packet(&output.stdout)
+        .expect("whole reduced frame");
+    assert_eq!(got.len(), 1);
+    let (pixels, tail) = got[0].1.as_chunks::<4>();
+    assert!(tail.is_empty());
+    assert_eq!(pixels.len(), 1024 * 1025);
+    assert!(
+        pixels
+            .iter()
+            .all(|pixel| *pixel == u32::from_be_bytes([255, 173, 173, 173]).to_ne_bytes())
+    );
+    assert_eq!(large_file.stream_position().unwrap(), 7);
+    for invalid in [
+        "8192,8194,8;0,0,1024,1024",
+        "8192,8194,8;0,0,1,1",
+        "513,511,8;0,0,65,64",
+    ] {
+        assert!(
+            !request_file(&large_file, &["full", "", "jpeg-batch", invalid])
+                .status
+                .success()
+        );
+    }
+    // A full-sized packet request still needs a complete entropy stream.
+    let corrupt = dir.join("large-truncated.jpg");
+    let mut encoded = fs::read(&large).unwrap();
+    encoded.truncate(encoded.len() - 2);
+    fs::write(&corrupt, encoded).unwrap();
+    let rejected = request(&corrupt, &["full", "", "jpeg-batch", &plan.argument()]);
+    assert!(!rejected.status.success() || rejected.stdout.starts_with(b"ERR1"));
+    assert!(plan.read_packet(&rejected.stdout).is_none());
+    eprintln!("JPEG_REGION_WORKER_NATIVE=1 JPEG_OVERVIEW_EXACT_PIXELS=1049600");
 }

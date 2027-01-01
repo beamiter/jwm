@@ -86,6 +86,7 @@ impl Tiles {
     pub fn new(source: Source) -> Self {
         let fit_admitted = match source.geometry {
             region::Geometry::Tiff(info) => jwm_tiff_region::plan_overview(info).is_ok(),
+            region::Geometry::JpegSequential(w, h) => worker::jpeg_overview_plan((w, h)).is_some(),
             _ => false,
         };
         Self {
@@ -132,8 +133,12 @@ impl Tiles {
     pub(super) fn can_sample_fit(&self) -> bool {
         self.fit_admitted && self.error.is_none()
     }
+    #[cfg(test)]
     pub(super) fn tiff_source(&self) -> Option<Source> {
         self.source.geometry.is_tiff().then(|| self.source.clone())
+    }
+    pub(super) fn overview_source(&self) -> Option<Source> {
+        self.fit_admitted.then(|| self.source.clone())
     }
     pub(super) fn pause(&mut self, paused: bool) {
         self.paused = paused;

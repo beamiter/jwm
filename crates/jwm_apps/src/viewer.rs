@@ -393,7 +393,7 @@ struct DeferredNavigation {
     steps: isize,
 }
 
-struct TiffOverview {
+struct RegionOverview {
     image: ImageSurface,
     step: u32,
 }
@@ -412,7 +412,7 @@ pub(crate) struct Viewer {
     pub index: usize,
     pub image: Option<ImageSurface>,
     regions: Option<tiles::Tiles>,
-    overview: Option<TiffOverview>,
+    overview: Option<RegionOverview>,
     overview_requested: Option<Instant>,
     overview_job: Option<OverviewJob>,
     overview_notice: Option<String>,
@@ -886,16 +886,25 @@ impl Viewer {
                 Err(mpsc::TryRecvError::Disconnected) => Err("整图预览解码器已关闭。".into()),
             };
             self.overview_job = None;
-            let source = self.regions.as_ref().and_then(tiles::Tiles::tiff_source);
+            let source = self
+                .regions
+                .as_ref()
+                .and_then(tiles::Tiles::overview_source);
             let result = result.and_then(|image| {
                 let source = source.ok_or(CHANGED_IMAGE)?;
                 verify_image_source(&source.file, &source.path, source.version)?;
-                let region::Geometry::Tiff(info) = source.geometry else {
-                    return Err(CHANGED_IMAGE.into());
+                let step = match source.geometry {
+                    region::Geometry::Tiff(info) => info.overview().step,
+                    region::Geometry::JpegSequential(..) => 8,
+                    _ => return Err(CHANGED_IMAGE.into()),
                 };
-                Ok(TiffOverview {
+                let (w, h) = source.geometry.extent();
+                if (image.width, image.height) != (w.div_ceil(step), h.div_ceil(step)) {
+                    return Err("整图预览尺寸无效。".into());
+                }
+                Ok(RegionOverview {
                     image: surface(image)?,
-                    step: info.overview().step,
+                    step,
                 })
             });
             match result {
@@ -933,7 +942,7 @@ impl Viewer {
         if !regions.idle() {
             return false;
         }
-        let Some(source) = regions.tiff_source() else {
+        let Some(source) = regions.overview_source() else {
             self.overview_requested = None;
             return true;
         };
@@ -943,9 +952,13 @@ impl Viewer {
         let flag = cancel.clone();
         let wake = self.image_wake.callback();
         match std::thread::Builder::new()
-            .name("viewer-tiff-overview".into())
+            .name("viewer-region-overview".into())
             .spawn(move || {
-                let result = worker::tiff_overview(&source, &flag, deadline);
+                let result = if source.geometry.is_jpeg() {
+                    worker::jpeg_overview(&source, &flag, deadline)
+                } else {
+                    worker::tiff_overview(&source, &flag, deadline)
+                };
                 if tx.send(result).is_ok()
                     && !flag.load(Ordering::Relaxed)
                     && let Some(wake) = wake
@@ -1865,7 +1878,7 @@ mod tests {
         assert!(viewer.has_navigation_source(), "{}", viewer.message);
         assert_eq!(viewer.shown_version, Some(version));
         assert_eq!(viewer.dimensions(), (w as f64, h as f64));
-        assert!(viewer.actual_pixels() && !viewer.can_fit() && !viewer.can_request_fit());
+        assert!(viewer.actual_pixels() && !viewer.can_fit() && viewer.can_request_fit());
         viewer.zoom_by(0.5, 960., 540.);
         assert_eq!(viewer.zoom, 1.);
         let (vw, vh) = (960, 540);
@@ -1903,6 +1916,52 @@ mod tests {
             }
             assert_eq!(viewer.shown_version, Some(version));
         }
+        let source = viewer.regions.as_ref().unwrap().overview_source().unwrap();
+        assert!(
+            worker::jpeg_overview(
+                &source,
+                &AtomicBool::new(true),
+                Instant::now() + Duration::from_secs(6)
+            )
+            .is_err()
+        );
+        assert!(worker::jpeg_overview(&source, &flag, Instant::now()).is_err());
+        viewer.request_fit();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while viewer.overview.is_none() && Instant::now() < deadline && viewer.loading() {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            viewer.fit && viewer.can_fit(),
+            "{}",
+            viewer.collection_status()
+        );
+        assert!(!viewer.can_crop() && viewer.image.is_none());
+        let overview = viewer.overview.as_mut().unwrap();
+        assert_eq!(overview.step, 8);
+        let (ow, oh) = (w.div_ceil(8), h.div_ceil(8));
+        assert_eq!(
+            (overview.image.width(), overview.image.height()),
+            (ow as i32, oh as i32)
+        );
+        let stride = overview.image.stride() as usize;
+        let pixels = overview.image.data().unwrap();
+        for y in 0..oh {
+            for x in 0..ow {
+                let v = shade(x * 8, (y * 8).min(h - 1));
+                let at = y as usize * stride + x as usize * 4;
+                assert_eq!(
+                    pixels[at..at + 4],
+                    u32::from_be_bytes([255, v, v, v]).to_ne_bytes()
+                );
+            }
+        }
+        drop(pixels);
+        viewer.request_actual();
+        assert!(viewer.actual_pixels() && viewer.overview.is_some());
+        viewer.request_fit();
+        assert!(viewer.fit && viewer.overview.is_some());
         let replacement = root.join("replacement");
         let output = File::create(&replacement).unwrap();
         output.set_len(version.byte_len()).unwrap();
@@ -1914,6 +1973,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!viewer.has_navigation_source() && viewer.shown_version.is_none());
+        assert!(viewer.overview.is_none());
     }
 
     #[test]

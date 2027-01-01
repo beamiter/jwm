@@ -499,6 +499,71 @@ pub(super) fn jpeg_batch_plan(
     (plan.argument().len() <= 2048).then_some(plan)
 }
 
+// The scaled route is only a whole-image 1/8 DCT preview of an oversized
+// admitted source, with the existing packet and codec ceilings. Arbitrary
+// scaled region requests are still rejected in both parent and child.
+pub(super) fn jpeg_overview_plan(size: (u32, u32)) -> Option<BatchPlan> {
+    if u64::from(size.0) * u64::from(size.1) <= 64 * 1024 * 1024 {
+        return None;
+    }
+    BatchPlan::new(
+        size,
+        8,
+        vec![JpegRect {
+            x: 0,
+            y: 0,
+            width: size.0.div_ceil(8),
+            height: size.1.div_ceil(8),
+        }],
+    )
+}
+
+fn admitted_jpeg_batch(plan: &BatchPlan) -> bool {
+    plan.denominator() == 1 || jpeg_overview_plan(plan.size()).as_ref() == Some(plan)
+}
+
+pub(super) fn jpeg_overview(
+    source: &super::region::Source,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<PreparedImage, String> {
+    let super::region::Geometry::JpegSequential(w, h) = source.geometry else {
+        return Err("不是 JPEG 分区源。".into());
+    };
+    let plan = jpeg_overview_plan((w, h)).ok_or("JPEG 整图预览超出预算。")?;
+    let check = || {
+        if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err("整图预览已取消或超时。".into());
+        }
+        verify_image_source(&source.file, &source.path, source.version)
+    };
+    check()?;
+    #[cfg(not(test))]
+    let mut images = jpeg_batch_images(decode_isolated_request(
+        &source.file,
+        std::ffi::OsStr::new(""),
+        None,
+        Purpose::JpegBatch(plan.packet_bytes() as u64),
+        cancelled,
+        None,
+        DecodeRequest {
+            overall: Some(deadline),
+            jpeg: Some(&plan),
+        },
+    )?)?;
+    #[cfg(test)]
+    let mut images = jpeg_regions(&source.file, &plan, cancelled)?;
+    check()?;
+    if images.len() != 1 {
+        return Err("JPEG 整图预览结果无效。".into());
+    }
+    let image = images.pop().unwrap();
+    if (image.width, image.height) != (w.div_ceil(8), h.div_ceil(8)) {
+        return Err("JPEG 整图预览尺寸无效。".into());
+    }
+    Ok(image)
+}
+
 #[cfg(not(test))]
 pub(super) fn jpeg_regions(
     source: &File,
@@ -955,7 +1020,7 @@ fn decode_isolated_request(
     let jpeg_packet = match (purpose, jpeg) {
         (Purpose::JpegBatch(bytes), Some(plan))
             if bytes == plan.packet_bytes() as u64
-                && plan.denominator() == 1
+                && admitted_jpeg_batch(plan)
                 && plan.argument().len() <= 2048 =>
         {
             Some(bytes)
@@ -1730,7 +1795,7 @@ fn parse_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Work
         Some(arg) if arg == "jpeg-probe" && budget.is_none() => Purpose::JpegProbe,
         Some(arg) if arg == "jpeg-batch" && budget.is_none() => {
             let plan = BatchPlan::parse(args.next()?.to_str()?)?;
-            if plan.denominator() != 1 {
+            if !admitted_jpeg_batch(&plan) {
                 return None;
             }
             let bytes = plan.packet_bytes() as u64;
@@ -2296,6 +2361,51 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn jpeg_overview_admits_only_bounded_oversized_whole_reduced_raster() {
+        let size = (8192, 8194);
+        let plan = jpeg_overview_plan(size).unwrap();
+        assert_eq!(plan.denominator(), 8);
+        assert_eq!(
+            plan.rects(),
+            &[JpegRect {
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 1025
+            }]
+        );
+        assert!(admitted_jpeg_batch(&plan));
+        assert!(jpeg_overview_plan((8192, 8192)).is_none());
+        assert!(jpeg_overview_plan((65536, 65536)).is_none());
+        for den in [2, 4, 8] {
+            let partial = BatchPlan::new(
+                size,
+                den,
+                vec![JpegRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }],
+            )
+            .unwrap();
+            assert!(!admitted_jpeg_batch(&partial));
+        }
+        let unit = BatchPlan::new(
+            size,
+            1,
+            vec![JpegRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+        )
+        .unwrap();
+        assert!(admitted_jpeg_batch(&unit));
     }
 
     #[test]

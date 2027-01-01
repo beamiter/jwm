@@ -168,8 +168,14 @@ rechecks geometry, complete scan, final EOI, file identity and cancellation
 before accepting any pixels. No old successful ordinary decode, crop,
 capture, thumbnail, preview, or prefetch route is replaced.
 
-The viewport retains actual-size/pan/zoom-in/rotation/mirror; Fit and crop
-are unavailable for this source. The viewport batches up to 24 center-first
+The viewport retains actual-size/pan/zoom-in/rotation/mirror. Explicit
+Fit requests may build a whole 1/8 DCT overview if the complete reduced
+raster fits the existing 32 MiB per-packet limit. Only that one scaled
+full-image plan is admitted; arbitrary scaled regions and crop remain
+unavailable. The overview uses the same pinned descriptor, strict complete
+entropy validation, shared codec/output credit and cancellation; the
+initial open remains actual size. The sampled surface never substitutes
+for actual-size pixels after returning to 1:1. The viewport batches up to 24 center-first
 512-pixel cells including their halo, at most 32 MiB of pixels, in one
 sequential scan. The JRB1 worker packet contains exact ordered geometry
 and opaque Cairo ARGB32 pixels; the fixed JPS1 reply is dimensions only.

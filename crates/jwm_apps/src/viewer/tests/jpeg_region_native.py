@@ -123,6 +123,44 @@ def run(args):
                 started = time.monotonic_ns()
                 cmd("xdotool", "key", "--clearmodifiers", "1")
                 capture(center, "return", started)
+                # Explicit Fit uses the entire 1/8 DCT raster, not a
+                # scaled center crop. Verify all 1024 full source block
+                # interiors using independently decoded source values.
+                started = time.monotonic_ns()
+                cmd("xdotool", "key", "--clearmodifiers", "f")
+                scale = min(size[0] / SIZE[0], (viewport[3] - viewport[1]) / SIZE[1])
+                left = (size[0] - SIZE[0] * scale) / 2
+                origin_y = (viewport[1] + viewport[3] - SIZE[1] * scale) / 2
+                probes = []
+                for sy in range(128, SIZE[1] - 128, 256):
+                    for sx in range(128, SIZE[0] - 127, 256):
+                        shade = decoded.getpixel((sx, sy))
+                        x = round(left + sx * scale)
+                        y = round(origin_y + sy * scale)
+                        probes.append((x, y, (shade, shade, shade)))
+                assert len(probes) == 1024
+                def fit_exact():
+                    frame = shot(window)
+                    if frame.size != size:
+                        return None
+                    return frame if all(
+                        frame.getpixel((x + dx, y + dy)) == expected
+                        for x, y, expected in probes
+                        for dx in range(-2, 3) for dy in range(-2, 3)
+                    ) else None
+                frame = wait(fit_exact, "whole JPEG DCT Fit exact distant interiors")
+                report["fit"] = {"exact_interior_pixels": len(probes) * 25,
+                                  "source_blocks": len(probes),
+                                  "capture_ms": (time.monotonic_ns() - started) / 1e6}
+                frame.save(args.evidence / "fit.png")
+                started = time.monotonic_ns()
+                cmd("xdotool", "key", "--clearmodifiers", "1")
+                capture(center, "return-after-fit", started)
+                started = time.monotonic_ns()
+                cmd("xdotool", "key", "--clearmodifiers", "f")
+                frame = wait(fit_exact, "cached whole JPEG Fit before replacement")
+                report["fit_revisit_ms"] = (time.monotonic_ns() - started) / 1e6
+                frame.save(args.evidence / "fit-revisit.png")
                 assert version(path.stat()) == version(before)
                 # Same-size path replacement must not expose any original image.
                 replacement = root / "replacement"
