@@ -354,15 +354,19 @@ fn stamp_matches(row: &rusqlite::Row<'_>, index: usize, version: &str) -> rusqli
 }
 
 fn directory(root: &Path) -> Result<File, String> {
+    directory_with_metadata(root).map(|(file, _)| file)
+}
+fn directory_with_metadata(root: &Path) -> Result<(File, fs::Metadata), String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(root)
         .map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_dir() {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_dir() {
         return Err("笔记目录不可用。".into());
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 fn check_root(root: &Path, identity: (u64, u64)) -> Result<(), String> {
     let metadata = fs::metadata(root).map_err(|e| e.to_string())?;
@@ -375,7 +379,16 @@ fn check_root(root: &Path, identity: (u64, u64)) -> Result<(), String> {
 /// Open only normal descendants of the selected directory, without following
 /// intermediate or final symlinks. Callers retain this descriptor while reading.
 pub(super) fn open_member(root: &Path, identity: (u64, u64), path: &Path) -> Result<File, String> {
-    open_member_from(root, identity, path, directory(root)?)
+    #[cfg(test)]
+    if DOUBLE_ROOT_STAT_BASELINE.get() {
+        return open_member_from(root, identity, path, directory(root)?);
+    }
+    let (parent, metadata) = directory_with_metadata(root)?;
+    open_member_with_root_metadata(root, identity, path, parent, &metadata)
+}
+#[cfg(test)]
+thread_local! {
+    static DOUBLE_ROOT_STAT_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn open_scoped_member(scope: &NotebookScope, path: &Path) -> Result<File, String> {
@@ -405,16 +418,32 @@ pub(super) fn open_scoped_member(scope: &NotebookScope, path: &Path) -> Result<F
     Ok(file)
 }
 
+#[cfg(test)]
 fn open_member_from(
     root: &Path,
     identity: (u64, u64),
     path: &Path,
     parent: File,
 ) -> Result<File, String> {
+    let metadata = parent.metadata().map_err(|e| e.to_string())?;
+    open_member_with_root_metadata(root, identity, path, parent, &metadata)
+}
+
+// Reuse the kind/identity witness from this fresh directory FD, never a
+// prior query's descriptor or pathname metadata. An open FD's device and
+// inode cannot change. The opened file and final named-root witnesses
+// below still run independently, and callers still recheck the version.
+fn open_member_with_root_metadata(
+    root: &Path,
+    identity: (u64, u64),
+    path: &Path,
+    parent: File,
+    metadata: &fs::Metadata,
+) -> Result<File, String> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| "搜索结果超出笔记目录。")?;
-    if FileVersion::from(&parent.metadata().map_err(|e| e.to_string())?).identity() != identity {
+    if !metadata.is_dir() || FileVersion::from(metadata).identity() != identity {
         return Err("搜索结果所属目录已被替换。".into());
     }
     // Canonical nested paths can be resolved in one kernel walk. Keep
@@ -3757,11 +3786,32 @@ needle",
             }
         }
         let held = directory(&root).unwrap();
+        let (held_fresh, held_metadata) = directory_with_metadata(&root).unwrap();
+        let (held_nested, nested_metadata) = directory_with_metadata(&root).unwrap();
         fs::rename(&root, fixture.0.join("retired")).unwrap();
         fs::create_dir(&root).unwrap();
         fs::write(root.join("first.md"), "replacement").unwrap();
         assert!(open_member(&root, identity, &root.join("first.md")).is_err());
         assert!(open_member_from(&root, identity, &root.join("first.md"), held).is_err());
+        // Even a captured correct identity from the original descriptor
+        // cannot bypass the post-open named-root check.
+        let replaced = "笔记目录在搜索期间已被替换，请重试。";
+        assert_eq!(
+            open_member_with_root_metadata(
+                &root,
+                identity,
+                &root.join("first.md"),
+                held_fresh,
+                &held_metadata
+            )
+            .unwrap_err(),
+            replaced
+        );
+        assert_eq!(
+            open_member_with_root_metadata(&root, identity, &raw, held_nested, &nested_metadata)
+                .unwrap_err(),
+            replaced
+        );
     }
 
     #[test]
@@ -3888,6 +3938,79 @@ needle",
                         "NOTES_OPEN_PAIR {depth},{aa},{trial},{:.6},{:.6}",
                         ms[0], ms[1]
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired fresh-root descriptor and current search, not GUI timing"]
+    fn benchmark_fresh_root_stat_reuse() {
+        for depth in [0, 4] {
+            let fixture = Fixture::new("fresh-root-stat");
+            let root = fixture.root();
+            let mut directory_path = root.clone();
+            for level in 0..depth {
+                directory_path.push(format!("目录-{level}"));
+            }
+            fs::create_dir_all(&directory_path).unwrap();
+            for index in 0..10_000 {
+                fs::write(
+                    directory_path.join(format!("{:05}.md", index * 7919 % 10_000)),
+                    format!(
+                        "# Note {index}\nallnotes {}\n",
+                        if index % 10 == 0 {
+                            "sparsematch"
+                        } else {
+                            "ordinary"
+                        }
+                    ),
+                )
+                .unwrap();
+            }
+            let cache = fixture.cache();
+            let initial = fixture.scan("");
+            assert!(initial.index_error.is_none());
+            assert_eq!(initial.rows.len(), 10_000);
+            let db = Connection::open(cache_path(&root, &cache)).unwrap();
+            db.execute_batch("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE;")
+                .unwrap();
+            let run = |query: &str, old: bool| {
+                DOUBLE_ROOT_STAT_BASELINE.set(old);
+                let start = Instant::now();
+                let mut snapshot = Snapshot::empty(initial.root_identity);
+                query_snapshot(
+                    &db,
+                    &root,
+                    query,
+                    &AtomicBool::new(false),
+                    None,
+                    &mut snapshot,
+                )
+                .unwrap();
+                DOUBLE_ROOT_STAT_BASELINE.set(false);
+                (start.elapsed().as_secs_f64() * 1000., snapshot)
+            };
+            for (query, expected) in [("allnotes", 10_000), ("sparsematch", 1_000)] {
+                let reference = run(query, true).1;
+                assert_eq!(reference.rows.len(), expected);
+                for aa in [true, false] {
+                    for trial in 0..if aa { 4 } else { 12 } {
+                        let (old, new) = if trial % 2 == 0 {
+                            (run(query, true), run(query, aa))
+                        } else {
+                            let new = run(query, aa);
+                            (run(query, true), new)
+                        };
+                        for snap in [&old.1, &new.1] {
+                            assert_eq!(snap.rows, reference.rows);
+                            assert_eq!(snap.versions, reference.versions);
+                        }
+                        println!(
+                            "ROOT_STAT_PAIR,{depth},{query},{aa},{trial},{:.6},{:.6}",
+                            old.0, new.0
+                        );
+                    }
                 }
             }
         }

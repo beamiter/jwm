@@ -55,6 +55,17 @@ jobs:
             benchmark_dirfd_note_read -- --ignored --nocapture --test-threads=1 \
             | tee "$RUNNER_TEMP/notes-dirfd-read-pairs.log"
           test "$(grep -c 'NOTES_DIRFD_READ_PAIR ' "$RUNNER_TEMP/notes-dirfd-read-pairs.log")" = 24
+      - name: Verify fresh-root identity witness reuse
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --manifest-path crates/jwm_apps/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/notes-deep-target" --lib --no-default-features --features accessibility \
+            descriptor_relative_open_matches_procfs_and_rejects_invalid_members -- --nocapture
+          cargo test --locked --release --manifest-path crates/jwm_apps/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/notes-deep-target" --lib --no-default-features --features accessibility \
+            benchmark_fresh_root_stat_reuse -- --ignored --nocapture --test-threads=1 \
+            | tee "$RUNNER_TEMP/notes-root-stat-pairs.log"
+          test "$(grep -c 'ROOT_STAT_PAIR,' "$RUNNER_TEMP/notes-root-stat-pairs.log")" = 64
       - name: Verify and open four edited deep-path revisions, reject replaced matching row
         run: |
           set -euo pipefail
