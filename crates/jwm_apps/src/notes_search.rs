@@ -578,7 +578,7 @@ fn walk(
     opened: &File,
     depth: usize,
     cancelled: &AtomicBool,
-    visit: &mut impl FnMut(&Path, &Path, fs::Metadata) -> Result<(), String>,
+    visit: &mut impl FnMut(&Path, &Path, &File, &std::ffi::OsStr, fs::Metadata) -> Result<(), String>,
 ) -> Result<(), String> {
     if depth > 16 {
         return Err("笔记子目录超过 16 层。".into());
@@ -625,7 +625,7 @@ fn walk(
                     .any(|value| extension.eq_ignore_ascii_case(value))
             })
         {
-            visit(&path, &anchored_path, metadata)?;
+            visit(&path, &anchored_path, opened, &name, metadata)?;
         }
         // Restore the exact raw prefix, including any redundant path separators.
         // PathBuf::pop may normalize a trailing dot or separator.
@@ -640,12 +640,61 @@ fn walk(
     Ok(())
 }
 
-fn read_note(path: &Path, expected: &fs::Metadata) -> Result<Option<String>, String> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+#[cfg(test)]
+thread_local! {
+    static PROCFS_NOTE_READ_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn open_walk_note(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    _anchored: &Path,
+) -> std::io::Result<File> {
+    #[cfg(test)]
+    if PROCFS_NOTE_READ_BASELINE.get() {
+        return OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(_anchored);
+    }
+    // The name comes from the directory iterator opened through this pinned
+    // descriptor. Resolve that same one component without a second procfs
+    // magic-link walk. Keep the original no-follow, nonblocking and CLOEXEC
+    // flags; read_note still verifies the exact version before and after I/O.
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        || components.next().is_some()
     {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid note name",
+        ));
+    }
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid note name"))?;
+    // SAFETY: parent and C string are live, no creation flag is used, and
+    // ownership of the returned descriptor is transferred exactly once.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) })
+    }
+}
+
+fn read_note(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    anchored: &Path,
+    expected: &fs::Metadata,
+) -> Result<Option<String>, String> {
+    let file = match open_walk_note(parent, name, anchored) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
         Err(error) => return Err(error.to_string()),
@@ -683,10 +732,10 @@ pub(super) fn direct_in(
         &opened,
         0,
         cancelled,
-        &mut |path, anchored, metadata| {
+        &mut |path, anchored, parent, name, metadata| {
             snapshot.metrics.observed += 1;
             snapshot.metrics.read_files += 1;
-            if let Some(body) = read_note(anchored, &metadata)?
+            if let Some(body) = read_note(parent, name, anchored, &metadata)?
                 && matches_query(&body, query)
             {
                 snapshot
@@ -1089,7 +1138,7 @@ fn indexed_with_update_policy(
         &opened,
         0,
         &cancelled,
-        &mut |path, anchored, metadata| {
+        &mut |path, anchored, parent, name, metadata| {
             snapshot.metrics.observed += 1;
             let path_bytes = path.as_os_str().as_bytes();
             stamp_into(&metadata, &mut version);
@@ -1110,7 +1159,7 @@ fn indexed_with_update_policy(
                 id
             } else {
                 snapshot.metrics.read_files += 1;
-                let Some(body) = read_note(anchored, &metadata)? else {
+                let Some(body) = read_note(parent, name, anchored, &metadata)? else {
                     return Ok(());
                 };
                 let title = crate::note_title(&body);
@@ -3991,10 +4040,15 @@ needle",
             &opened,
             0,
             &AtomicBool::new(false),
-            &mut |path, anchored, metadata| {
+            &mut |path, anchored, parent, name, metadata| {
                 assert_eq!(
                     FileVersion::from(&metadata),
                     FileVersion::from(&fs::symlink_metadata(anchored).unwrap())
+                );
+                let note = open_walk_note(parent, name, anchored).unwrap();
+                assert_eq!(
+                    FileVersion::from(&metadata),
+                    FileVersion::from(&note.metadata().unwrap())
                 );
                 stamp_into(&metadata, &mut buffer);
                 assert_eq!(buffer, stamp(&metadata));
@@ -4085,6 +4139,153 @@ needle",
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dirfd_note_read_preserves_exact_bytes_flags_and_replacement_rejection() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        let fixture = Fixture::new("dirfd-note-read");
+        let root = fixture.root();
+        let name = std::ffi::OsString::from_vec(b"raw-\xff.md".to_vec());
+        let file = root.join(&name);
+        fs::write(&file, "# 标题\r\nneedle\n").unwrap();
+        let parent = directory(&root).unwrap();
+        let anchored = descriptor_path(&parent).join(&name);
+        let metadata = fs::symlink_metadata(&file).unwrap();
+        PROCFS_NOTE_READ_BASELINE.set(true);
+        let baseline = read_note(&parent, &name, &anchored, &metadata).unwrap();
+        PROCFS_NOTE_READ_BASELINE.set(false);
+        assert_eq!(
+            baseline,
+            read_note(&parent, &name, &anchored, &metadata).unwrap()
+        );
+        assert_eq!(baseline.as_deref(), Some("# 标题\r\nneedle\n"));
+        let opened = open_walk_note(&parent, &name, &anchored).unwrap();
+        let fd = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFD) };
+        let flags = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFL) };
+        assert!(fd >= 0 && fd & libc::FD_CLOEXEC != 0);
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+        fs::rename(&file, root.join("original.md")).unwrap();
+        fs::write(&file, vec![b'x'; metadata.len() as usize]).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().len(), metadata.len());
+        assert!(read_note(&parent, &name, &anchored, &metadata).is_err());
+        fs::remove_file(&file).unwrap();
+        symlink(root.join("original.md"), &file).unwrap();
+        assert!(open_walk_note(&parent, &name, &anchored).is_err());
+        fs::remove_file(&file).unwrap();
+        let fifo = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(
+            read_note(
+                &parent,
+                &name,
+                &anchored,
+                &fs::symlink_metadata(&file).unwrap()
+            )
+            .is_err()
+        );
+        assert!(open_walk_note(&parent, std::ffi::OsStr::new("../escape.md"), &anchored).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, [0xff, 0xfe]).unwrap();
+        assert!(
+            read_note(
+                &parent,
+                &name,
+                &anchored,
+                &fs::symlink_metadata(&file).unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+        fs::rename(&root, fixture.0.join("retired")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(&name), "different root").unwrap();
+        // Both original procfs and dirfd opens stay pinned to the retired directory.
+        assert!(
+            read_note(
+                &parent,
+                &name,
+                &anchored,
+                &fs::symlink_metadata(&anchored).unwrap()
+            )
+            .unwrap()
+            .is_none()
+        );
+        let id = FileVersion::from(&parent.metadata().unwrap()).identity();
+        assert!(check_root(&root, id).is_err());
+        println!("NOTES_DIRFD_READ_NATIVE=1");
+    }
+
+    #[test]
+    #[ignore = "paired direct and new-index Notes body read comparison"]
+    fn benchmark_dirfd_note_read() {
+        let fixture = Fixture::new("dirfd-body-read-bench");
+        let root = fixture.root();
+        let count = 10_000;
+        for i in 0..count {
+            let sub = root.join(format!("group-{}", i % 8));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(
+                sub.join(format!("note-{:05}.md", i * 7919 % count)),
+                format!(
+                    "# Title {i}\n{} {}",
+                    if i % 100 == 0 { "needle" } else { "ordinary" },
+                    "中文 abc ".repeat(12)
+                ),
+            )
+            .unwrap();
+        }
+        let run = |baseline, cache: Option<&Path>| {
+            PROCFS_NOTE_READ_BASELINE.set(baseline);
+            let start = Instant::now();
+            let snap = match cache {
+                Some(cache) => indexed_with_observed_layout(
+                    &root,
+                    None,
+                    cache,
+                    "needle",
+                    Arc::new(AtomicBool::new(false)),
+                    OBSERVED_ID_DDL,
+                )
+                .unwrap(),
+                None => direct(&root, "needle", &AtomicBool::new(false)).unwrap(),
+            };
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            PROCFS_NOTE_READ_BASELINE.set(false);
+            assert_eq!(snap.metrics.read_files, count);
+            assert_eq!(snap.rows.len(), count / 100);
+            assert!(snap.index_error.is_none());
+            (snap, elapsed)
+        };
+        run(true, None);
+        run(false, None);
+        for mode in ["direct", "cold-index"] {
+            for i in 0..if mode == "direct" { 16 } else { 8 } {
+                let aa = i < if mode == "direct" { 4 } else { 2 };
+                let a = fixture.cache().join(format!("a-{mode}-{i}"));
+                let b = fixture.cache().join(format!("b-{mode}-{i}"));
+                let ca = (mode == "cold-index").then_some(a.as_path());
+                let cb = (mode == "cold-index").then_some(b.as_path());
+                let ((x, ta), (y, tb)) = if i % 2 == 0 {
+                    (run(true, ca), run(aa, cb))
+                } else {
+                    let y = run(aa, cb);
+                    (run(true, ca), y)
+                };
+                assert_eq!(x.rows, y.rows);
+                assert_eq!(x.versions, y.versions);
+                assert_eq!(x.metrics.read_files, y.metrics.read_files);
+                assert_eq!(x.metrics.fts_used, y.metrics.fts_used);
+                println!("NOTES_DIRFD_READ_PAIR {mode},{aa},{i},{ta:.6},{tb:.6}");
+                if let Some(a) = ca {
+                    fs::remove_dir_all(a).unwrap();
+                }
+                if let Some(b) = cb {
+                    fs::remove_dir_all(b).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

@@ -42,6 +42,19 @@ jobs:
           sha256sum "$RUNNER_TEMP/notes-deep-target/release/jwm-notes" | tee "$RUNNER_TEMP/notes-deep-receipts/binary-sha256.txt"
           git rev-parse HEAD | tee "$RUNNER_TEMP/notes-deep-receipts/source-sha.txt"
           rustc --version | tee "$RUNNER_TEMP/notes-deep-receipts/toolchain.txt"
+      - name: Verify descriptor-relative body reads and matched direct/cold-index scans
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --manifest-path crates/jwm_apps/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/notes-deep-target" --lib --no-default-features --features accessibility \
+            dirfd_note_read_preserves_exact_bytes_flags_and_replacement_rejection -- --nocapture \
+            | tee "$RUNNER_TEMP/notes-dirfd-read-safety.log"
+          grep -F 'NOTES_DIRFD_READ_NATIVE=1' "$RUNNER_TEMP/notes-dirfd-read-safety.log"
+          cargo test --locked --release --manifest-path crates/jwm_apps/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/notes-deep-target" --lib --no-default-features --features accessibility \
+            benchmark_dirfd_note_read -- --ignored --nocapture --test-threads=1 \
+            | tee "$RUNNER_TEMP/notes-dirfd-read-pairs.log"
+          test "$(grep -c 'NOTES_DIRFD_READ_PAIR ' "$RUNNER_TEMP/notes-dirfd-read-pairs.log")" = 24
       - name: Verify and open four edited deep-path revisions, reject replaced matching row
         run: |
           set -euo pipefail
