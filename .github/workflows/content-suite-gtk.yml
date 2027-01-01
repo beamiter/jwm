@@ -275,6 +275,12 @@ jobs:
           grep -F 'TIMELINE_REVISIT caption_ms=' artifacts/content-suite/video-thumbnail-gtk.log
           /usr/bin/python3 crates/jwm_video/tests/gtk-network.py --binary "$CARGO_TARGET_DIR/debug/jwm-video" \
             2>&1 | tee artifacts/content-suite/video-http-gtk.log
+      - name: Verify bounded native frame receipts
+        if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
+        run: |
+          rustc --edition=2024 --test -D warnings crates/jwm_video/vendor/gst-plugin-gtk4/src/sink/jwm_frame_trace.rs -o "$RUNNER_TEMP/jwm-frame-receipt-test"
+          env -u JWM_VIDEO_FRAME_TRACE "$RUNNER_TEMP/jwm-frame-receipt-test" --test-threads=1
+          JWM_VIDEO_FRAME_TRACE=1 "$RUNNER_TEMP/jwm-frame-receipt-test" --test-threads=1
       - name: Check Video subtitle pixels independently
         if: ${{ !cancelled() && steps.video-build.outcome == 'success' }}
         run: |

@@ -32,6 +32,8 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
 pub struct Paintable {
     paintables: RefCell<Vec<Texture>>,
     cached_textures: RefCell<HashMap<super::super::frame::TextureCacheId, gdk::Texture>>,
+    #[cfg(debug_assertions)]
+    diagnostic_snapshot: Cell<Option<super::super::jwm_frame_trace::Marker>>,
     gl_context: RefCell<Option<gdk::GLContext>>,
     background_color: Cell<gdk::RGBA>,
     #[cfg(feature = "gtk_v4_10")]
@@ -48,6 +50,8 @@ impl Default for Paintable {
         Self {
             paintables: Default::default(),
             cached_textures: Default::default(),
+            #[cfg(debug_assertions)]
+            diagnostic_snapshot: Cell::new(None),
             gl_context: Default::default(),
             background_color: Cell::new(gdk::RGBA::BLACK),
             #[cfg(feature = "gtk_v4_10")]
@@ -498,6 +502,12 @@ impl PaintableImpl for Paintable {
 
             snapshot.pop(); // pop opacity
         }
+        #[cfg(debug_assertions)]
+        super::super::jwm_frame_trace::record(
+            self.diagnostic_snapshot.take(),
+            super::super::jwm_frame_trace::Stage::Snapshot,
+            glib::monotonic_time,
+        );
     }
 }
 
@@ -519,6 +529,14 @@ impl Paintable {
         let context = self.gl_context.borrow();
 
         gst::trace!(CAT, imp = self, "Received new frame");
+        #[cfg(debug_assertions)]
+        let diagnostic = frame.diagnostic;
+        #[cfg(debug_assertions)]
+        super::super::jwm_frame_trace::record(
+            diagnostic,
+            super::super::jwm_frame_trace::Stage::Consumed,
+            glib::monotonic_time,
+        );
 
         let new_paintables =
             match frame.into_textures(context.as_ref(), &mut self.cached_textures.borrow_mut()) {
@@ -553,6 +571,15 @@ impl Paintable {
             .unwrap();
 
         let old_paintables = self.paintables.replace(new_paintables);
+        #[cfg(debug_assertions)]
+        {
+            self.diagnostic_snapshot.set(diagnostic);
+            super::super::jwm_frame_trace::record(
+                diagnostic,
+                super::super::jwm_frame_trace::Stage::Applied,
+                glib::monotonic_time,
+            );
+        }
         let old_size = old_paintables.first().map(|p| {
             flip_width_height((
                 f32::round(p.width) as u32,
@@ -576,6 +603,8 @@ impl Paintable {
     pub(super) fn handle_flush_frames(&self) {
         gst::debug!(CAT, imp = self, "Flushing frames");
         self.paintables.borrow_mut().clear();
+        #[cfg(debug_assertions)]
+        self.diagnostic_snapshot.set(None);
         self.cached_textures.borrow_mut().clear();
         self.obj().invalidate_size();
         self.obj().invalidate_contents();

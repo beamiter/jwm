@@ -143,6 +143,8 @@ impl MappedFrame {
 pub(crate) struct Frame {
     frame: MappedFrame,
     overlays: Vec<Overlay>,
+    #[cfg(debug_assertions)]
+    pub(crate) diagnostic: Option<super::jwm_frame_trace::Marker>,
 }
 
 #[derive(Debug, Default, glib::Enum, PartialEq, Eq, Copy, Clone)]
@@ -727,6 +729,11 @@ impl Frame {
     ) -> Result<Self, gst::FlowError> {
         // Empty buffers get filtered out in show_frame
         debug_assert!(buffer.n_memory() > 0);
+        #[cfg(debug_assertions)]
+        let diagnostic = super::jwm_frame_trace::begin(
+            buffer.pts().map(|pts| pts.nseconds()),
+            glib::monotonic_time,
+        );
 
         #[allow(unused_mut)]
         let mut frame = None;
@@ -903,6 +910,8 @@ impl Frame {
                 }
             },
             overlays: vec![],
+            #[cfg(debug_assertions)]
+            diagnostic,
         };
 
         frame.overlays = frame

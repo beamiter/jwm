@@ -323,5 +323,9 @@ with tempfile.TemporaryDirectory(prefix="jwm-video-subtitle-ui-") as temporary:
             trace=[line for line in log if line.startswith("JWM_VIDEO_FRAME_TRACE ") and len(line)<=512][:256]
             if trace:
                 (args.evidence_dir/"video-frame-trace.log").write_text("".join(trace))
+            log.seek(0)
+            native_trace=[line for line in log if line.startswith("JWM_VIDEO_NATIVE_FRAME ") and len(line)<=256][:1280]
+            if native_trace:
+                (args.evidence_dir/"video-native-frame-trace.log").write_text("".join(native_trace))
         if process.poll() is None:process.terminate();process.wait(timeout=5)
         log.close()

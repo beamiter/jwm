@@ -840,6 +840,12 @@ impl VideoSinkImpl for PaintableSink {
             .inspect_err(|_err| {
                 gst::error!(CAT, imp = self, "Failed to map video frame");
             })?;
+        #[cfg(debug_assertions)]
+        super::jwm_frame_trace::record(
+            frame.diagnostic,
+            super::jwm_frame_trace::Stage::Mapped,
+            glib::monotonic_time,
+        );
         self.pending_frame.lock().unwrap().replace(frame);
 
         let sender = self.sender.lock().unwrap();

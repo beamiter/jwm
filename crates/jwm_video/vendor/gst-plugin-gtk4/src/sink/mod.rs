@@ -40,6 +40,8 @@ use gtk::glib::prelude::*;
 
 pub(super) mod frame;
 pub(super) mod imp;
+#[cfg(debug_assertions)]
+mod jwm_frame_trace;
 pub(super) mod paintable;
 pub(super) mod render_widget;
 
