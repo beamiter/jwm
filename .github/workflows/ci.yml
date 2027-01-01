@@ -77,6 +77,8 @@ jobs:
           /usr/bin/python3 scripts/test-install-notes-sync.py --built-dir target/native-apps/debug -v
           cargo test --locked --manifest-path crates/jwm_content_mermaid/Cargo.toml --target-dir target/native-apps
           cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
+          JWM_REQUIRE_JPEG_REGIONS=1 cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps --test image_decode_worker jpeg_worker_batches_exact_pixels_and_refuses_incomplete_streams -- --nocapture
+          JWM_REQUIRE_JPEG_REGIONS=1 cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps --lib oversized_jpeg_navigation_uses_one_atomic_visible_batch -- --ignored --test-threads=1
           cargo test --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps --lib --features accessibility,experimental-notes-import sync_ -- --test-threads=1
           cargo build --locked --manifest-path crates/jwm_apps/Cargo.toml --target-dir target/native-apps
       - name: Exercise native Cairo windows on a private display
@@ -117,6 +119,23 @@ jobs:
           /usr/bin/python3 crates/jwm_apps/src/viewer/tests/region_native.py \
             --binary target/native-apps/debug/jwm-image-viewer \
             --evidence artifacts/native-apps/regions
+      - name: Exercise oversized JPEG sequential viewport batches
+        id: picture-jpeg-regions
+        timeout-minutes: 3
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' \
+            /usr/bin/python3 crates/jwm_apps/src/viewer/tests/jpeg_region_native.py \
+            --binary target/native-apps/debug/jwm-image-viewer \
+            --evidence artifacts/native-apps/jpeg-regions \
+            --replacement-reference artifacts/native-apps/regions/ppm-replacement-refused.png
+      - name: Upload oversized JPEG viewport evidence
+        if: ${{ !cancelled() && (steps.picture-jpeg-regions.outcome == 'success' || steps.picture-jpeg-regions.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: picture-jpeg-regions-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/native-apps/jpeg-regions
+          if-no-files-found: error
+          retention-days: 7
       - name: Exercise oversized TIFF navigation and sampled fit
         id: picture-tiff
         run: |

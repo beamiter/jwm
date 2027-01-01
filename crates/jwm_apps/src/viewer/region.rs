@@ -140,13 +140,18 @@ pub(super) struct Source {
 pub(super) enum Geometry {
     Raster(Header),
     Tiff(jwm_tiff_region::SourceInfo),
+    JpegSequential(u32, u32),
 }
 impl Geometry {
     pub fn extent(self) -> (u32, u32) {
         match self {
             Self::Raster(header) => (header.width, header.height),
             Self::Tiff(info) => (info.width, info.height),
+            Self::JpegSequential(w, h) => (w, h),
         }
+    }
+    pub fn is_jpeg(self) -> bool {
+        matches!(self, Self::JpegSequential(..))
     }
     pub fn is_tiff(self) -> bool {
         matches!(self, Self::Tiff(_))

@@ -1818,6 +1818,105 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "serial shared-codec admission; explicitly run by native CI"]
+    fn oversized_jpeg_navigation_uses_one_atomic_visible_batch() {
+        use jwm_content_image::jpeg_fd::{JpegRegionError, probe_jpeg_fd};
+        let root = std::env::temp_dir().join(format!("jwm-jpeg-navigation-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("large.jpg");
+        let (w, h) = (8192u32, 8194u32);
+        let shade = |x: u32, y: u32| 40 + ((x / 256 * 29 + y / 256 * 47) % 180) as u8;
+        let mut pixels = vec![0; (w * h) as usize];
+        for y in 0..h {
+            for x in (0..w).step_by(256) {
+                let start = (y * w + x) as usize;
+                pixels[start..start + 256].fill(shade(x, y));
+            }
+        }
+        image::codecs::jpeg::JpegEncoder::new_with_quality(File::create(&path).unwrap(), 100)
+            .encode(&pixels, w, h, image::ExtendedColorType::L8)
+            .unwrap();
+        drop(pixels);
+        let (file, version) = open_image_file(&path).unwrap();
+        let flag = AtomicBool::new(false);
+        match probe_jpeg_fd(&file, version.byte_len(), &flag) {
+            Ok(size) => assert_eq!(size, (w, h)),
+            Err(JpegRegionError::Unsupported)
+                if std::env::var_os("JWM_REQUIRE_JPEG_REGIONS").is_none() =>
+            {
+                return;
+            }
+            error => panic!("native JPEG fixture rejected: {error:?}"),
+        }
+        assert!(worker::load_for_view(&path, Some(version), &flag).is_err());
+        let mut viewer = Viewer::new(vec![path.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !viewer.has_navigation_source() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(viewer.has_navigation_source(), "{}", viewer.message);
+        assert_eq!(viewer.shown_version, Some(version));
+        assert_eq!(viewer.dimensions(), (w as f64, h as f64));
+        assert!(viewer.actual_pixels() && !viewer.can_fit() && !viewer.can_request_fit());
+        viewer.zoom_by(0.5, 960., 540.);
+        assert_eq!(viewer.zoom, 1.);
+        let (vw, vh) = (960, 540);
+        let area = Rect::new(0., 0., f64::from(vw), f64::from(vh));
+        for pan in [0., -600., 0.] {
+            viewer.pan = (pan, 0.);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut canvas = ImageSurface::create(Format::ARgb32, vw, vh).unwrap();
+                let cr = cairo::Context::new(&canvas).unwrap();
+                cr.set_source_rgb(1., 0., 1.);
+                cr.paint().unwrap();
+                let transform = viewer.image_transform(area).unwrap();
+                cr.transform(transform);
+                viewer.paint_image(&cr, area, transform);
+                drop(cr);
+                let inverse = transform.try_invert().unwrap();
+                let stride = canvas.stride() as usize;
+                let data = canvas.data().unwrap();
+                let exact = (0..vh).all(|y| {
+                    (0..vw).all(|x| {
+                        let (sx, sy) =
+                            inverse.transform_point(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                        let v = shade(sx.floor() as u32, sy.floor() as u32);
+                        let at = y as usize * stride + x as usize * 4;
+                        data[at..at + 4] == u32::from_be_bytes([255, v, v, v]).to_ne_bytes()
+                    })
+                });
+                if exact {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}", viewer.collection_status());
+                viewer.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(viewer.shown_version, Some(version));
+        }
+        let replacement = root.join("replacement");
+        let output = File::create(&replacement).unwrap();
+        output.set_len(version.byte_len()).unwrap();
+        drop(output);
+        fs::rename(&replacement, &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while viewer.has_navigation_source() && Instant::now() < deadline {
+            viewer.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!viewer.has_navigation_source() && viewer.shown_version.is_none());
+    }
+
+    #[test]
     fn oversized_tiff_navigation_without_overview_keeps_exact_pixels_and_source_identity() {
         use std::{
             os::unix::fs::FileExt,

@@ -10,6 +10,8 @@ use jwm_content_core::FileVersion;
 use jwm_content_image::disk_cache::MAX_RASTER_BYTES;
 #[cfg(not(test))]
 use jwm_content_image::disk_cache::RasterCache;
+use jwm_content_image::jpeg_batch_wire::BatchPlan;
+use jwm_content_image::jpeg_fd::{self, JpegRect};
 use jwm_content_image::region_credit::ByteBudget;
 use jwm_content_image::{
     IMAGE_PREVIEW_BYTE_LIMIT, ImageSamples, PreviewFormat, SampleLayout, decode_viewer_samples,
@@ -35,6 +37,7 @@ const WORKER_OPTION: &str = "--isolated-image-decode";
 const IMAGE: &[u8; 4] = b"IMG1";
 const METADATA: &[u8; 4] = b"MET1";
 const TIFF_SOURCE: &[u8; 4] = b"TIF1";
+const JPEG_SOURCE: &[u8; 4] = b"JPS1";
 const ERROR: &[u8; 4] = b"ERR1";
 const GRAY: &[u8; 4] = b"RAW1";
 const GRAY_ALPHA: &[u8; 4] = b"RAW2";
@@ -51,7 +54,7 @@ const PREVIEW_EDGE: u32 = 1440;
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 // The codec's entire address-space ceiling is charged, not an optimistic
 // estimate from compressed size or the output rectangle. This admits one
-// TIFF probe/decode at a time across all Viewer instances in this process.
+// TIFF or sequential JPEG probe/decode across all Viewer instances in this process.
 const TIFF_CODEC_BYTES: u64 = 256 * 1024 * 1024;
 static TIFF_CODEC_CREDIT: LazyLock<ByteBudget> =
     LazyLock::new(|| ByteBudget::new(TIFF_CODEC_BYTES));
@@ -67,6 +70,8 @@ enum Purpose {
     Region(super::region::Plan),
     TiffProbe,
     TiffRegion(super::region::Plan),
+    JpegProbe,
+    JpegBatch(u64),
 }
 
 impl Purpose {
@@ -80,6 +85,10 @@ impl Purpose {
 
     fn is_tiff(self) -> bool {
         matches!(self, Self::TiffProbe | Self::TiffRegion(_))
+    }
+
+    fn is_jpeg(self) -> bool {
+        matches!(self, Self::JpegProbe | Self::JpegBatch(_))
     }
 
     fn tiff_packet_credit(self) -> Option<u64> {
@@ -103,6 +112,12 @@ impl Purpose {
         }
         if self == Self::TiffProbe {
             return 8;
+        }
+        if self == Self::JpegProbe {
+            return 0;
+        }
+        if let Self::JpegBatch(bytes) = self {
+            return bytes.saturating_sub(HEADER_BYTES);
         }
         if self == Self::Metadata {
             return MAX_METADATA_BYTES as u64;
@@ -382,18 +397,20 @@ pub(super) fn load_for_view(
         decode_for_view(path, None, version, cancelled)
             .map(|(image, version)| (super::LoadPresentation::Pixels(image), version))
     };
-    if expected.is_some()
-        || !path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("tif") || s.eq_ignore_ascii_case("tiff"))
-    {
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let tiff = extension.eq_ignore_ascii_case("tif") || extension.eq_ignore_ascii_case("tiff");
+    let jpeg = extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg");
+    if expected.is_some() || (!tiff && !jpeg) {
         return ordinary(expected);
     }
     let (file, version) = open_image_file(path)?;
     let mut magic = [0; 4];
     if file.read_exact_at(&mut magic, 0).is_err()
-        || !matches!(&magic, b"II\x2a\x00" | b"MM\x00\x2a")
+        || !(tiff && matches!(&magic, b"II\x2a\x00" | b"MM\x00\x2a")
+            || jpeg && magic.starts_with(&[0xff, 0xd8, 0xff]))
     {
         return ordinary(Some(version));
     }
@@ -405,9 +422,20 @@ pub(super) fn load_for_view(
     if cancelled.load(Ordering::Relaxed) {
         return Err("已取消图片解码。".into());
     }
-    let info = match tiff_source_info(&file, cancelled) {
-        Ok(info) if u64::from(info.width) * u64::from(info.height) > 16 * 1024 * 1024 => info,
-        _ => return Err(original_error),
+    let geometry = if jpeg {
+        match jpeg_source_info(&file, cancelled) {
+            Ok((w, h)) if u64::from(w) * u64::from(h) > 64 * 1024 * 1024 => {
+                super::region::Geometry::JpegSequential(w, h)
+            }
+            _ => return Err(original_error),
+        }
+    } else {
+        match tiff_source_info(&file, cancelled) {
+            Ok(info) if u64::from(info.width) * u64::from(info.height) > 16 * 1024 * 1024 => {
+                super::region::Geometry::Tiff(info)
+            }
+            _ => return Err(original_error),
+        }
     };
     verify_image_source(&file, path, version)?;
     if cancelled.load(Ordering::Relaxed) {
@@ -418,10 +446,116 @@ pub(super) fn load_for_view(
             file: std::sync::Arc::new(file),
             path: path.to_owned(),
             version,
-            geometry: super::region::Geometry::Tiff(info),
+            geometry,
         })),
         version,
     ))
+}
+
+#[cfg(not(test))]
+fn jpeg_source_info(source: &File, cancelled: &AtomicBool) -> Result<(u32, u32), String> {
+    match decode_isolated(
+        source,
+        std::ffi::OsStr::new(""),
+        None,
+        Purpose::JpegProbe,
+        cancelled,
+    )? {
+        Frame::JpegSource(size) => Ok(size),
+        _ => Err("JPEG probe layout invalid".into()),
+    }
+}
+
+#[cfg(test)]
+fn jpeg_source_info(source: &File, cancelled: &AtomicBool) -> Result<(u32, u32), String> {
+    jpeg_fd::probe_jpeg_fd(
+        source,
+        source.metadata().map_err(|e| e.to_string())?.len(),
+        cancelled,
+    )
+    .map_err(|e| format!("JPEG source refused: {e:?}"))
+}
+
+pub(super) fn jpeg_batch_plan(
+    size: (u32, u32),
+    regions: &[super::region::Plan],
+) -> Option<BatchPlan> {
+    if regions.iter().any(|p| p.step != 1 || !p.valid()) {
+        return None;
+    }
+    let plan = BatchPlan::new(
+        size,
+        1,
+        regions
+            .iter()
+            .map(|p| JpegRect {
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+            })
+            .collect(),
+    )?;
+    (plan.argument().len() <= 2048).then_some(plan)
+}
+
+#[cfg(not(test))]
+pub(super) fn jpeg_regions(
+    source: &File,
+    plan: &BatchPlan,
+    cancelled: &AtomicBool,
+) -> Result<Vec<PreparedImage>, String> {
+    jpeg_batch_images(decode_isolated_request(
+        source,
+        std::ffi::OsStr::new(""),
+        None,
+        Purpose::JpegBatch(plan.packet_bytes() as u64),
+        cancelled,
+        None,
+        DecodeRequest {
+            overall: None,
+            jpeg: Some(plan),
+        },
+    )?)
+}
+
+fn jpeg_batch_images(frame: Frame) -> Result<Vec<PreparedImage>, String> {
+    match frame {
+        Frame::JpegBatch(images) => Ok(images),
+        _ => Err("JPEG region layout invalid".into()),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn jpeg_regions(
+    source: &File,
+    plan: &BatchPlan,
+    cancelled: &AtomicBool,
+) -> Result<Vec<PreparedImage>, String> {
+    let packet = plan.packet_bytes() as u64;
+    let mut credit =
+        super::tiles::reserve_tiff_packet(packet * 3).ok_or("JPEG region output budget busy")?;
+    let _codec = TIFF_CODEC_CREDIT
+        .reserve(&[TIFF_CODEC_BYTES])
+        .ok_or("JPEG codec budget busy")?;
+    let wire = jpeg_decode_wire(
+        source,
+        source.metadata().map_err(|e| e.to_string())?.len(),
+        plan.clone(),
+        cancelled,
+    )?;
+    let mut output = output_file().map_err(|e| e.to_string())?;
+    wire.plan
+        .write_packet(&mut output, &wire.regions)
+        .map_err(|e| e.to_string())?;
+    seal_output(&output).map_err(|e| e.to_string())?;
+    output.rewind().map_err(|e| e.to_string())?;
+    jpeg_batch_images(Frame::JpegBatch(read_jpeg_batch(
+        &mut output,
+        packet,
+        &wire.plan,
+        &mut credit,
+    )?))
 }
 
 #[cfg(not(test))]
@@ -644,7 +778,11 @@ pub(super) fn decode_for_view(
             }
             prepare_samples(samples)?
         }
-        Frame::Metadata(_) | Frame::TiffSource(_) => {
+        Frame::Metadata(_)
+        | Frame::TiffSource(_)
+        | Frame::JpegSource(_)
+        | Frame::JpegBatch(_)
+        | Frame::JpegWire(_) => {
             return Err("图片解码器返回了意外的详细信息。".into());
         }
     };
@@ -779,14 +917,70 @@ fn decode_isolated_until(
     speculative_budget: Option<u64>,
     purpose: Purpose,
     cancelled: &AtomicBool,
-    mut credit: Option<ByteLease>,
+    credit: Option<ByteLease>,
     overall: Option<Instant>,
 ) -> Result<Frame, String> {
+    decode_isolated_request(
+        source,
+        extension,
+        speculative_budget,
+        purpose,
+        cancelled,
+        credit,
+        DecodeRequest {
+            overall,
+            jpeg: None,
+        },
+    )
+}
+
+struct DecodeRequest<'a> {
+    overall: Option<Instant>,
+    jpeg: Option<&'a BatchPlan>,
+}
+fn decode_isolated_request(
+    source: &File,
+    extension: &std::ffi::OsStr,
+    speculative_budget: Option<u64>,
+    purpose: Purpose,
+    cancelled: &AtomicBool,
+    mut credit: Option<ByteLease>,
+    request: DecodeRequest<'_>,
+) -> Result<Frame, String> {
+    let DecodeRequest { overall, jpeg } = request;
     if cancelled.load(Ordering::Relaxed) || overall.is_some_and(|d| Instant::now() >= d) {
         return Err("图片解码已取消或超时。".into());
     }
     let background = speculative_budget.is_some() || purpose == Purpose::Thumbnail;
-    let slot = if purpose.is_tiff() {
+    let jpeg_packet = match (purpose, jpeg) {
+        (Purpose::JpegBatch(bytes), Some(plan))
+            if bytes == plan.packet_bytes() as u64
+                && plan.denominator() == 1
+                && plan.argument().len() <= 2048 =>
+        {
+            Some(bytes)
+        }
+        (Purpose::JpegBatch(_), _) | (_, Some(_)) => return Err("JPEG region plan invalid".into()),
+        _ => None,
+    };
+    let slot = if purpose.is_jpeg() {
+        if speculative_budget.is_some() || credit.is_some() {
+            return Err("JPEG requires shared packet admission".into());
+        }
+        // The sealed packet, read buffer, and private per-tile copies
+        // coexist; reserve all three before launching the child.
+        let packet = jpeg_packet
+            .unwrap_or(HEADER_BYTES)
+            .max(HEADER_BYTES + MAX_ERROR_BYTES as u64);
+        credit = Some(
+            super::tiles::reserve_tiff_packet(packet.checked_mul(3).ok_or("JPEG packet overflow")?)
+                .ok_or("JPEG region output budget busy")?,
+        );
+        let codec = TIFF_CODEC_CREDIT
+            .reserve(&[TIFF_CODEC_BYTES])
+            .ok_or("JPEG codec budget busy")?;
+        WorkerSlot::acquire_with_codec(background, Some(codec))?
+    } else if purpose.is_tiff() {
         if speculative_budget.is_some() {
             return Err("TIFF region plan invalid".into());
         }
@@ -821,6 +1015,8 @@ fn decode_isolated_until(
                 | Purpose::Region(_)
                 | Purpose::TiffProbe
                 | Purpose::TiffRegion(_)
+                | Purpose::JpegProbe
+                | Purpose::JpegBatch(_)
         ) {
         3
     } else {
@@ -862,6 +1058,14 @@ fn decode_isolated_until(
         Purpose::TiffRegion(plan) => {
             command.arg("tiff-region").arg(plan.argument());
         }
+        Purpose::JpegProbe => {
+            command.arg("jpeg-probe");
+        }
+        Purpose::JpegBatch(_) => {
+            command
+                .arg("jpeg-batch")
+                .arg(jpeg.ok_or("JPEG plan unavailable")?.argument());
+        }
     }
     let child = command
         .stdin(Stdio::from(clone_source))
@@ -881,6 +1085,13 @@ fn decode_isolated_until(
     }
     if purpose == Purpose::TiffProbe {
         return read_tiff_source(&mut output, length).map(Frame::TiffSource);
+    }
+    if purpose == Purpose::JpegProbe {
+        return read_jpeg_source(&mut output, length).map(Frame::JpegSource);
+    }
+    if let Some(plan) = jpeg {
+        let credit = credit.as_mut().ok_or("JPEG packet credit unavailable")?;
+        return read_jpeg_batch(&mut output, length, plan, credit).map(Frame::JpegBatch);
     }
     let max_pixels = purpose.output_bytes(speculative_budget);
     let sample_limit = if matches!(purpose, Purpose::Crop(_)) {
@@ -927,11 +1138,67 @@ fn decode_isolated_until(
     }))
 }
 
+struct JpegWire {
+    plan: BatchPlan,
+    regions: Vec<(JpegRect, Vec<u8>)>,
+}
+
 enum Frame {
     Cairo(PreparedImage),
     Samples(ImageSamples),
     Metadata(PhotoMetadata),
     TiffSource(jwm_tiff_region::SourceInfo),
+    JpegSource((u32, u32)),
+    JpegBatch(Vec<PreparedImage>),
+    JpegWire(JpegWire),
+}
+
+fn read_jpeg_source(output: &mut File, length: u64) -> Result<(u32, u32), String> {
+    if length != HEADER_BYTES {
+        return Err("JPEG probe packet length invalid".into());
+    }
+    let mut bytes = [0; HEADER_BYTES as usize];
+    output.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    let w = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let h = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if &bytes[..4] != JPEG_SOURCE || !(1..=65536).contains(&w) || !(1..=65536).contains(&h) {
+        return Err("JPEG probe packet invalid".into());
+    }
+    Ok((w, h))
+}
+
+fn read_jpeg_batch(
+    output: &mut File,
+    length: u64,
+    plan: &BatchPlan,
+    credit: &mut ByteLease,
+) -> Result<Vec<PreparedImage>, String> {
+    if length != plan.packet_bytes() as u64
+        || credit.bytes() < length.checked_mul(3).ok_or("JPEG packet overflow")?
+    {
+        return Err("JPEG batch packet length or credit invalid".into());
+    }
+    let mut bytes = vec![0; plan.packet_bytes()];
+    output.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    let records = plan
+        .read_packet(&bytes)
+        .ok_or("JPEG reply geometry invalid")?;
+    let mut images = Vec::with_capacity(records.len());
+    for (rect, pixels) in records {
+        let retained = credit
+            .split_off(pixels.len() as u64)
+            .ok_or("JPEG output exceeded reserved bytes")?;
+        images.push(PreparedImage {
+            region: None,
+            width: rect.width,
+            height: rect.height,
+            pixels: PreparedPixels::Charged(Box::new((
+                PreparedPixels::Heap(pixels.to_vec()),
+                retained,
+            ))),
+        });
+    }
+    Ok(images)
 }
 
 fn output_file() -> io::Result<File> {
@@ -1194,7 +1461,7 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
     if arguments.next()?.ne(WORKER_OPTION) {
         return None;
     }
-    let Some((parent, budget, extension, purpose)) = parse_args(arguments) else {
+    let Some((parent, budget, extension, purpose, jpeg)) = parse_args(arguments) else {
         return Some(ExitCode::FAILURE);
     };
     // SAFETY: this entry point owns its inherited stdin. The viewing process
@@ -1208,6 +1475,15 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
         }
         restrict_worker(parent, budget, purpose)
             .map_err(|error| format!("无法隔离图片解码器：{error}"))?;
+        if purpose == Purpose::JpegProbe {
+            return jpeg_fd::probe_jpeg_fd(&source, metadata.len(), &AtomicBool::new(false))
+                .map(Frame::JpegSource)
+                .map_err(|e| format!("JPEG source refused: {e:?}"));
+        }
+        if let Some(plan) = jpeg {
+            return jpeg_decode_wire(&source, metadata.len(), plan, &AtomicBool::new(false))
+                .map(Frame::JpegWire);
+        }
         if purpose == Purpose::Metadata {
             return jwm_content_metadata::inspect_image(&source, metadata.len())
                 .map(Frame::Metadata)
@@ -1324,6 +1600,32 @@ pub fn decode_worker_entry() -> Option<ExitCode> {
     })
 }
 
+fn jpeg_decode_wire(
+    source: &File,
+    length: u64,
+    plan: BatchPlan,
+    cancelled: &AtomicBool,
+) -> Result<JpegWire, String> {
+    let batch = jpeg_fd::decode_jpeg_fd_regions(
+        source,
+        length,
+        plan.size(),
+        plan.denominator(),
+        plan.rects(),
+        cancelled,
+    )
+    .map_err(|e| format!("JPEG region refused: {e:?}"))?;
+    let regions = batch
+        .regions
+        .into_iter()
+        .map(|mut region| {
+            super::premultiply_cairo(&mut region.rgba);
+            (region.rect, region.rgba)
+        })
+        .collect();
+    Ok(JpegWire { plan, regions })
+}
+
 fn image_format(source: &File) -> io::Result<Option<PreviewFormat>> {
     // Probe actual bytes rather than trusting a chosen filename or extension.
     let mut signature = [0; 8];
@@ -1397,9 +1699,15 @@ pub(super) fn sample_image(samples: ImageSamples) -> Result<image::DynamicImage,
     image.ok_or_else(|| "图片解码器返回了无效数据。".into())
 }
 
-fn parse_args(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Option<(libc::pid_t, Option<u64>, PathBuf, Purpose)> {
+type WorkerArgs = (
+    libc::pid_t,
+    Option<u64>,
+    PathBuf,
+    Purpose,
+    Option<BatchPlan>,
+);
+
+fn parse_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<WorkerArgs> {
     let parent = args.next()?.to_str()?.parse::<libc::pid_t>().ok()?;
     let budget_arg = args.next()?;
     let budget = match budget_arg.to_str()? {
@@ -1412,12 +1720,23 @@ fn parse_args(
         ),
     };
     let extension = PathBuf::from(args.next()?);
+    let mut jpeg = None;
     let purpose = match args.next() {
         None => Purpose::Display,
         Some(arg) if arg == "cache-samples" && budget.is_none() => Purpose::CacheSamples,
         Some(arg) if arg == "thumbnail" && budget.is_none() => Purpose::Thumbnail,
         Some(arg) if arg == "preview" && budget.is_none() => Purpose::Preview,
         Some(arg) if arg == "metadata" && budget.is_none() => Purpose::Metadata,
+        Some(arg) if arg == "jpeg-probe" && budget.is_none() => Purpose::JpegProbe,
+        Some(arg) if arg == "jpeg-batch" && budget.is_none() => {
+            let plan = BatchPlan::parse(args.next()?.to_str()?)?;
+            if plan.denominator() != 1 {
+                return None;
+            }
+            let bytes = plan.packet_bytes() as u64;
+            jpeg = Some(plan);
+            Purpose::JpegBatch(bytes)
+        }
         Some(arg) if arg == "tiff-probe" && budget.is_none() => Purpose::TiffProbe,
         Some(arg) if arg == "tiff-region" && budget.is_none() => {
             Purpose::TiffRegion(super::region::Plan::parse(args.next()?.to_str()?)?)
@@ -1430,7 +1749,7 @@ fn parse_args(
         }
         Some(_) => return None,
     };
-    (parent > 0 && args.next().is_none()).then_some((parent, budget, extension, purpose))
+    (parent > 0 && args.next().is_none()).then_some((parent, budget, extension, purpose, jpeg))
 }
 
 fn write_output(output: &mut impl Write, result: Result<Frame, String>) -> io::Result<()> {
@@ -1451,6 +1770,9 @@ fn write_output(output: &mut impl Write, result: Result<Frame, String>) -> io::R
             };
             write_packet(output, tag, samples.width, samples.height, &samples.bytes)
         }
+        Ok(Frame::JpegSource((w, h))) => write_packet(output, JPEG_SOURCE, w, h, &[]),
+        Ok(Frame::JpegWire(wire)) => wire.plan.write_packet(output, &wire.regions),
+        Ok(Frame::JpegBatch(_)) => Err(io::Error::from(io::ErrorKind::InvalidData)),
         Ok(Frame::TiffSource(info)) => {
             let mut bytes = [0; 8];
             bytes[..4].copy_from_slice(&info.block_width.to_le_bytes());
@@ -1513,7 +1835,7 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
     )?;
     lower_limit(
         libc::RLIMIT_AS,
-        if purpose.is_tiff() {
+        if purpose.is_tiff() || purpose.is_jpeg() {
             TIFF_CODEC_BYTES
         } else if budget.is_some() || matches!(purpose, Purpose::Region(_)) {
             256 * 1024 * 1024
@@ -1531,6 +1853,8 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
                     | Purpose::Region(_)
                     | Purpose::TiffProbe
                     | Purpose::TiffRegion(_)
+                    | Purpose::JpegProbe
+                    | Purpose::JpegBatch(_)
             )
         {
             2
@@ -1539,7 +1863,7 @@ fn restrict_worker(parent: libc::pid_t, budget: Option<u64>, purpose: Purpose) -
         },
     )?;
     lower_limit(libc::RLIMIT_CORE, 0)?;
-    restrict_syscalls()
+    restrict_syscalls(purpose.is_jpeg())
 }
 
 fn check(result: libc::c_int) -> io::Result<()> {
@@ -1563,7 +1887,7 @@ fn lower_limit(resource: libc::__rlimit_resource_t, maximum: libc::rlim_t) -> io
     }
 }
 
-fn restrict_syscalls() -> io::Result<()> {
+fn restrict_syscalls(jpeg: bool) -> io::Result<()> {
     const LOAD_WORD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     const EQUAL: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
     const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
@@ -1590,6 +1914,35 @@ fn restrict_syscalls() -> io::Result<()> {
         statement(RETURN, libc::SECCOMP_RET_KILL_PROCESS),
         statement(LOAD_WORD, 0),
     ];
+    // JPEG requires a before/after version witness on the inherited regular
+    // source. Permit raw fstat only for fd 0, never newfstatat/statx or other
+    // descriptors. No existing worker receives this additional syscall.
+    if jpeg {
+        filter.extend([
+            libc::sock_filter {
+                code: EQUAL,
+                jt: 0,
+                jf: 6,
+                k: libc::SYS_fstat as u32,
+            },
+            statement(LOAD_WORD, 16),
+            libc::sock_filter {
+                code: EQUAL,
+                jt: 0,
+                jf: 3,
+                k: 0,
+            },
+            statement(LOAD_WORD, 20),
+            libc::sock_filter {
+                code: EQUAL,
+                jt: 0,
+                jf: 1,
+                k: 0,
+            },
+            statement(RETURN, libc::SECCOMP_RET_ALLOW),
+            statement(RETURN, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        ]);
+    }
     // No network sockets, pathname opening, process creation or descriptor
     // acquisition. The pure Rust decoders use read/seek and anonymous memory.
     for syscall in [
@@ -1946,10 +2299,101 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_filter_allows_only_inherited_source_stat() {
+        const CHILD: &str = "JWM_TEST_JPEG_FILTER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            restrict_syscalls(true).unwrap();
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::syscall(libc::SYS_fstat, 0, &mut stat) }, 0);
+            assert_eq!(unsafe { libc::syscall(libc::SYS_fstat, 1, &mut stat) }, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_newfstatat,
+                        0,
+                        c"".as_ptr(),
+                        &mut stat,
+                        libc::AT_EMPTY_PATH,
+                    )
+                },
+                -1
+            );
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            assert_eq!(
+                File::open("/dev/null").unwrap_err().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            assert_eq!(
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) },
+                -1
+            );
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+            return;
+        }
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "viewer::worker::tests::jpeg_filter_allows_only_inherited_source_stat"
+                ])
+                .env(CHILD, "1")
+                .stdin(Stdio::from(File::open("/dev/null").unwrap()))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn jpeg_batch_packet_credit_transfers_to_all_surfaces_or_none() {
+        let rects = vec![
+            JpegRect {
+                x: 0,
+                y: 1,
+                width: 2,
+                height: 3,
+            },
+            JpegRect {
+                x: 3,
+                y: 7,
+                width: 4,
+                height: 2,
+            },
+        ];
+        let plan = BatchPlan::new((10, 10), 1, rects.clone()).unwrap();
+        let data = vec![(rects[0], vec![0x13; 24]), (rects[1], vec![0x31; 32])];
+        let mut output = output_file().unwrap();
+        plan.write_packet(&mut output, &data).unwrap();
+        seal_output(&output).unwrap();
+        output.rewind().unwrap();
+        let bytes = plan.packet_bytes() as u64;
+        let budget = ByteBudget::new(bytes * 3);
+        let mut short = budget.reserve(&[bytes * 3 - 1]).unwrap();
+        assert!(read_jpeg_batch(&mut output, bytes, &plan, &mut short).is_err());
+        drop(short);
+        let mut lease = budget.reserve(&[bytes * 3]).unwrap();
+        let images = read_jpeg_batch(&mut output, bytes, &plan, &mut lease).unwrap();
+        drop(lease);
+        drop(output);
+        assert_eq!(budget.used(), 56);
+        let mut images = images.into_iter();
+        let mut one = super::super::surface(images.next().unwrap()).unwrap();
+        let two = super::super::surface(images.next().unwrap()).unwrap();
+        assert_eq!(&*one.data().unwrap(), &[0x13; 24]);
+        let pin = two.clone();
+        drop(two);
+        drop(one);
+        assert_eq!(budget.used(), 32);
+        drop(pin);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn codec_filter_refuses_new_paths_and_sockets() {
         const CHILD: &str = "JWM_TEST_IMAGE_FILTER_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            restrict_syscalls().unwrap();
+            restrict_syscalls(false).unwrap();
             assert_eq!(
                 File::open("/dev/null").unwrap_err().raw_os_error(),
                 Some(libc::EPERM)

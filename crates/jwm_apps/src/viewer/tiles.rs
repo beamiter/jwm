@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 const MAX_CELLS: usize = 48;
+// At most 24 haloed 512px cells: all fit one 32 MiB JPEG packet.
+const MAX_JPEG_CELLS: usize = 24;
 // Bound the worst aligned 1:1 tile including the one-pixel halo. A
 // full-width TIFF strip may be much more expensive than a 256px tile.
 fn tiff_tile_edge(info: jwm_tiff_region::SourceInfo) -> u32 {
@@ -32,8 +34,8 @@ fn tiff_tile_edge(info: jwm_tiff_region::SourceInfo) -> u32 {
 
 static TILE_CREDIT: LazyLock<ByteBudget> = LazyLock::new(|| ByteBudget::new(128 * 1024 * 1024));
 
-// TIFF packets use the same resident pixel credit as PPM/BMP. Codec
-// address-space admission is separate and stays with the child slot.
+// TIFF and sequential JPEG packets use the same resident pixel credit as
+// PPM/BMP. Codec address-space admission stays with the child slot.
 pub(super) fn reserve_tiff_packet(bytes: u64) -> Option<ByteLease> {
     TILE_CREDIT.reserve(&[bytes])
 }
@@ -54,6 +56,17 @@ impl Drop for Job {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+struct JpegJob {
+    records: Vec<(Plan, Plan)>,
+    result: Receiver<Result<Vec<PreparedImage>, String>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for JpegJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(super) struct Tiles {
     source: Source,
     credit: ByteBudget,
@@ -62,6 +75,7 @@ pub(super) struct Tiles {
     visible: Vec<Plan>,
     wanted: usize,
     job: Option<Job>,
+    jpeg_job: Option<JpegJob>,
     paused: bool,
     fit_admitted: bool,
     pub error: Option<String>,
@@ -82,6 +96,7 @@ impl Tiles {
             visible: Vec::new(),
             wanted: 0,
             job: None,
+            jpeg_job: None,
             paused: false,
             fit_admitted,
             error: None,
@@ -107,7 +122,7 @@ impl Tiles {
         format!(
             "分区像素 {ready}/{}{}",
             self.wanted,
-            if self.wanted > MAX_CELLS {
+            if self.wanted > self.cell_limit() {
                 " · 中心优先，视口缓存受限"
             } else {
                 ""
@@ -124,10 +139,21 @@ impl Tiles {
         self.paused = paused;
     }
     pub(super) fn idle(&self) -> bool {
-        self.job.is_none()
+        self.job.is_none() && self.jpeg_job.is_none()
+    }
+    fn cell_limit(&self) -> usize {
+        if self.source.geometry.is_jpeg() {
+            MAX_JPEG_CELLS
+        } else {
+            MAX_CELLS
+        }
     }
     fn start(&mut self) {
-        if self.paused || self.job.is_some() || self.error.is_some() {
+        if self.paused || !self.idle() || self.error.is_some() {
+            return;
+        }
+        if self.source.geometry.is_jpeg() {
+            self.start_jpeg();
             return;
         }
         let Some(key) = self
@@ -138,17 +164,7 @@ impl Tiles {
         else {
             return;
         };
-        let step = key.step;
-        let x = key.x.saturating_sub(step);
-        let y = key.y.saturating_sub(step);
-        let (w, h) = self.extent();
-        let extent = Plan {
-            x,
-            y,
-            width: (key.x + key.width + step).min(w) - x,
-            height: (key.y + key.height + step).min(h) - y,
-            step,
-        };
+        let extent = halo(key, self.extent());
         let tiff = self.source.geometry.is_tiff();
         let Some(costs) = worker::region_credit_cost(extent) else {
             self.error = Some("分区解码计划无效。".into());
@@ -225,6 +241,137 @@ impl Tiles {
             Err(error) => self.error = Some(error.to_string()),
         }
     }
+    fn start_jpeg(&mut self) {
+        let size = self.extent();
+        let records: Vec<_> = self
+            .visible
+            .iter()
+            .filter(|key| !self.cells.iter().any(|cell| cell.key == **key))
+            .map(|&key| (key, halo(key, size)))
+            .collect();
+        if records.is_empty() {
+            return;
+        }
+        let extents: Vec<_> = records.iter().map(|&(_, extent)| extent).collect();
+        let Some(plan) = worker::jpeg_batch_plan(size, &extents) else {
+            self.error = Some("JPEG 分区解码计划无效。".into());
+            return;
+        };
+        let need = (plan.packet_bytes() as u64).max(1036) * 3;
+        if need > self.credit.limit() {
+            self.error = Some("JPEG 分区解码计划超出内存限额。".into());
+            return;
+        }
+        while self.credit.limit().saturating_sub(self.credit.used()) < need {
+            let Some(stale) = self
+                .cells
+                .iter()
+                .position(|cell| !self.visible.contains(&cell.key))
+            else {
+                return;
+            };
+            self.cells.remove(stale);
+        }
+        let source = self.source.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let wake = self.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("viewer-jpeg-batch".into())
+            .spawn(move || {
+                let result = verify_image_source(&source.file, &source.path, source.version)
+                    .and_then(|()| worker::jpeg_regions(&source.file, &plan, &flag))
+                    .and_then(|images| {
+                        verify_image_source(&source.file, &source.path, source.version)?;
+                        if flag.load(Ordering::Relaxed) {
+                            return Err("JPEG batch cancelled".into());
+                        }
+                        Ok(images)
+                    });
+                publish_region_result(tx, result, &flag, wake);
+            }) {
+            Ok(_) => {
+                self.jpeg_job = Some(JpegJob {
+                    records,
+                    result: rx,
+                    cancel,
+                })
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn poll_jpeg(&mut self) -> bool {
+        let result = self
+            .jpeg_job
+            .as_ref()
+            .and_then(|job| match job.result.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("JPEG 分区解码器已关闭".into())),
+                Err(_) => None,
+            });
+        let Some(result) = result else {
+            self.start();
+            return false;
+        };
+        let job = self.jpeg_job.take().unwrap();
+        let result = result.and_then(|images| {
+            if images.len() != job.records.len()
+                || !job
+                    .records
+                    .iter()
+                    .all(|(key, _)| self.visible.contains(key))
+            {
+                return Err("JPEG batch reply stale or incomplete".into());
+            }
+            // Build all surfaces before publishing even one tile.
+            images
+                .into_iter()
+                .zip(&job.records)
+                .map(|(image, &(key, extent))| {
+                    if (image.width, image.height) != extent.dimensions() {
+                        return Err("JPEG batch reply geometry invalid".into());
+                    }
+                    Ok(Cell {
+                        key,
+                        extent,
+                        image: surface(image)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()
+        });
+        match result {
+            Ok(cells) => {
+                self.cells.extend(cells);
+                while self.cells.len() > MAX_JPEG_CELLS {
+                    let oldest = self
+                        .cells
+                        .iter()
+                        .position(|cell| !self.visible.contains(&cell.key))
+                        .unwrap_or(0);
+                    self.cells.remove(oldest);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.as_str(),
+                    "JPEG region output budget busy"
+                        | "JPEG codec budget busy"
+                        | "图片解码器繁忙，请稍后重试。"
+                ) =>
+            {
+                return false;
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.cells.clear();
+            }
+        }
+        self.start();
+        true
+    }
+
     pub fn poll(&mut self) -> bool {
         let checked = self
             .check
@@ -240,6 +387,7 @@ impl Tiles {
                 self.error = Some(CHANGED_IMAGE.into());
                 self.cells.clear();
                 self.job = None;
+                self.jpeg_job = None;
                 return true;
             }
         }
@@ -258,6 +406,9 @@ impl Tiles {
             {
                 self.check = Some(rx);
             }
+        }
+        if self.source.geometry.is_jpeg() {
+            return self.poll_jpeg();
         }
         let result = self
             .job
@@ -354,6 +505,10 @@ impl Tiles {
         }
         let edge = match self.source.geometry {
             region::Geometry::Raster(_) => 512 * step,
+            region::Geometry::JpegSequential(..) => {
+                debug_assert_eq!(step, 1);
+                512
+            }
             region::Geometry::Tiff(info) => {
                 // Navigation-only TIFF never zooms out below actual pixels.
                 // Preserve bounded native work even for wide strips.
@@ -384,7 +539,15 @@ impl Tiles {
             distance(a).total_cmp(&distance(b))
         });
         self.wanted = visible.len();
-        visible.truncate(MAX_CELLS);
+        visible.truncate(self.cell_limit());
+        // A changed viewport retires the entire sequential scan, even if
+        // some of its tiles remain visible. Never accept a partial old batch.
+        if self.source.geometry.is_jpeg()
+            && (self.visible.len() != visible.len()
+                || !self.visible.iter().all(|key| visible.contains(key)))
+        {
+            self.jpeg_job = None;
+        }
         if self
             .job
             .as_ref()
@@ -392,7 +555,7 @@ impl Tiles {
         {
             self.job = None;
         }
-        if self.source.geometry.is_tiff()
+        if (self.source.geometry.is_tiff() || self.source.geometry.is_jpeg())
             && self.visible != visible
             && self.error.as_deref() != Some(CHANGED_IMAGE)
         {
@@ -425,6 +588,18 @@ impl Tiles {
             let _ = cr.paint();
             let _ = cr.restore();
         }
+    }
+}
+
+fn halo(key: Plan, size: (u32, u32)) -> Plan {
+    let x = key.x.saturating_sub(key.step);
+    let y = key.y.saturating_sub(key.step);
+    Plan {
+        x,
+        y,
+        width: (key.x + key.width + key.step).min(size.0) - x,
+        height: (key.y + key.height + key.step).min(size.1) - y,
+        step: key.step,
     }
 }
 
@@ -475,6 +650,96 @@ mod tests {
             ..tiled
         };
         assert!(tiff_tile_edge(tiny) < 512);
+    }
+
+    #[test]
+    fn jpeg_viewport_batch_bounds_and_atomic_publication() {
+        let size = (8192, 8194);
+        let keys: Vec<_> = (0..MAX_JPEG_CELLS as u32)
+            .map(|i| Plan {
+                x: (i % 6) * 512,
+                y: (i / 6) * 512,
+                width: 512,
+                height: 512,
+                step: 1,
+            })
+            .collect();
+        let extents: Vec<_> = keys.iter().map(|&key| halo(key, size)).collect();
+        let plan = worker::jpeg_batch_plan(size, &extents).unwrap();
+        assert_eq!(plan.rects().len(), MAX_JPEG_CELLS);
+        assert!(plan.packet_bytes() < 32 * 1024 * 1024);
+        assert!(plan.packet_bytes() as u64 * 3 < TILE_CREDIT.limit());
+        let path = std::env::temp_dir().join(format!("jwm-jpeg-batch-{}.jpg", std::process::id()));
+        fs::write(
+            &path,
+            b"source fixture, no decoding in this publication test",
+        )
+        .unwrap();
+        let (file, version) = open_image_file(&path).unwrap();
+        let mut tiles = Tiles::new(Source {
+            file: Arc::new(file),
+            path: path.clone(),
+            version,
+            geometry: region::Geometry::JpegSequential(size.0, size.1),
+        });
+        let key = |x| Plan {
+            x,
+            y: 0,
+            width: 1,
+            height: 1,
+            step: 1,
+        };
+        let first = key(0);
+        let second = key(1);
+        tiles.visible = vec![first, second];
+        // Receiver-level test: a failed second surface must not publish the
+        // first, and retirement must notify the old child via its cancel flag.
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        tiles.jpeg_job = Some(JpegJob {
+            records: vec![(first, first), (second, second)],
+            result: rx,
+            cancel: cancel.clone(),
+        });
+        let image = || {
+            PreparedImage::from(DecodedImage {
+                width: 1,
+                height: 1,
+                pixels: vec![0; 4],
+            })
+        };
+        tx.send(Ok(vec![
+            image(),
+            PreparedImage::from(DecodedImage {
+                width: 2,
+                height: 1,
+                pixels: vec![0; 8],
+            }),
+        ]))
+        .unwrap();
+        assert!(tiles.poll_jpeg());
+        assert!(tiles.cells.is_empty() && tiles.error.is_some());
+        assert!(cancel.load(Ordering::Relaxed));
+        tiles.error = None;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        tiles.jpeg_job = Some(JpegJob {
+            records: vec![(first, first), (second, second)],
+            result: rx,
+            cancel: cancel.clone(),
+        });
+        tx.send(Ok(vec![image(), image()])).unwrap();
+        assert!(tiles.poll_jpeg());
+        assert_eq!(tiles.cells.len(), 2);
+        assert!(tiles.idle() && cancel.load(Ordering::Relaxed));
+        // Source version refusal retires both surfaces as one publication.
+        let (tx, rx) = mpsc::channel();
+        tiles.check = Some(rx);
+        tx.send(false).unwrap();
+        assert!(tiles.poll());
+        assert!(tiles.cells.is_empty() && tiles.error.as_deref() == Some(CHANGED_IMAGE));
+        drop(tiles);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

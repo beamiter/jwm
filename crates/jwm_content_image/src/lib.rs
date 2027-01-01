@@ -3,6 +3,10 @@
 pub mod disk_cache;
 mod fit;
 mod icc;
+#[cfg(target_os = "linux")]
+pub mod jpeg_batch_wire;
+#[cfg(target_os = "linux")]
+pub mod jpeg_fd;
 #[cfg(jwm_scaled_jpeg)]
 mod native_jpeg;
 pub mod region_credit;

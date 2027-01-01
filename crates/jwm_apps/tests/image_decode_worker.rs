@@ -190,3 +190,116 @@ fn tiff_worker_reports_fit_budget_then_exact_regions_on_same_descriptor() {
     assert!(bounds.status.success() && bounds.stdout.starts_with(b"ERR1"));
     assert_eq!(&bounds.stdout[12..], b"TIFF region bounds");
 }
+
+#[test]
+fn jpeg_worker_batches_exact_pixels_and_refuses_incomplete_streams() {
+    use jwm_content_image::{
+        jpeg_batch_wire::BatchPlan,
+        jpeg_fd::{JpegRect, JpegRegionError, decode_jpeg_fd_regions, probe_jpeg_fd},
+    };
+    use std::sync::atomic::AtomicBool;
+    let dir = std::env::temp_dir().join(format!("jwm-jpeg-worker-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let source = dir.join("ordinary.jpg");
+    let fixture =
+        include_bytes!("../../jwm_content_image/tests/fixtures/jpeg-regions-ordinary.jpg");
+    fs::write(&source, fixture).unwrap();
+    let mut file = File::open(&source).unwrap();
+    file.seek(SeekFrom::Start(7)).unwrap();
+    let cancel = AtomicBool::new(false);
+    match probe_jpeg_fd(&file, fixture.len() as u64, &cancel) {
+        Ok((513, 511)) => {}
+        Err(JpegRegionError::Unsupported)
+            if std::env::var_os("JWM_REQUIRE_JPEG_REGIONS").is_none() =>
+        {
+            eprintln!("JPEG worker test skipped: optional libjpeg-turbo unavailable");
+            return;
+        }
+        result => panic!("ordinary tested JFIF probe: {result:?}"),
+    }
+    let probe = request_file(&file, &["full", "", "jpeg-probe"]);
+    assert!(probe.status.success(), "{probe:?}");
+    let mut expected = b"JPS1".to_vec();
+    for value in [513u32, 511u32] {
+        expected.extend(value.to_le_bytes());
+    }
+    assert_eq!(probe.stdout, expected);
+    let rects = vec![
+        JpegRect {
+            x: 0,
+            y: 5,
+            width: 48,
+            height: 31,
+        },
+        JpegRect {
+            x: 400,
+            y: 410,
+            width: 113,
+            height: 101,
+        },
+        JpegRect {
+            x: 255,
+            y: 254,
+            width: 3,
+            height: 4,
+        },
+    ];
+    let plan = BatchPlan::new((513, 511), 1, rects.clone()).unwrap();
+    let output = request_file(&file, &["full", "", "jpeg-batch", &plan.argument()]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout.len(), plan.packet_bytes());
+    let got = plan
+        .read_packet(&output.stdout)
+        .expect("exact sealed-protocol shape");
+    let oracle =
+        decode_jpeg_fd_regions(&file, fixture.len() as u64, (513, 511), 1, &rects, &cancel)
+            .unwrap();
+    for ((rect, pixels), expected) in got.into_iter().zip(oracle.regions) {
+        assert_eq!(rect, expected.rect);
+        let (actual_pixels, actual_tail) = pixels.as_chunks::<4>();
+        let (expected_pixels, expected_tail) = expected.rgba.as_chunks::<4>();
+        assert!(actual_tail.is_empty() && expected_tail.is_empty());
+        assert_eq!(actual_pixels.len(), expected_pixels.len());
+        for (actual, rgba) in actual_pixels.iter().zip(expected_pixels) {
+            assert_eq!(
+                *actual,
+                u32::from_be_bytes([255, rgba[0], rgba[1], rgba[2]]).to_ne_bytes()
+            );
+        }
+    }
+    assert_eq!(file.stream_position().unwrap(), 7);
+    for (i, broken) in [
+        fixture[..fixture.len() - 2].to_vec(),
+        [fixture.as_slice(), &[0]].concat(),
+        [
+            fixture[..2].as_ref(),
+            b"\xff\xe1\0\x08Exif\0\0",
+            &fixture[2..],
+        ]
+        .concat(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.join(format!("broken-{i}.jpg"));
+        fs::write(&path, broken).unwrap();
+        let rejected = request(&path, &["full", "", "jpeg-batch", &plan.argument()]);
+        assert!(!rejected.status.success() || rejected.stdout.starts_with(b"ERR1"));
+        assert!(plan.read_packet(&rejected.stdout).is_none());
+    }
+    for plan in ["513,511,2;0,0,1,1", "513,511,1;513,0,1,1", "513,511,1"] {
+        assert!(
+            !request_file(&file, &["full", "", "jpeg-batch", plan])
+                .status
+                .success()
+        );
+    }
+    eprintln!("JPEG_REGION_WORKER_NATIVE=1");
+}

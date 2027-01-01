@@ -154,3 +154,42 @@ the original center/pan gate, 1:1 return, and the unchanged replacement
 refusal gate. Local offscreen tests compare every assembled sample, not
 physical display output. Native acceptance remains dependent on the actual
 workflow result.
+
+### Sequential JPEG navigation
+
+An explicit ordinary .jpg/.jpeg open whose existing full decoder fails may
+recover a navigation-only source larger than 64 Mi pixels. This uses the
+optional native libjpeg-turbo bridge and admits only a first ordinary JFIF
+APP0, baseline 8-bit single-scan grayscale/RGB/YCbCr, explicit Huffman tables,
+and no other application or comment segments. Progressive, orientation,
+ICC, other metadata and unsupported layouts retain the prior behavior.
+Geometry admission alone is not a complete entropy witness. Every batch
+rechecks geometry, complete scan, final EOI, file identity and cancellation
+before accepting any pixels. No old successful ordinary decode, crop,
+capture, thumbnail, preview, or prefetch route is replaced.
+
+The viewport retains actual-size/pan/zoom-in/rotation/mirror; Fit and crop
+are unavailable for this source. The viewport batches up to 24 center-first
+512-pixel cells including their halo, at most 32 MiB of pixels, in one
+sequential scan. The JRB1 worker packet contains exact ordered geometry
+and opaque Cairo ARGB32 pixels; the fixed JPS1 reply is dimensions only.
+The old 2-second CPU and 3-second parent deadline, 256 MiB codec ceiling,
+shared 128 MiB packet/resident credit, child success, sealed memfd and source
+version requirements apply. JPEG shares the existing TIFF codec lease;
+packet credit includes the sealed file, read buffer and resident copies.
+The native bridge uses raw descriptor-only fstat before and after decoding.
+Only JPEG child mode permits that syscall on inherited fd 0: pathname-capable
+metadata, new descriptors, process creation and sockets remain forbidden,
+and other decoder modes retain the original filter.
+
+A changed viewport retires the entire prior batch; the current visible
+batch becomes usable only after all packet records and Cairo surfaces are
+validated. Offscreen tests check all viewport pixels across center/pan/return
+and same-name replacement; the executable worker test checks its real
+sandbox and complete packet. The separate native X11 test requires the
+visible viewport to match an independently decoded fixture, real window
+input, same-name replacement refusal and close. Those tests do not imply
+physical-device, Wayland or broad performance acceptance. Since the ordinary
+full decode is attempted first and failed before fallback, this is additional
+bounded navigation capability, not a speed comparison to an existing
+successful full decode.
