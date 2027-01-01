@@ -510,6 +510,19 @@ dialog[open] {
   .tight #controls { display: block }
   .tight #terminal:has(#controls:not([hidden])) #statusbar:has(#live[data-state=ok]) { display: none }
 }
+/* Landscape phone: keep a full set of eight keys and the prompt on
+   one row. Base the breakpoint on the usable pane, after safe insets
+   and any permanent sidebar. */
+@container terminal (min-width: 780px) and (max-height: 480px) {
+  #terminal #controls { display: grid; grid-template-columns: 498px minmax(0, 1fr); align-items: center; gap: 8px; padding-inline: 6px }
+  #shortcuts, #keys { gap: 4px; min-width: 0 }
+  #keys:not(.navigation) button { padding-inline: 4px }
+  #enter-key { padding-inline: 5px }
+  #enter-key svg { display: none }
+  #submit-mode { padding-inline: 5px }
+  #keys.navigation { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)) }
+  #keys.navigation button[data-key^="page_"] { order: 0 }
+}
 @supports not (container-type: size) {
   .tight #keys.navigation { display: flex }
   .tight #keys.navigation button { min-width: 44px }

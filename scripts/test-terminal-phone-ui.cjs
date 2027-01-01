@@ -1779,6 +1779,70 @@ async function edges(page, fixture) {
   console.log("ok  short screen pull, busy, retired cursor, late response, locked same-PTY draft");
 }
 
+async function landscapeConsole(page, fixture) {
+  fixture.screenBound = fixture.alternate = true;
+  fixture.codex = {mouse:true, prompt:true};
+  fixture.rows = [...logs(1, 25), cursorRow()];
+  await connect(page, fixture);
+  await open(page);
+  await arm(page);
+  await page.tap("#wrap");
+  const draft = "核对每一行的中文和表情 👩‍💻";
+  await page.fill("#text", draft);
+  for (const [width, height] of [[806, 390], [780, 360], [926, 428], [844, 212]]) {
+    await page.setViewportSize({width, height});
+    await page.waitForFunction(h => document.getElementById("workspace").clientHeight === h, height);
+    let baseline;
+    for (const pinned of [false, true]) {
+      if (pinned) await page.tap("#pin-keys");
+      const data = await page.evaluate(() => {
+        const rect = id => document.getElementById(id).getBoundingClientRect();
+        const keys = document.getElementById("keys"), box = rect("keys");
+        const visible = [...keys.children].filter(button => {
+          const r = button.getBoundingClientRect();
+          return r.width >= 44 && r.left >= box.left - 1 && r.right <= box.right + 1 &&
+            r.top >= box.top - 1 && r.bottom <= box.bottom + 1 &&
+            document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest("button") === button;
+        });
+        return {screen:rect("screen").height, text:rect("text").width,
+          overlap:rect("more").right > rect("composer").left,
+          row:Math.abs(rect("more").top - rect("text").top), visible:visible.map(b => b.dataset.key)};
+      });
+      const location = width + "x" + height + " " + JSON.stringify(data);
+      assert(!data.overlap && data.row < 7 && data.text >= 150, location);
+      assert.deepEqual(data.visible, pinned ?
+        ["home","up","end","page_up","left","down","right","page_down"] :
+        ["escape","tab","ctrl_c","up","down","left","right","backspace"], location);
+      if (height === 390) assert(data.screen >= 245, location);
+      if (!pinned) baseline = data.screen;
+      else assert.equal(data.screen, baseline, "pinning must not move terminal content");
+      if (width === 806) await shot(page, pinned ? "landscape-pages" : "landscape-prompt");
+    }
+    await page.tap("#pin-keys");
+  }
+  // With the notch and home indicator, the usable pane can be narrower
+  // than the viewport. Keep the wide composer on its own row in that case.
+  await page.setViewportSize({width:852, height:393});
+  await page.evaluate(() => {
+    const root = document.getElementById("workspace");
+    for (const name of ["--left", "--right"]) root.style.setProperty(name, "55px");
+  });
+  await page.waitForFunction(() => document.getElementById("terminal").clientWidth === 742 &&
+    document.getElementById("workspace").clientHeight === 393);
+  const text = await page.locator("#text").boundingBox(), keys = await page.locator("#keys").boundingBox();
+  assert(text.width > 500 && text.y >= keys.y + keys.height);
+  await page.evaluate(() => {
+    const root = document.getElementById("workspace");
+    for (const name of ["--left", "--right"]) root.style.removeProperty(name);
+  });
+  await page.setViewportSize({width:390, height:844});
+  await page.waitForFunction(() => document.getElementById("workspace").clientHeight === 844);
+  assert.equal(await page.inputValue("#text"), draft);
+  assert.equal(await page.innerText("#wrap"), "原始排版");
+  assert.equal(fixture.writes.length, 0);
+  console.log("ok  landscape Codex row, eight visible controls, safe insets and preserved draft");
+}
+
 async function layout(page, fixture) {
   await connect(page, fixture);
   await open(page);
@@ -3030,6 +3094,7 @@ async function run() {
     await new Fixture("", false).run(browser, shortHistory);
     await new Fixture("", false).run(browser, edges);
     await new Fixture("", false).run(browser, layout);
+    await new Fixture("/terminal", true).run(browser, landscapeConsole);
     await new Fixture("", false).run(browser, safeArea);
     await new Fixture("", false).run(browser, draftEditor);
     await new Fixture("/terminal", true).run(browser, singleLineInput);
