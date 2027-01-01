@@ -1026,6 +1026,63 @@ async function codexInline(page, fixture) {
   console.log("ok  local inline groups retain the selected expansion and raw search without PTY input");
 }
 
+async function codexMenuRefresh(page, fixture) {
+  fixture.screenBound = true;
+  fixture.codex = {mouse:false};
+  fixture.first = 0;
+  fixture.rows = [textRow("• 处理完成"), textRow("  ← for agents")];
+  await connect(page, fixture);
+  await open(page);
+  await arm(page);
+  await page.tap("#codex");
+  const slash = page.locator('[data-action="slash"]');
+  const mention = page.locator('[data-action="mention"]');
+  const multi = page.locator("#codex-prompt");
+  const sameMenu = await slash.elementHandle();
+  async function composer(prompt) {
+    fixture.rows = [textRow("• 处理完成"), prompt ? cursorRow() : textRow("  ← for agents")];
+    fixture.codex = {mouse:false, prompt};
+    fixture.revision++;
+    await page.waitForSelector(prompt ? '#text[placeholder="向 Codex 提问"]' :
+      '#text[placeholder="输入文字或点 Esc 返回"]');
+    assert(await sameMenu.evaluate(node => node.isConnected && node.closest("dialog").open),
+      "a Codex redraw must not dismiss or rebuild the menu");
+    for (const control of [slash, mention, multi]) assert.equal(await control.isEnabled(), prompt);
+  }
+  assert(await slash.isDisabled());
+  await composer(true);
+  await composer(false);
+  await composer(true);
+  let release;
+  fixture.once("busy-frame", () => { fixture.holdFrame = new Promise(done => { release = done; }); });
+  fixture.busyFrames = true;
+  await page.waitForSelector("#send:disabled");
+  for (const control of [slash, mention, multi, page.locator('[data-action="escape"]')])
+    assert(await control.isDisabled());
+  fixture.busyFrames = false;
+  fixture.holdFrame = null;
+  release();
+  await page.waitForSelector("#send:enabled");
+  assert(await slash.isEnabled());
+  assert.equal(fixture.writes.length, 0);
+  await Promise.all([fixture.arrival("input"), slash.tap()]);
+  await page.waitForSelector("#send:enabled");
+  assert.deepEqual(fixture.writes.map(packet => packet.input), [{kind:"codex", action:{name:"slash"}}]);
+  await page.fill("#text", "草稿");
+  await page.tap("#codex");
+  assert(await slash.isDisabled() && await mention.isDisabled() && await multi.isEnabled());
+  await page.tap("#close");
+  await page.tap("#lock");
+  await page.tap("#codex");
+  assert.equal(await slash.count(), 0);
+  fixture.codex = undefined;
+  fixture.revision++;
+  await page.waitForSelector("#codex", {state:"hidden"});
+  assert(await page.isHidden("#sheet"));
+  assert.equal(fixture.writes.length, 1);
+  console.log("ok  Codex menu follows composer redraws, preserves draft, pauses busy keys, closes on app exit");
+}
+
 async function codexRedraw(page, fixture) {
   fixture.screenBound = true;
   fixture.codex = {mouse:false, prompt:true};
@@ -2853,6 +2910,7 @@ async function run() {
     await new Fixture("/terminal", true).run(browser, rawHistory);
     await new Fixture("/terminal", true).run(browser, narrowCodex);
     await new Fixture("/terminal", true).run(browser, codexRedraw);
+    await new Fixture("/terminal", true).run(browser, codexMenuRefresh);
     await new Fixture("/terminal", true).run(browser, codexInline);
     await new Fixture("", false).run(browser, heldPageKeys);
     await new Fixture("/terminal", true).run(browser, heldPageKeys);

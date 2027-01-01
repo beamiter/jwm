@@ -1046,7 +1046,6 @@
           else send({kind:"codex", action:{name}});
         });
         key.dataset.action = name;
-        key.disabled = insert && (!!field.value || !frame.codex.prompt);
         items.append(key);
       }
       const multi = button("编辑多行提示", () => {
@@ -1054,17 +1053,40 @@
         if (codexReady(t) && t.frame.codex.prompt) editDraft(true);
       }, "primary");
       multi.id = "codex-prompt";
-      multi.disabled = !frame.codex.prompt;
       controls.push(multi, items);
     } else if (!t.browse && canArm(t)) {
-      controls.push(button("启用输入", () => { closeSheet(); $("arm").click(); }, "primary"));
+      const enable = button("启用输入", () => { closeSheet(); $("arm").click(); }, "primary");
+      enable.id = "codex-arm";
+      controls.push(enable);
     }
-    const hint = !frame.codex.prompt && t.armed ?
-      "当前正在浏览或选择内容。回到 Codex 提示输入框后，可发多行提示、选命令和引用文件。" : frame.alternate ?
-      (frame.codex.mouse ? "上下滑动回看。启用输入后，在边缘继续滑动或点 ▸ 展开活动，会同步到电脑上的 Codex。" :
-        "当前画面由 Codex 管理。可用方向键选择、回车确认、Esc 返回。") :
-      "点活动组展开或收起，滑动回看。分组只影响手机显示。";
-    modal("Codex CLI", el("p", null, hint), ...controls);
+    const hint = el("p");
+    hint.id = "codex-hint";
+    modal("Codex CLI", hint, ...controls);
+    updateCodexMenu(t);
+  }
+  // The composer cursor can disappear for one frame as a reply finishes.
+  // Keep the user's menu and scroll position. Never enqueue a disabled tap.
+  function updateCodexMenu(t) {
+    if (!$("codex-hint")) return;
+    const frame = t.frame, cx = frame?.codex;
+    if (!cx) return closeSheet();
+    const ready = codexReady(t);
+    const multi = $("codex-prompt");
+    if (multi) {
+      multi.disabled = !ready || !cx.prompt;
+      for (const key of sheet.querySelectorAll(".codex-actions button")) {
+        const insert = key.dataset.action === "slash" || key.dataset.action === "mention";
+        key.disabled = !ready || (insert && (!cx.prompt || !!field.value));
+      }
+    }
+    if ($("codex-arm")) $("codex-arm").disabled = !canArm(t);
+    const hint = t.armed && !ready ? "正在等待终端画面，快捷键已暂停。" :
+      t.armed && !cx.prompt ? "回到 Codex 提示输入框后，可发多行提示、选命令和引用文件。" :
+      t.armed && field.value ? "已有草稿。先发送或清空草稿，再选命令或引用文件。" :
+      !frame.alternate ? "点活动组展开或收起，滑动回看。分组只影响手机显示。" :
+      cx.mouse ? "上下滑动回看。启用输入后，在边缘继续滑动或点 ▸ 展开活动，会同步到电脑上的 Codex。" :
+      "当前画面由 Codex 管理。可用方向键选择、回车确认、Esc 返回。";
+    showMessage("codex-hint", hint);
   }
   $("codex").onclick = codexMenu;
   let font = 14, wrap = true, follow = true, previousRows = [];
@@ -1877,6 +1899,7 @@
     $("pin-keys").hidden = !t.armed || !t.frame?.alternate;
     $("codex").hidden = !t.frame?.codex || !$("find-bar").hidden;
     $("codex").disabled = !!writing || composing || !(t.ready || t.browse);
+    if (sheet.open) updateCodexMenu(t);
     bottomState();
     if (t.frame?.codex) {
       if (t.pivot && performance.now() > t.pivot.until) t.pivot = null;
@@ -2207,12 +2230,11 @@
         t.recheck = null;
         const switched = t.frame && f.alternate !== t.frame.alternate;
         const appChanged = t.frame && !!t.frame.codex !== !!f.codex;
-        if (t.frame?.codex?.prompt !== f.codex?.prompt && sheet.querySelector(".codex-actions")) closeSheet();
         if (t.frame?.codex?.latest && !f.codex?.latest && f.codex?.prompt) follow = true;
         if (appChanged) {
           t.wheelPin = t.pivot = pull = null;
           t.fullOutput = false;
-          if (sheet.querySelector(".codex-actions")) closeSheet();
+          if ($("codex-hint")) closeSheet();
           if (!f.codex && t.armed && !switched) {
             disarm();
             toast("已离开 Codex，输入已锁定");
@@ -2226,7 +2248,7 @@
             t.moves.length = 0;
             toast("画面已切换，未发出的按键已取消");
           }
-          if ($("confirm-arm") || sheet.querySelector(".keypad")) closeSheet();
+          if ($("confirm-arm") || $("codex-hint") || sheet.querySelector(".keypad")) closeSheet();
           follow = true;
           screen.scrollLeft = 0;
         }
