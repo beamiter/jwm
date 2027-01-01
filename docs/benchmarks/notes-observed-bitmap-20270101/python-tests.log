@@ -1,0 +1,109 @@
+test_ascii_prefix_fixture_requires_mixed_body_within_admission_sample (test_broad_filter.BroadFixtureTests.test_ascii_prefix_fixture_requires_mixed_body_within_admission_sample) ... ok
+test_case_free_fixture_has_four_exact_late_hits_and_2044_misses (test_broad_filter.BroadFixtureTests.test_case_free_fixture_has_four_exact_late_hits_and_2044_misses) ... ok
+test_casefold_fixture_has_no_lowercase_literal_and_keeps_exact_matches (test_broad_filter.BroadFixtureTests.test_casefold_fixture_has_no_lowercase_literal_and_keeps_exact_matches) ... ok
+test_code_dense_tagged_fixture_has_exact_body_and_decoy (test_broad_filter.BroadFixtureTests.test_code_dense_tagged_fixture_has_exact_body_and_decoy) ... ok
+test_fixture_matches_full_query_and_prefix_control (test_broad_filter.BroadFixtureTests.test_fixture_matches_full_query_and_prefix_control) ... ok
+test_metadata_touch_preserves_bytes_identity_and_order (test_broad_filter.BroadFixtureTests.test_metadata_touch_preserves_bytes_identity_and_order) ... ok
+test_metadata_witness_requires_exact_reread_count (test_broad_filter.BroadFixtureTests.test_metadata_witness_requires_exact_reread_count) ... ok
+test_short_fixture_late_mixed_case_and_prefix_only_decoy (test_broad_filter.BroadFixtureTests.test_short_fixture_late_mixed_case_and_prefix_only_decoy) ... ok
+test_short_warm_index_requires_non_fts_and_exact_count (test_broad_filter.BroadFixtureTests.test_short_warm_index_requires_non_fts_and_exact_count) ... ok
+test_special_fold_fixture_requires_cross_mapping_and_rejects_reverse (test_broad_filter.BroadFixtureTests.test_special_fold_fixture_requires_cross_mapping_and_rejects_reverse) ... ok
+test_tagged_fixture_uses_two_real_spellings_and_code_only_decoy (test_broad_filter.BroadFixtureTests.test_tagged_fixture_uses_two_real_spellings_and_code_only_decoy) ... ok
+test_tagged_witness_rejects_fts_and_wrong_counts (test_broad_filter.BroadFixtureTests.test_tagged_witness_rejects_fts_and_wrong_counts) ... ok
+test_witness_requires_fresh_full_warm_index (test_broad_filter.BroadFixtureTests.test_witness_requires_fresh_full_warm_index) ... ok
+test_case_free_probe_preserves_exact_count_order_and_version_gates (test_broad_filter.BroadProbeTests.test_case_free_probe_preserves_exact_count_order_and_version_gates) ... ok
+test_rejects_decoy_and_wrong_full_count (test_broad_filter.BroadProbeTests.test_rejects_decoy_and_wrong_full_count) ... ok
+test_rejects_partial_and_provisional_before_valid_output (test_broad_filter.BroadProbeTests.test_rejects_partial_and_provisional_before_valid_output) ... ok
+test_short_probe_preserves_decoy_order_and_version_gates (test_broad_filter.BroadProbeTests.test_short_probe_preserves_decoy_order_and_version_gates) ... ok
+test_tagged_probe_preserves_decoy_order_and_version_gates (test_broad_filter.BroadProbeTests.test_tagged_probe_preserves_decoy_order_and_version_gates) ... ok
+test_ascii_prefix_receipts_require_admission_witness (test_broad_filter.BroadSummaryTests.test_ascii_prefix_receipts_require_admission_witness) ... ok
+test_case_free_receipts_require_sparse_count_and_literal_witness (test_broad_filter.BroadSummaryTests.test_case_free_receipts_require_sparse_count_and_literal_witness) ... ok
+test_casefold_receipts_cannot_mix_with_lowercase_controls (test_broad_filter.BroadSummaryTests.test_casefold_receipts_cannot_mix_with_lowercase_controls) ... ok
+test_code_dense_receipts_require_all_actual_body_witnesses (test_broad_filter.BroadSummaryTests.test_code_dense_receipts_require_all_actual_body_witnesses) ... ok
+test_metadata_receipts_require_exact_refresh_witness (test_broad_filter.BroadSummaryTests.test_metadata_receipts_require_exact_refresh_witness) ... ok
+test_short_receipt_requires_late_casefold_witness (test_broad_filter.BroadSummaryTests.test_short_receipt_requires_late_casefold_witness) ... ok
+test_special_fold_receipts_are_not_ordinary_short_results (test_broad_filter.BroadSummaryTests.test_special_fold_receipts_are_not_ordinary_short_results) ... ok
+test_strict_abba (test_broad_filter.BroadSummaryTests.test_strict_abba) ... ok
+test_tagged_receipts_cannot_mix_with_literal_or_casefold_controls (test_broad_filter.BroadSummaryTests.test_tagged_receipts_cannot_mix_with_literal_or_casefold_controls) ... ok
+test_deep_witness_requires_eight_reads (test_deep_observed_id.DeepObservedId.test_deep_witness_requires_eight_reads) ... ok
+test_matching_paths_edits_and_exact_source (test_deep_observed_id.DeepObservedId.test_matching_paths_edits_and_exact_source) ... ok
+test_receipt_rejects_stale_versions_wrong_count_and_missing_refusal (test_deep_observed_id.DeepObservedId.test_receipt_rejects_stale_versions_wrong_count_and_missing_refusal) ... ok
+test_timing_excludes_copy_and_stale_row_cannot_open (test_empty_filter_summary.EmptyFilterProbeContract.test_timing_excludes_copy_and_stale_row_cannot_open) ... ok
+test_complete_abba (test_empty_filter_summary.EmptyFilterSummary.test_complete_abba) ... ok
+test_reject_partial_misordered_or_invalid (test_empty_filter_summary.EmptyFilterSummary.test_reject_partial_misordered_or_invalid) ... ok
+test_cli_excludes_wrong_fixture_and_requires_receipt (test_folded_tags.FoldedTagsTests.test_cli_excludes_wrong_fixture_and_requires_receipt) ... ok
+test_fixture_admission_and_normalized_control (test_folded_tags.FoldedTagsTests.test_fixture_admission_and_normalized_control) ... ok
+test_receipt_and_actual_driver_contract (test_folded_tags.FoldedTagsTests.test_receipt_and_actual_driver_contract) ... ok
+test_real_nested_fixture_and_exact_metadata_mutation (test_observed_id.ObservedId.test_real_nested_fixture_and_exact_metadata_mutation) ... ok
+test_summary_strict_receipts (test_observed_id.ObservedId.test_summary_strict_receipts) ... ok
+test_witness_never_accepts_old_size_or_wrong_read_count (test_observed_id.ObservedId.test_witness_never_accepts_old_size_or_wrong_read_count) ... ok
+test_complete_empty (test_palette.EmptyPhotoResult.test_complete_empty) ... ok
+test_missing_dialog_and_stale_result_refused (test_palette.EmptyPhotoResult.test_missing_dialog_and_stale_result_refused) ... ok
+test_partial_nonzero_or_unavailable_result_refused (test_palette.EmptyPhotoResult.test_partial_nonzero_or_unavailable_result_refused) ... ok
+test_retired_tree_is_not_an_empty_result (test_palette.EmptyPhotoResult.test_retired_tree_is_not_an_empty_result) ... ok
+test_fixed_geometry_and_positive_controls (test_probe.TestClippedGap.test_fixed_geometry_and_positive_controls) ... {"phase": "clipped-gap-wheel", "initial_anchor": [8, 344, 220, 44], "observed_anchor": [[8, 308, 220, 44]], "settled_displacement": 36}
+{"phase": "clipped-gap-wheel", "initial_anchor": [8, 344, 220, 44], "observed_anchor": [[8, 272, 220, 44]], "settled_displacement": 72}
+ok
+test_old_geometry_rejected (test_probe.TestClippedGap.test_old_geometry_rejected) ... {"phase": "clipped-gap-wheel", "initial_anchor": [8, 344, 220, 44], "observed_anchor": [[8, 308, 220, 44]], "settled_displacement": 36}
+{"phase": "clipped-gap-wheel", "initial_anchor": [8, 344, 220, 44], "observed_anchor": [[8, 272, 220, 44]], "settled_displacement": 72}
+ok
+test_unexpected_geometry_rejected (test_probe.TestClippedGap.test_unexpected_geometry_rejected) ... ok
+test_unobserved_wheel_rejected (test_probe.TestClippedGap.test_unobserved_wheel_rejected) ... {"phase": "clipped-gap-wheel", "initial_anchor": [8, 344, 220, 44], "observed_anchor": [[8, 344, 220, 44]], "settled_displacement": null}
+{"phase": "clipped-gap-wheel", "initial_anchor": [8, 344, 220, 44], "observed_anchor": [[8, 296, 220, 44]], "settled_displacement": null}
+{"phase": "clipped-gap-wheel", "initial_anchor": [8, 344, 220, 44], "observed_anchor": [[8, 236, 220, 44]], "settled_displacement": null}
+ok
+test_filtered_generation_precedes_original_key_sequence (test_probe.TestKeyboardReadiness.test_filtered_generation_precedes_original_key_sequence) ... ok
+test_missing_initial_button_rejected (test_probe.TestKeyboardReadiness.test_missing_initial_button_rejected) ... ok
+test_nonactionable_or_unfocused_filtered_tree_rejected (test_probe.TestKeyboardReadiness.test_nonactionable_or_unfocused_filtered_tree_rejected) ... ok
+test_unchanged_unfiltered_tree_does_not_admit_key (test_probe.TestKeyboardReadiness.test_unchanged_unfiltered_tree_does_not_admit_key) ... ok
+test_action_unavailable (test_probe.TestProbe.test_action_unavailable) ... ok
+test_ambiguous_result_is_not_activated (test_probe.TestProbe.test_ambiguous_result_is_not_activated) ... ok
+test_bounded_tree (test_probe.TestProbe.test_bounded_tree) ... ok
+test_conflict_snapshot_retries_only_retired_atspi_object (test_probe.TestProbe.test_conflict_snapshot_retries_only_retired_atspi_object) ... ok
+test_desktop_required (test_probe.TestProbe.test_desktop_required) ... ok
+test_final_open_is_not_a_preview_pass (test_probe.TestProbe.test_final_open_is_not_a_preview_pass) ... ok
+test_gtk_callback_must_run (test_probe.TestProbe.test_gtk_callback_must_run) ... ok
+test_gtk_control_can_be_present_but_not_actionable (test_probe.TestProbe.test_gtk_control_can_be_present_but_not_actionable) ... ok
+test_lost_focus (test_probe.TestProbe.test_lost_focus) ... ok
+test_missing_controls (test_probe.TestProbe.test_missing_controls) ... ok
+test_notes_window_required (test_probe.TestProbe.test_notes_window_required) ... ok
+test_observed_preview_and_final_open (test_probe.TestProbe.test_observed_preview_and_final_open) ... ok
+test_preview_with_actionable_result_is_rejected (test_probe.TestProbe.test_preview_with_actionable_result_is_rejected) ... ok
+test_stale_receipt (test_probe.TestProbe.test_stale_receipt) ... ok
+test_title_must_change (test_probe.TestProbe.test_title_must_change) ... ok
+test_transport_failure_diagnostics_omit_exception_text (test_probe.TestProbe.test_transport_failure_diagnostics_omit_exception_text) ... ok
+test_unregistered (test_probe.TestProbe.test_unregistered) ... ok
+test_working (test_probe.TestProbe.test_working) ... ok
+test_wrong_pid_does_not_satisfy_control (test_probe.TestProbe.test_wrong_pid_does_not_satisfy_control) ... ok
+test_control_and_dense_receipts_cannot_substitute_for_one_another (test_repeated_tags.RepeatedTagTests.test_control_and_dense_receipts_cannot_substitute_for_one_another) ... ok
+test_control_flow (test_repeated_tags.RepeatedTagTests.test_control_flow) ... ok
+test_fixture_admission_and_rank_controls (test_repeated_tags.RepeatedTagTests.test_fixture_admission_and_rank_controls) ... ok
+test_control_flow (test_saturated_tags.SaturatedTagTests.test_control_flow) ... ok
+test_fixture (test_saturated_tags.SaturatedTagTests.test_fixture) ... ok
+test_receipt_is_exclusive_and_single_json (test_saturated_tags.SaturatedTagTests.test_receipt_is_exclusive_and_single_json) ... ok
+test_receipts (test_saturated_tags.SaturatedTagTests.test_receipts) ... ok
+test_summary_cli_rejects_missing_truncated_and_duplicate_receipts (test_saturated_tags.SaturatedTagTests.test_summary_cli_rejects_missing_truncated_and_duplicate_receipts) ... ok
+test_trace_strict_count (test_saturated_tags.SaturatedTagTests.test_trace_strict_count) ... ok
+test_actual_fixture_order_and_late_witnesses (test_single_letter.SingleLetterTests.test_actual_fixture_order_and_late_witnesses) ... ok
+test_keyboard_sequence_and_replacement_negative (test_single_letter.SingleLetterTests.test_keyboard_sequence_and_replacement_negative) ... ok
+test_summary_does_not_conflate_independent_keystrokes (test_single_letter.SingleLetterTests.test_summary_does_not_conflate_independent_keystrokes) ... ok
+test_worker_receipt_rejects_duplicate_wrong_count_and_bad_time (test_single_letter.SingleLetterTests.test_worker_receipt_rejects_duplicate_wrong_count_and_bad_time) ... ok
+test_cli_excludes_wrong_fixture_and_requires_receipt (test_sparse_code_tags.SparseCodeTests.test_cli_excludes_wrong_fixture_and_requires_receipt) ... ok
+test_fixture_admission_and_order (test_sparse_code_tags.SparseCodeTests.test_fixture_admission_and_order) ... ok
+test_receipt_and_actual_driver_contract (test_sparse_code_tags.SparseCodeTests.test_receipt_and_actual_driver_contract) ... ok
+test_bus_runtime_is_private_and_app_runtime_remains_fresh (test_sync_import.NativeImportGateTest.test_bus_runtime_is_private_and_app_runtime_remains_fresh) ... ok
+test_exact_reviewed_fields_reject_changed_digest_and_missing_paths (test_sync_import.NativeImportGateTest.test_exact_reviewed_fields_reject_changed_digest_and_missing_paths) ... ok
+test_fresh_environment_removes_desktop_and_ssh_agent (test_sync_import.NativeImportGateTest.test_fresh_environment_removes_desktop_and_ssh_agent) ... ok
+test_fresh_validation_rejects_symlink_and_wrong_permissions (test_sync_import.NativeImportGateTest.test_fresh_validation_rejects_symlink_and_wrong_permissions) ... ok
+test_page_identity_requires_monotonic_bounded_exact_heading (test_sync_import.NativeImportGateTest.test_page_identity_requires_monotonic_bounded_exact_heading) ... ok
+test_combined_keyboard_control_and_stale_rejection (test_tag_literal.TaggedLiteralTests.test_combined_keyboard_control_and_stale_rejection) ... ok
+test_exact_fixture_and_ranked_controls (test_tag_literal.TaggedLiteralTests.test_exact_fixture_and_ranked_controls) ... ok
+test_summary_rejects_other_modes_missing_witness_and_wrong_count (test_tag_literal.TaggedLiteralTests.test_summary_rejects_other_modes_missing_witness_and_wrong_count) ... ok
+test_tag_letter_fixture_and_receipt_witnesses (test_tag_literal.TaggedLiteralTests.test_tag_letter_fixture_and_receipt_witnesses) ... ok
+test_tag_letter_keyboard_control_and_stale_rejection (test_tag_literal.TaggedLiteralTests.test_tag_letter_keyboard_control_and_stale_rejection) ... ok
+
+----------------------------------------------------------------------
+Ran 96 tests in 69.484s
+
+OK
+{"phase": "keyboard-filtered-results-ready", "initial_button_absent": true, "target_00_actionable": true, "search_focused": true, "preview_absent": true}

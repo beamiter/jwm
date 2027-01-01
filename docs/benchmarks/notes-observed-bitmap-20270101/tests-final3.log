@@ -1,0 +1,63 @@
+   Compiling notes-id-probe v0.1.0 (/tmp/jwm-notes-bitmap-probe/crates/probe)
+    Finished `release` profile [optimized] target(s) in 9.83s
+     Running unittests src/lib.rs (/tmp/jwm-notes-target/release/build/notes-id-probe/72ca55581186c0cc/out/notes_id_probe-72ca55581186c0cc)
+
+running 53 tests
+test notes::notes_search::tests::benchmark_descriptor_relative_member_open ... ignored, paired opened-path verification, not GUI or complete search latency
+test notes::notes_search::tests::benchmark_direntry_metadata ... ignored, paired actual indexed Notes scan metadata comparison
+test notes::notes_search::tests::benchmark_empty_list_without_body_materialization ... ignored, paired actual indexed query-stage benchmark with long note bodies
+test notes::notes_search::tests::benchmark_indexed_scan_phases ... ignored, paired warm-index phase diagnostic on disposable files
+test notes::notes_search::tests::benchmark_metadata_only_fts_refresh ... ignored, paired actual metadata refresh with legacy versus conditional FTS writes
+test notes::notes_search::tests::benchmark_narrow_sort_broad_notes ... ignored, paired real SQLite Notes query-stage benchmark
+test notes::notes_search::tests::benchmark_observed_bitmap ... ignored, paired actual indexed Notes bitmap comparison
+test notes::notes_search::tests::benchmark_observed_bitmap_stage ... ignored, matched 100K private seen-ID bookkeeping only
+test notes::notes_search::tests::benchmark_observed_id_layout ... ignored, paired real Notes integer observed-row reconciliation
+test notes::notes_search::tests::benchmark_observed_path_layout ... ignored, paired real Notes reconciliation by observed-path table layout
+test notes::notes_search::tests::benchmark_persistent_fts_1000_notes ... ignored, scoped performance measurement with 1000 owned notes and raw samples
+test notes::notes_search::tests::benchmark_tag_letter_first ... ignored, paired actual indexed first-letter scan; not GUI timing
+test notes::notes_search::tests::benchmark_tag_literal_first ... ignored, paired actual indexed scan benchmark; no GUI timing
+test notes::notes_search::tests::borrowed_sqlite_text_preserves_matching_and_typed_errors ... ok
+test notes::notes_search::tests::cache_conflicts_and_corruption_fall_back_without_touching_source_or_foreign_files ... ok
+test notes::notes_search::tests::concentrated_special_run_uses_exact_unicode_fallback ... ok
+test notes::notes_search::tests::cheap_tag_literal_gate_preserves_markdown_and_unicode_semantics ... ok
+test notes::notes_search::tests::descriptor_relative_open_matches_procfs_and_rejects_invalid_members ... ok
+test notes::notes_search::tests::bounded_ascii_case_proof_matches_full_unicode_lowering ... ok
+test notes::notes_search::tests::direntry_metadata_keeps_pinned_directory_and_no_follow_semantics ... ok
+test notes::notes_search::tests::case_free_ascii_literals_keep_exact_whole_string_lowercase ... ok
+test notes::notes_search::tests::indexed_ascii_header_mixed_body_preserves_order_and_versions ... ok
+test notes::notes_search::tests::ascii_lowercase_mapping_exceptions_and_mixed_misses_are_exact ... ok
+test notes::notes_search::tests::indexed_cross_mapping_ascii_query_preserves_order_and_versions ... ok
+test notes::notes_search::tests::actual_trigram_index_preserves_substring_punctuation_unicode_and_portable_tags ... ok
+test notes::notes_search::tests::empty_listing_preserves_order_witnesses_and_rejects_replacement ... ok
+test notes::notes_search::tests::indexed_short_ascii_queries_keep_late_hits_and_unicode_exceptions ... ok
+test notes::notes_search::tests::indexed_case_free_literals_preserve_rows_and_versions ... ok
+test notes::notes_search::tests::indexed_phase_receipts_preserve_results_and_versions ... ok
+test notes::notes_search::tests::indexed_single_ascii_letter_fold_keeps_exact_versions_and_order ... ok
+test notes::notes_search::tests::observed_bitmap_extent_handles_holes_bounds_and_duplicates ... ok
+test notes::notes_search::tests::indexed_tag_literal_gate_preserves_sorted_rows_and_versions ... ok
+test notes::notes_search::tests::missing_fts_table_rebuilds_from_cached_content_without_false_empty_results ... ok
+test notes::notes_search::tests::observed_path_layout_preserves_deleted_and_replaced_notes ... ok
+test notes::notes_search::tests::portable_tags_filter_without_changing_literal_body_search ... ok
+test notes::notes_search::tests::indexed_tagged_single_letter_gate_preserves_order_and_versions ... ok
+test notes::notes_search::tests::ascii_header_admission_preserves_whole_string_lowercase ... ok
+test notes::notes_search::tests::provisional_candidates_are_bounded_without_capping_the_final_query ... ok
+test notes::notes_search::tests::provisional_refuses_moved_root_unsafe_cache_and_cancelled_or_short_queries ... ok
+test notes::notes_search::tests::provisional_reads_cache_without_creating_it_or_claiming_new_hits ... ok
+test notes::notes_search::tests::provisional_reads_previous_commit_while_reconciliation_holds_write_lock ... ok
+test notes::notes_search::tests::metadata_and_case_updates_keep_exact_fts_and_versions ... ok
+test notes::notes_search::tests::reused_walk_paths_and_stamp_match_preserve_exact_notes ... ok
+test notes::notes_search::tests::special_ascii_projection_keeps_exact_substrings_across_mappings ... ok
+test notes::notes_search::tests::integer_observed_rows_match_independent_path_catalog_after_changes ... ok
+test notes::notes_search::tests::update_trigger_migration_is_transactional_and_exact ... ok
+test notes::notes_search::tests::restart_reuses_unchanged_content_and_reconciles_edit_rename_delete_and_cancel ... ok
+test notes::notes_search::tests::tagged_single_letter_gate_preserves_tag_and_casefold_semantics ... ok
+test notes::notes_search::tests::single_ascii_letter_fold_preserves_unicode_matches ... ok
+test notes::notes_search::tests::ordered_preview_requires_exact_index_and_keeps_prefix_bound ... ok
+test notes::notes_search::tests::ascii_literal_positive_proof_preserves_unicode_lowercase_matching ... ok
+test notes::notes_search::tests::narrow_sort_preserves_broad_order_versions_and_stale_rejection ... ok
+test notes::notes_search::tests::observed_bitmap_matches_full_catalog_across_sparse_and_broad_deletes ... ok
+
+test result: ok. 40 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out; finished in 2.01s
+
+    Checking notes-id-probe v0.1.0 (/tmp/jwm-notes-bitmap-probe/crates/probe)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.89s

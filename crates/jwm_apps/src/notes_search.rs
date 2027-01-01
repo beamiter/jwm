@@ -656,6 +656,79 @@ pub(super) fn cache_path(root: &Path, cache: &Path) -> PathBuf {
 
 const OBSERVED_ID_DDL: &str = "CREATE TEMP TABLE observed(id INTEGER PRIMARY KEY);";
 
+// A bounded private bitmap can record the exact integer IDs already
+// returned by the path lookup, without inserting every existing note into
+// a temporary B-tree. New IDs outside the initial extent still use the
+// original table. Holes are allowed: a missing bit names a possible prior
+// row, never proof that the row exists.
+struct ObservedExtent {
+    first: i64,
+    len: usize,
+    seen: usize,
+    words: Vec<u64>,
+}
+
+impl ObservedExtent {
+    fn new(first: i64, last: i64) -> Option<Self> {
+        let len = usize::try_from(last.checked_sub(first)?.checked_add(1)?).ok()?;
+        if !(4096..=1_250_000).contains(&len) {
+            return None;
+        }
+        let mut words = Vec::new();
+        words.try_reserve_exact(len.div_ceil(64)).ok()?;
+        words.resize(len.div_ceil(64), 0);
+        Some(Self {
+            first,
+            len,
+            seen: 0,
+            words,
+        })
+    }
+
+    fn offset(&self, id: i64) -> Option<usize> {
+        let offset = usize::try_from(id.checked_sub(self.first)?).ok()?;
+        (offset < self.len).then_some(offset)
+    }
+
+    fn record(&mut self, id: i64) -> Option<bool> {
+        let offset = self.offset(id)?;
+        let mask = 1 << (offset % 64);
+        let word = &mut self.words[offset / 64];
+        if *word & mask != 0 {
+            return Some(false);
+        }
+        *word |= mask;
+        self.seen += 1;
+        Some(true)
+    }
+
+    fn ids(&self, present: bool) -> impl Iterator<Item = i64> + '_ {
+        self.words
+            .iter()
+            .enumerate()
+            .flat_map(move |(index, &word)| {
+                let base = index * 64;
+                let valid = self.len.saturating_sub(base).min(64);
+                let mask = u64::MAX >> (64 - valid);
+                let mut bits = (if present { word } else { !word }) & mask;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(self.first + (base + bit) as i64)
+                })
+            })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OBSERVED_BITMAP_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OBSERVED_BITMAP_DECISION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 // Unknown local-cache schema/trigger definitions retain the prior path-based
 // behavior. In particular RETURNING reports values before AFTER triggers,
 // so an unexpected trigger must never invalidate an observed primary key.
@@ -885,6 +958,24 @@ fn indexed_with_update_policy(
     transaction
         .execute_batch(observed_ddl)
         .map_err(|e| e.to_string())?;
+    let bitmap_enabled = observed_ids;
+    #[cfg(test)]
+    let bitmap_enabled = bitmap_enabled && !OBSERVED_BITMAP_BASELINE.get();
+    let mut extent = if bitmap_enabled {
+        let (first, last): (Option<i64>, Option<i64>) = transaction
+            .query_row(
+                "SELECT (SELECT min(id) FROM documents),(SELECT max(id) FROM documents)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        first
+            .zip(last)
+            .and_then(|(first, last)| ObservedExtent::new(first, last))
+    } else {
+        None
+    };
+
     // On a private reconciliation transaction the exact unique path lookup
     // already identifies the document row. Retain its integer primary key
     // rather than duplicating every potentially long path in a TEMP B-tree.
@@ -969,7 +1060,18 @@ fn indexed_with_update_policy(
             }
             if observed_ids {
                 let id = id.ok_or("Observed document has no primary key")?;
-                observed.execute([id]).map_err(|e| e.to_string())?;
+                match extent.as_mut().and_then(|extent| extent.record(id)) {
+                    Some(true) => {}
+                    Some(false) => {
+                        // Preserve the original duplicate-key failure even
+                        // when the first occurrence was recorded in memory.
+                        observed.execute([id]).map_err(|e| e.to_string())?;
+                        observed.execute([id]).map_err(|e| e.to_string())?;
+                    }
+                    None => {
+                        observed.execute([id]).map_err(|e| e.to_string())?;
+                    }
+                }
             } else {
                 observed.execute([path_bytes]).map_err(|e| e.to_string())?;
             }
@@ -978,8 +1080,36 @@ fn indexed_with_update_policy(
     )?;
     drop(lookup);
     drop(upsert);
+    let direct = extent
+        .as_ref()
+        .is_some_and(|extent| extent.len - extent.seen <= 256);
+    #[cfg(test)]
+    OBSERVED_BITMAP_DECISION.set(extent.as_ref().map(|_| direct));
+    if let Some(extent) = extent.as_ref().filter(|_| !direct) {
+        // Many absent IDs: rebuild the original observed set in ascending
+        // ID order, retaining any out-of-extent IDs already in the table.
+        for id in extent.ids(true) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("搜索已取消。".into());
+            }
+            observed.execute([id]).map_err(|e| e.to_string())?;
+        }
+    }
     drop(observed);
-    let missing: bool = transaction
+    if direct {
+        let mut delete = transaction
+            .prepare("DELETE FROM documents WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        for id in extent.as_ref().expect("direct extent").ids(false) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("搜索已取消。".into());
+            }
+            // May be an existing hole. A zero-row DELETE is equivalent
+            // to the old anti-join; no trigger runs for an absent row.
+            delete.execute([id]).map_err(|e| e.to_string())?;
+        }
+    } else {
+        let missing: bool = transaction
         .query_row(
             if observed_ids {
                 "SELECT EXISTS(SELECT 1 FROM documents WHERE id NOT IN(SELECT id FROM observed))"
@@ -990,17 +1120,18 @@ fn indexed_with_update_policy(
             |row| row.get(0),
         )
         .map_err(|e| e.to_string())?;
-    if missing {
-        transaction
-            .execute(
-                if observed_ids {
-                    "DELETE FROM documents WHERE id NOT IN(SELECT id FROM observed)"
-                } else {
-                    "DELETE FROM documents WHERE path NOT IN(SELECT path FROM observed)"
-                },
-                [],
-            )
-            .map_err(|e| e.to_string())?;
+        if missing {
+            transaction
+                .execute(
+                    if observed_ids {
+                        "DELETE FROM documents WHERE id NOT IN(SELECT id FROM observed)"
+                    } else {
+                        "DELETE FROM documents WHERE path NOT IN(SELECT path FROM observed)"
+                    },
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
     }
     #[cfg(test)]
     let query_started = phase_start(snapshot.metrics.phases.is_some());
@@ -3772,6 +3903,296 @@ needle",
                 let bp = b.metrics.phases.as_ref().unwrap();
                 println!(
                     "DIRENTRY_PAIR {mode},{trial},{},{},{},{},{},{},{}",
+                    ta.as_secs_f64() * 1000.,
+                    tb.as_secs_f64() * 1000.,
+                    ap.reconcile.as_secs_f64() * 1000.,
+                    bp.reconcile.as_secs_f64() * 1000.,
+                    a.metrics.observed,
+                    a.metrics.read_files,
+                    a.rows.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn observed_bitmap_extent_handles_holes_bounds_and_duplicates() {
+        assert!(ObservedExtent::new(0, 4094).is_none());
+        assert!(ObservedExtent::new(i64::MIN, i64::MAX).is_none());
+        assert!(ObservedExtent::new(0, 1_250_000).is_none());
+        assert!(ObservedExtent::new(20, 10).is_none());
+        for first in [i64::MIN, -3000, 0, i64::MAX - 4096] {
+            let mut extent = ObservedExtent::new(first, first + 4096).unwrap();
+            assert_eq!(extent.words.len(), 65);
+            for i in 0..4097 {
+                if i % 17 != 0 {
+                    assert_eq!(extent.record(first + i), Some(true));
+                    assert_eq!(extent.record(first + i), Some(false));
+                }
+            }
+            assert_eq!(
+                extent.ids(false).collect::<Vec<_>>(),
+                (0..4097)
+                    .filter(|i| i % 17 == 0)
+                    .map(|i| first + i)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(extent.ids(true).count(), extent.seen);
+            if first > i64::MIN {
+                assert_eq!(extent.record(first - 1), None);
+            }
+            if first + 4096 < i64::MAX {
+                assert_eq!(extent.record(first + 4097), None);
+            }
+        }
+    }
+
+    #[test]
+    fn observed_bitmap_matches_full_catalog_across_sparse_and_broad_deletes() {
+        let fixture = Fixture::new("observed-bitmap-membership");
+        let root = fixture.root();
+        for i in 0..4608 {
+            fs::write(
+                root.join(format!("{i:05}.md")),
+                if i % 2 == 0 {
+                    "needle even"
+                } else {
+                    "ordinary odd"
+                },
+            )
+            .unwrap();
+        }
+        let a = fixture.cache().join("a");
+        let b = fixture.cache().join("b");
+        let catalog = |cache: &Path| {
+            let db = Connection::open(cache_path(&root, cache)).unwrap();
+            db.execute(
+                "INSERT INTO document_search(document_search,rank) VALUES('integrity-check',1)",
+                [],
+            )
+            .unwrap();
+            let mut sql = db.prepare("SELECT id,path,stamp,title,body,normalized,modified,nanos FROM documents ORDER BY id").unwrap();
+            sql.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let compare = |query| {
+            let run = |cache: &Path, baseline| {
+                OBSERVED_BITMAP_BASELINE.set(baseline);
+                indexed_with_observed_layout(
+                    &root,
+                    None,
+                    cache,
+                    query,
+                    Arc::new(AtomicBool::new(false)),
+                    OBSERVED_ID_DDL,
+                )
+                .unwrap()
+            };
+            let old = run(&a, true);
+            let new = run(&b, false);
+            assert_eq!(old.rows, new.rows);
+            assert_eq!(old.versions, new.versions);
+            assert_eq!(old.metrics.observed, new.metrics.observed);
+            assert_eq!(old.metrics.reused, new.metrics.reused);
+            assert_eq!(old.metrics.read_files, new.metrics.read_files);
+            assert_eq!(catalog(&a), catalog(&b));
+            new
+        };
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(compare("needle").rows.len(), 2304);
+        let original = catalog(&a);
+        assert_eq!(compare("needle").metrics.read_files, 0);
+        assert_eq!(OBSERVED_BITMAP_DECISION.get(), Some(true));
+        // Keep the endpoints alive so the 256 old holes plus the next
+        // deletion provably cross the reconstruction threshold.
+        let mut matches = 2304;
+        for row in &original[100..356] {
+            fs::remove_file(PathBuf::from(std::ffi::OsString::from_vec(row.1.clone()))).unwrap();
+            matches -= usize::from(row.4.contains("needle"));
+        }
+        fs::write(root.join("replacement.md"), "needle new").unwrap();
+        matches += 1;
+        assert_eq!(compare("needle").rows.len(), matches);
+        assert_eq!(OBSERVED_BITMAP_DECISION.get(), Some(true));
+        let row = &original[356];
+        fs::remove_file(PathBuf::from(std::ffi::OsString::from_vec(row.1.clone()))).unwrap();
+        matches -= usize::from(row.4.contains("needle"));
+        assert_eq!(compare("needle").rows.len(), matches);
+        assert_eq!(OBSERVED_BITMAP_DECISION.get(), Some(false));
+        assert_eq!(compare("needle").metrics.read_files, 0);
+        assert_eq!(compare("").rows.len(), 4352);
+        OBSERVED_BITMAP_BASELINE.set(false);
+    }
+
+    #[test]
+    #[ignore = "matched 100K private seen-ID bookkeeping only"]
+    fn benchmark_observed_bitmap_stage() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA temp_store=FILE; CREATE TABLE documents(id INTEGER PRIMARY KEY); WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<100000) INSERT INTO documents SELECT i FROM ids;").unwrap();
+        let mut ids = (1_i64..=100_000).collect::<Vec<_>>();
+        let mut seed = 0x92345012_u64;
+        for i in (1..ids.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ids.swap(i, seed as usize % (i + 1));
+        }
+        for missing in [0, 16, 256] {
+            let expected = (1..=missing).map(i64::from).collect::<Vec<_>>();
+            let measure = |bitmap| {
+                db.execute_batch("DROP TABLE IF EXISTS observed;").unwrap();
+                let transaction = db.unchecked_transaction().unwrap();
+                let t = Instant::now();
+                transaction.execute_batch(OBSERVED_ID_DDL).unwrap();
+                let result = if bitmap {
+                    let (first,last) = transaction.query_row("SELECT (SELECT min(id) FROM documents),(SELECT max(id) FROM documents)", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+                    let mut extent = ObservedExtent::new(first, last).unwrap();
+                    for id in ids.iter().copied().filter(|id| *id > i64::from(missing)) {
+                        assert_eq!(extent.record(id), Some(true));
+                    }
+                    extent.ids(false).collect::<Vec<_>>()
+                } else {
+                    let mut insert = transaction
+                        .prepare("INSERT INTO observed VALUES(?1)")
+                        .unwrap();
+                    for id in ids.iter().copied().filter(|id| *id > i64::from(missing)) {
+                        insert.execute([id]).unwrap();
+                    }
+                    let mut stmt = transaction.prepare("SELECT id FROM documents WHERE id NOT IN(SELECT id FROM observed) ORDER BY id").unwrap();
+                    stmt.query_map([], |r| r.get::<_, i64>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap()
+                };
+                let elapsed = t.elapsed();
+                transaction.rollback().unwrap();
+                assert_eq!(result, expected);
+                elapsed.as_secs_f64() * 1000.
+            };
+            for control in [true, false] {
+                for trial in 0..12 {
+                    let (a, b) = if trial % 2 == 0 {
+                        (measure(false), measure(!control))
+                    } else {
+                        let b = measure(!control);
+                        (measure(false), b)
+                    };
+                    println!("BITMAP_STAGE {missing},{control},{trial},{a},{b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired actual indexed Notes bitmap comparison"]
+    fn benchmark_observed_bitmap() {
+        let count = 20_000;
+        let fixture = Fixture::new("observed-bitmap-bench");
+        let root = fixture.root();
+        let mut nested = root.clone();
+        for depth in 0..8 {
+            nested.push(format!("long-directory-{depth:02}-0123456789abcdef"));
+        }
+        fs::create_dir_all(&nested).unwrap();
+        let paths: Vec<_> = (0..count)
+            .map(|i| nested.join(format!("{:05}-测试.md", i * 7919 % count)))
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            fs::write(
+                path,
+                format!(
+                    "# Title {i}\n{} body",
+                    if i % 10 == 0 { "needle" } else { "ordinary" }
+                ),
+            )
+            .unwrap();
+        }
+        let a = fixture.cache().join("a");
+        let b = fixture.cache().join("b");
+        let aa = std::env::var_os("JWM_NOTES_BITMAP_AA").is_some();
+        let run = |cache: &Path, baseline| {
+            OBSERVED_BITMAP_BASELINE.set(baseline);
+            let _phases = PhaseGuard::enable();
+            let start = Instant::now();
+            let snapshot = indexed_with_observed_layout(
+                &root,
+                None,
+                cache,
+                "needle",
+                Arc::new(AtomicBool::new(false)),
+                OBSERVED_ID_DDL,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            OBSERVED_BITMAP_BASELINE.set(false);
+            assert!(snapshot.index_error.is_none());
+            (snapshot, elapsed)
+        };
+        let (first, _) = run(&a, true);
+        let (second, _) = run(&b, aa);
+        assert_eq!(first.rows, second.rows);
+        assert_eq!(first.versions, second.versions);
+        for mode in ["warm", "sparse", "broad"] {
+            for trial in 0..6 {
+                if mode == "broad" {
+                    for i in 0..300 {
+                        let index = 1000 + trial * 300 + i;
+                        fs::remove_file(&paths[index]).unwrap();
+                        fs::write(nested.join(format!("broad-{trial}-{i}.md")), "new needle")
+                            .unwrap();
+                    }
+                }
+                if mode == "sparse" {
+                    for i in 0..8 {
+                        let index = trial * 16 + i;
+                        fs::write(
+                            &paths[index],
+                            format!("# Changed {trial}-{i}\nneedle replacement"),
+                        )
+                        .unwrap();
+                        fs::remove_file(&paths[trial * 16 + 8 + i]).unwrap();
+                        fs::write(nested.join(format!("new-{trial}-{i}.md")), "new needle")
+                            .unwrap();
+                    }
+                }
+                let ((a, ta), (b, tb)) = if trial % 2 == 0 {
+                    (run(&a, true), run(&b, aa))
+                } else {
+                    let right = run(&b, aa);
+                    (run(&a, true), right)
+                };
+                assert_eq!(a.rows, b.rows);
+                assert_eq!(a.versions, b.versions);
+                assert_eq!(a.metrics.observed, count);
+                assert_eq!(a.metrics.observed, b.metrics.observed);
+                assert_eq!(a.metrics.reused, b.metrics.reused);
+                assert_eq!(a.metrics.read_files, b.metrics.read_files);
+                assert_eq!(
+                    a.metrics.read_files,
+                    match mode {
+                        "warm" => 0,
+                        "sparse" => 16,
+                        _ => 300,
+                    }
+                );
+                assert!(a.metrics.fts_used && b.metrics.fts_used);
+                let ap = a.metrics.phases.as_ref().unwrap();
+                let bp = b.metrics.phases.as_ref().unwrap();
+                println!(
+                    "BITMAP_PAIR {mode},{trial},{},{},{},{},{},{},{}",
                     ta.as_secs_f64() * 1000.,
                     tb.as_secs_f64() * 1000.,
                     ap.reconcile.as_secs_f64() * 1000.,
