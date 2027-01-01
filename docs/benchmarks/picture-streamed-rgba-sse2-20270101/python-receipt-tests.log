@@ -1,0 +1,25 @@
+test_cache_hit_is_for_displayed_request (__main__.Receipts.test_cache_hit_is_for_displayed_request) ... ok
+test_marker_with_asymmetric_bars (__main__.Receipts.test_marker_with_asymmetric_bars) ... ok
+test_same_size_rewrite_changes_decoded_color (__main__.Receipts.test_same_size_rewrite_changes_decoded_color) ... ok
+test_timeout_preserves_finished_samples (__main__.Receipts.test_timeout_preserves_finished_samples) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.204s
+
+OK
+test_acknowledgment_must_belong_to_the_latest_request (__main__.RegressionOracle.test_acknowledgment_must_belong_to_the_latest_request) ... ok
+test_bound_without_after_paint_is_not_a_pixel_receipt (__main__.RegressionOracle.test_bound_without_after_paint_is_not_a_pixel_receipt) ... ok
+test_close_receipt_distinguishes_completed_work_from_late_binding (__main__.RegressionOracle.test_close_receipt_distinguishes_completed_work_from_late_binding) ... ok
+test_close_requires_latest_generation_after_the_key_witness (__main__.RegressionOracle.test_close_requires_latest_generation_after_the_key_witness) ... ok
+test_error_surface_rejects_even_one_retained_image_probe (__main__.RegressionOracle.test_error_surface_rejects_even_one_retained_image_probe) ... ok
+test_latest_generation_must_not_change_during_pixel_sampling (__main__.RegressionOracle.test_latest_generation_must_not_change_during_pixel_sampling) ... ok
+test_old_frame_cannot_return_after_the_final_image (__main__.RegressionOracle.test_old_frame_cannot_return_after_the_final_image) ... ok
+test_partial_trace_line_is_not_a_completed_receipt (__main__.RegressionOracle.test_partial_trace_line_is_not_a_completed_receipt) ... ok
+test_private_cookie_is_display_specific_and_complete (__main__.RegressionOracle.test_private_cookie_is_display_specific_and_complete) ... ok
+test_remote_or_unproven_loopback_display_is_rejected (__main__.RegressionOracle.test_remote_or_unproven_loopback_display_is_rejected) ... ok
+test_viewport_request_and_old_yellow_cannot_fake_the_unique_final_cyan (__main__.RegressionOracle.test_viewport_request_and_old_yellow_cannot_fake_the_unique_final_cyan) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.003s
+
+OK

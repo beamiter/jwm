@@ -1,0 +1,29 @@
+test_additional_square_streaming_requires_exact_source_and_10x_fit (__main__.PngPaired.test_additional_square_streaming_requires_exact_source_and_10x_fit) ... ok
+test_allocation_receipt_is_scoped_bounded_and_optional (__main__.PngPaired.test_allocation_receipt_is_scoped_bounded_and_optional) ... ok
+test_alpha_receipt_requires_both_pixel_witnesses (__main__.PngPaired.test_alpha_receipt_requires_both_pixel_witnesses) ... ok
+test_fixture_modes_envelope_and_marker (__main__.PngPaired.test_fixture_modes_envelope_and_marker) ... ok
+test_fractional_fixture_and_strict_geometry (__main__.PngPaired.test_fractional_fixture_and_strict_geometry) ... ok
+test_fractional_gray_alpha_receipt_requires_both_witnesses (__main__.PngPaired.test_fractional_gray_alpha_receipt_requires_both_witnesses) ... ok
+test_fractional_gray_fixtures_and_strict_geometry (__main__.PngPaired.test_fractional_gray_fixtures_and_strict_geometry) ... ok
+test_fractional_rgba_fixture_and_strict_geometry (__main__.PngPaired.test_fractional_rgba_fixture_and_strict_geometry) ... ok
+test_fractional_rgba_receipt_requires_both_pixel_witnesses (__main__.PngPaired.test_fractional_rgba_receipt_requires_both_pixel_witnesses) ... ok
+test_fractional_streaming_summary_requires_three_layouts_and_flags (__main__.PngPaired.test_fractional_streaming_summary_requires_three_layouts_and_flags) ... ok
+test_gray_alpha_layout_and_composition (__main__.PngPaired.test_gray_alpha_layout_and_composition) ... ok
+test_initial_decode_not_cache_or_original (__main__.PngPaired.test_initial_decode_not_cache_or_original) ... ok
+test_large_square_streaming_requires_exact_source_and_8x_fit (__main__.PngPaired.test_large_square_streaming_requires_exact_source_and_8x_fit) ... ok
+test_observer_receipt_is_exact_nonnegative_and_scoped (__main__.PngPaired.test_observer_receipt_is_exact_nonnegative_and_scoped) ... ok
+test_paired_admission_summary_requires_candidate_only (__main__.PngPaired.test_paired_admission_summary_requires_candidate_only) ... ok
+test_previous_wide_fixture_can_miss_window_center_with_chrome (__main__.PngPaired.test_previous_wide_fixture_can_miss_window_center_with_chrome) ... ok
+test_receipt_rejects_missing_image_and_trial (__main__.PngPaired.test_receipt_rejects_missing_image_and_trial) ... ok
+test_rgba_layout_and_composition (__main__.PngPaired.test_rgba_layout_and_composition) ... ok
+test_rgba_receipt_requires_both_pixel_witnesses (__main__.PngPaired.test_rgba_receipt_requires_both_pixel_witnesses) ... ok
+test_simd_square_requires_both_streamed_and_exact_fit (__main__.PngPaired.test_simd_square_requires_both_streamed_and_exact_fit) ... ok
+test_square_gray_summary_requires_exact_fivefold_work (__main__.PngPaired.test_square_gray_summary_requires_exact_fivefold_work) ... ok
+test_streaming_requires_cold_candidate_witness (__main__.PngPaired.test_streaming_requires_cold_candidate_witness) ... ok
+test_streaming_summary_requires_all_four_layouts_and_flags (__main__.PngPaired.test_streaming_summary_requires_all_four_layouts_and_flags) ... ok
+test_summary_demands_same_supported_rgb_geometry_and_separate_stages (__main__.PngPaired.test_summary_demands_same_supported_rgb_geometry_and_separate_stages) ... ok
+
+----------------------------------------------------------------------
+Ran 24 tests in 14.101s
+
+OK

@@ -511,6 +511,57 @@ fn try_stream_png_fit(
     }))
 }
 
+// Accumulate four straight RGBA pixels at a time without intermediate
+// rounding. Each product is at most 65025 and the 12×12 output footprint
+// fits in u32; widening is unsigned. The alpha lane multiplies by one.
+#[cfg(target_arch = "x86_64")]
+fn stream_rgba_band<const S: usize>(band: &[u8], width: usize, rgba: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+    let stride = width * S * 4;
+    let span = S * 4;
+    let area = (S * S) as u32;
+    // SAFETY: SSE2 is baseline on x86_64. Each unaligned load is from a
+    // complete 16-byte chunk of a bounded, complete pixel span.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mask = _mm_set_epi16(0, -1, -1, -1, 0, -1, -1, -1);
+        let ones = _mm_set_epi16(1, 0, 0, 0, 1, 0, 0, 0);
+        for x in 0..width {
+            let offset = x * span;
+            let mut sums = zero;
+            for row in band.chunks_exact(stride) {
+                for pixels in row[offset..offset + span].as_chunks::<16>().0 {
+                    let input = _mm_loadu_si128(pixels.as_ptr().cast());
+                    for pair in [
+                        _mm_unpacklo_epi8(input, zero),
+                        _mm_unpackhi_epi8(input, zero),
+                    ] {
+                        let alpha = _mm_shufflehi_epi16::<255>(_mm_shufflelo_epi16::<255>(pair));
+                        let factor = _mm_or_si128(_mm_and_si128(alpha, mask), ones);
+                        let product = _mm_mullo_epi16(pair, factor);
+                        sums = _mm_add_epi32(sums, _mm_unpacklo_epi16(product, zero));
+                        sums = _mm_add_epi32(sums, _mm_unpackhi_epi16(product, zero));
+                    }
+                }
+            }
+            let mut values = [0_u32; 4];
+            _mm_storeu_si128(values.as_mut_ptr().cast(), sums);
+            let a = values[3];
+            rgba.extend_from_slice(&[
+                (values[0] + a / 2).checked_div(a).unwrap_or(0) as u8,
+                (values[1] + a / 2).checked_div(a).unwrap_or(0) as u8,
+                (values[2] + a / 2).checked_div(a).unwrap_or(0) as u8,
+                ((a + area / 2) / area) as u8,
+            ]);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static STREAM_RGBA_SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn stream_bands<const C: usize, const S: usize>(
     reader: &mut png::Reader<Cursor<&[u8]>>,
     width: u32,
@@ -541,6 +592,17 @@ fn stream_bands<const C: usize, const S: usize>(
         }
         timings.decode += start.elapsed();
         let start = Instant::now();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let use_simd = C == 4 && matches!(S, 8 | 12);
+            #[cfg(test)]
+            let use_simd = use_simd && !STREAM_RGBA_SCALAR.get();
+            if use_simd {
+                stream_rgba_band::<S>(&band, width as usize, &mut rgba);
+                timings.resize += start.elapsed();
+                continue;
+            }
+        }
         for x in 0..width as usize {
             let mut rgb = [0_u32; 3];
             let mut alpha = 0_u32;
@@ -2053,6 +2115,162 @@ mod streaming_png_probe {
         enc.write_header().unwrap().write_image_data(&data).unwrap();
         bytes
     }
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_rgba_band_matches_integer_oracle() {
+        fn check<const S: usize>() {
+            let mut state = 0x12345678_u32;
+            for width in [1, 3, 31, 480] {
+                for offset in 0..16 {
+                    for mode in 0..4 {
+                        let len = width * S * S * 4;
+                        let mut data = vec![0; offset + len];
+                        let band = &mut data[offset..];
+                        for pixel in band.as_chunks_mut::<4>().0 {
+                            for channel in pixel.iter_mut() {
+                                state ^= state << 13;
+                                state ^= state >> 17;
+                                state ^= state << 5;
+                                *channel = state as u8;
+                            }
+                            match mode {
+                                0 => pixel[3] = 0,
+                                1 => pixel[3] = 255,
+                                2 => *pixel = [255; 4],
+                                _ => {}
+                            }
+                        }
+                        let mut expected = Vec::new();
+                        for x in 0..width {
+                            let mut sums = [0_u64; 4];
+                            for row in band.chunks_exact(width * S * 4) {
+                                for p in row[x * S * 4..(x + 1) * S * 4].as_chunks::<4>().0 {
+                                    let a = u64::from(p[3]);
+                                    for c in 0..3 {
+                                        sums[c] += u64::from(p[c]) * a;
+                                    }
+                                    sums[3] += a;
+                                }
+                            }
+                            let a = sums[3];
+                            for v in &sums[..3] {
+                                expected.push((v + a / 2).checked_div(a).unwrap_or(0) as u8);
+                            }
+                            let area = (S * S) as u64;
+                            expected.push(((a + area / 2) / area) as u8);
+                        }
+                        let mut actual = Vec::new();
+                        stream_rgba_band::<S>(band, width, &mut actual);
+                        assert_eq!(expected, actual);
+                    }
+                }
+            }
+        }
+        check::<8>();
+        check::<12>();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_stream_rgba_matches_scalar_and_cancellation() {
+        for scale in [8, 12] {
+            let bytes = fixture(scale * 31, scale * 17, png::ColorType::Rgba);
+            let size = PreviewSize::Fit {
+                width: 31,
+                height: 17,
+            };
+            for stop in [0, 1, 9, scale * 17, u32::MAX] {
+                let run = |scalar| {
+                    STREAM_RGBA_SCALAR.set(scalar);
+                    let calls = std::cell::Cell::new(0_u32);
+                    let result = decode_preview_image(&bytes, PreviewFormat::Png, size, &|| {
+                        let n = calls.get();
+                        calls.set(n + 1);
+                        n >= stop
+                    });
+                    (result.map(|v| v.image), calls.get())
+                };
+                let a = run(true);
+                let b = run(false);
+                assert_eq!(a.0.as_ref().ok(), b.0.as_ref().ok());
+                assert_eq!(
+                    a.0.as_ref().err().map(ToString::to_string),
+                    b.0.as_ref().err().map(ToString::to_string)
+                );
+                assert_eq!(a.1, b.1);
+            }
+        }
+        STREAM_RGBA_SCALAR.set(false);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_stream_rgba_preserves_viewer_thumbnail_pixels() {
+        for (scale, edge) in [(8, 480), (12, 192)] {
+            let bytes = fixture(edge * scale, edge * scale / 16 * 9, png::ColorType::Rgba);
+            let run = |scalar| {
+                STREAM_RGBA_SCALAR.set(scalar);
+                decode_viewer_thumbnail(&bytes, PreviewFormat::Png, edge, &|| false).unwrap()
+            };
+            let a = run(true);
+            let b = run(false);
+            assert_eq!(a, b);
+            let reference = fit_viewer_samples(
+                decode_viewer_samples(&bytes, PreviewFormat::Png, &|| false).unwrap(),
+                PreviewSize::Fit {
+                    width: edge,
+                    height: edge,
+                },
+                &|| false,
+            )
+            .unwrap()
+            .image;
+            assert_eq!(b, reference);
+        }
+        STREAM_RGBA_SCALAR.set(false);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "matched scalar/SSE2 streamed PNG benchmark"]
+    fn compare_simd_stream_rgba() {
+        for scale in [8, 12] {
+            let bytes = fixture(3840, 2160, png::ColorType::Rgba);
+            let size = PreviewSize::Fit {
+                width: 3840 / scale,
+                height: 2160 / scale,
+            };
+            for control in [true, false] {
+                for trial in 0..12 {
+                    let run = |scalar| {
+                        STREAM_RGBA_SCALAR.set(scalar || control);
+                        let t = Instant::now();
+                        let v = decode_preview_image(&bytes, PreviewFormat::Png, size, &|| false)
+                            .unwrap();
+                        assert!(v.timings.streamed);
+                        (
+                            v.image,
+                            t.elapsed().as_secs_f64() * 1000.,
+                            v.timings.resize.as_secs_f64() * 1000.,
+                        )
+                    };
+                    let (a, b) = if trial % 2 == 0 {
+                        (run(true), run(false))
+                    } else {
+                        let b = run(false);
+                        (run(true), b)
+                    };
+                    assert_eq!(a.0, b.0);
+                    println!(
+                        "SIMD_STREAM,{scale},{control},{trial},{:.6},{:.6},{:.6},{:.6}",
+                        a.1, b.1, a.2, b.2
+                    );
+                }
+            }
+        }
+        STREAM_RGBA_SCALAR.set(false);
+    }
+
     #[test]
     fn exact_stream_square_all_channels() {
         for color in [

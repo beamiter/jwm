@@ -1,0 +1,82 @@
+   Compiling jwm_content_image v0.1.0 (/tmp/jwm-stream-src/crates/jwm_content_image)
+    Finished `release` profile [optimized] target(s) in 8.66s
+     Running unittests src/lib.rs (/tmp/jwm-stream-target/release/build/jwm_content_image/b30ee339785b6e0f/out/jwm_content_image-b30ee339785b6e0f)
+
+running 72 tests
+test fit::tests::compare_fractional_gray_fit_paths ... ignored, paired real PNG weighted gray/gray-alpha Fit, not display latency
+test fit::tests::compare_fractional_rgb_fit_paths ... ignored, paired normalized RGB fractional Fit and actual PNG decode; not GUI latency
+test fit::tests::compare_fractional_rgba_fit_paths ... ignored, paired fractional RGBA real PNG decode and Fit; not display latency
+test fit::tests::compare_integer_fit_paths ... ignored, paired CPU resampling measurement; not display latency
+test fit::tests::compare_packed_gray_alpha_fit_paths ... ignored, paired normalized gray-alpha expansion and Fit; not GUI latency
+test fit::tests::compare_png_preview_entry_point ... ignored, paired real PNG decode and fit, not display latency
+test fit::tests::compare_square_gray_fit_paths ... ignored, paired real PNG fixed square gray/gray-alpha Fit, not display latency
+test fit::tests::compare_square_rgb_fit_paths ... ignored, paired packed RGB decode and Fit; not display latency
+test fit::tests::area_filter_keeps_hidden_color_out_of_transparent_edges ... ok
+test fit::tests::compare_square_rgba_fit_paths ... ignored, paired real RGBA PNG Fit timing, not display latency
+test fit::tests::packed_gray_alpha_matches_rounding_hidden_luma_and_tall_cancellation ... ok
+test fit::tests::opaque_filter_matches_alpha_reference_for_odd_edges_and_thin_images ... ok
+test fit::tests::integer_reduction_preserves_weighted_pixels_and_cancellation ... ok
+test fit::tests::fractional_gray_png_matches_both_consumers_with_trns_and_icc ... ok
+test fit::tests::fractional_gray_edge_split_matches_generic_pixels_and_cancellation ... ok
+test fit::tests::square_rgb_preserves_reference_pixels_and_cancellation ... ok
+test fit::tests::square_gray_preserves_integral_rounding_and_cancel ... ok
+test icc::tests::gray_profile_expands_without_altering_opacity_and_invalid_metadata_keeps_samples ... ok
+test icc::tests::jpeg_embedded_split_profile_affects_original_and_low_resolution_thumbnail ... ok
+test fit::tests::square_rgba_preserves_exact_premultiplication_and_cancel ... ok
+test fit::tests::rgba_png_icc_and_alpha_remain_exact_through_both_consumers ... ok
+test fit::tests::fractional_rgb_preview_and_viewer_preserve_profile_and_transparency ... ok
+test icc::tests::profiled_png_matches_srgb_curve_and_preserves_straight_alpha_in_both_paths ... ok
+test orientation_performance::compare_dimension_preserving_orientation ... ignored, matched full raster dimension-preserving orientation benchmark
+test orientation_performance::compare_orientation_performance ... ignored, paired large-raster orientation benchmark
+test fit::tests::square_fit_matches_expanded_reference_after_png_color_and_alpha_normalization ... ok
+test fit::tests::square_gray_png_matches_both_consumers_with_trns_and_icc ... ok
+test region_credit::tests::batch_rejects_over_cap_without_partial_admission ... ok
+test region_credit::tests::checked_sums_and_existing_reservations_cannot_wrap ... ok
+test orientation_performance::jpeg_exif_same_size_originals_match_both_consumers ... ok
+test orientation_performance::orientation_tiles_match_reference_and_cancel_without_publication ... ok
+test streaming_png_probe::adam7_keeps_full_path_and_sixteen_bit_normalization_is_exact ... ok
+test icc::tests::profiled_gray_growth_and_reverse_rows_are_cancellable ... ok
+test streaming_png_probe::compare_additional_square_streaming ... ignored, paired additional exact-square PNG reductions
+test streaming_png_probe::compare_fractional_streaming ... ignored, paired fractional large fixture benchmark
+test streaming_png_probe::compare_large_square_streaming ... ignored, paired large exact-square PNG reductions
+test streaming_png_probe::compare_simd_stream_rgba ... ignored, matched scalar/SSE2 streamed PNG benchmark
+test streaming_png_probe::compare_square_twenty ... ignored, paired 4K exact 20x gallery and preview decodes
+test streaming_png_probe::compare_streaming ... ignored, paired large fixture benchmark
+test streaming_png_probe::compare_viewer_square_thumbnail ... ignored, paired actual Picture gallery thumbnail decoding
+test region_credit::tests::output_can_outlive_worker_without_reacquiring_bytes ... ok
+test streaming_png_probe::additional_square_stream_keeps_cancellation_and_fallback_bounds ... ok
+test streaming_png_probe::fractional_stream_validates_trailer_and_cancellation ... ok
+test streaming_png_probe::isolated_large_square_memory ... ignored, isolated large-square peak RSS probe
+test streaming_png_probe::isolated_memory ... ignored, isolated peak RSS probe
+test region_credit::tests::concurrent_workers_cannot_admit_more_than_the_shared_cap ... ok
+test streaming_png_probe::fractional_stream_matches_full_all_channels ... ok
+test streaming_png_probe::simd_stream_rgba_matches_scalar_and_cancellation ... ok
+test orientation_performance::dimension_preserving_orientation_reuses_pixels_and_polls_every_row ... ok
+test streaming_png_probe::square_twenty_admission_keeps_the_previous_band_budget ... ok
+test icc::tests::profiled_gray_expansion_preserves_all_rows_and_alpha ... ok
+test streaming_png_probe::streaming_fallbacks_and_cancel_do_not_change_results ... ok
+test tests::compare_packed_rgba_expansion ... ignored, release-only paired timing
+test tests::fit_handles_transparency_no_upscale_and_zero_viewports ... ok
+test tests::jpeg_exif_orientation_transforms_each_non_square_axis_and_mirror ... ok
+test tests::jpeg_fit_preserves_oriented_quadrants_and_original_dimensions ... ok
+test tests::jpeg_quick_preview_decodes_progressive_gray_and_honors_orientation ... ok
+test fit::tests::fractional_rgb_preserves_weighted_edges_and_cancel_counts ... ok
+test tests::packed_png_fit_preserves_palette_and_transparency_expansion ... ok
+test tests::packed_rgba_expansion_preserves_bytes_and_row_cancellation ... ok
+test tests::png_preview_rejects_bad_animation_oversize_and_cancelled_input ... ok
+test tests::static_png_returns_exact_straight_alpha_pixels ... ok
+test tests::unusual_jpeg_colour_fallback_keeps_reference_alpha_filtering ... ok
+test fit::tests::packed_samples_match_expanded_rgba_for_integer_and_fractional_sizes ... ok
+test tests::viewer_original_matches_shared_preview_and_leaves_extended_formats_to_its_fallback ... ok
+test streaming_png_probe::simd_rgba_band_matches_integer_oracle ... ok
+test tests::large_packed_rgba_expansion_matches_forward_and_cancels ... ok
+test streaming_png_probe::viewer_square_thumbnail_preserves_viewer_admission_and_fallbacks ... ok
+test fit::tests::fractional_rgba_preserves_premultiplied_edges_and_cancel_counts ... ok
+test streaming_png_probe::simd_stream_rgba_preserves_viewer_thumbnail_pixels ... ok
+test streaming_png_probe::large_exact_viewer_gallery_matches_original_all_channels ... ok
+test streaming_png_probe::exact_stream_square_all_channels ... ok
+
+test result: ok. 51 passed; 0 failed; 21 ignored; 0 measured; 0 filtered out; finished in 1.28s
+
+    Checking jwm_content_image v0.1.0 (/tmp/jwm-stream-src/crates/jwm_content_image)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.76s
