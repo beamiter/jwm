@@ -6,6 +6,7 @@ pub(super) mod menu;
 mod mirror;
 mod proposals;
 mod reconnect;
+mod replay;
 mod review;
 mod search;
 use super::cli::Endpoint;
@@ -231,6 +232,7 @@ struct View {
     details: bool,
     detail_top: usize,
     review: Option<Review>,
+    replay: replay::Replay,
     left: usize,
     quit: bool,
     paused: bool,
@@ -249,7 +251,20 @@ impl View {
     }
 
     fn overlay(&self) -> bool {
-        self.info.is_some() || self.search.is_some() || self.panel.is_some() || self.frozen()
+        self.info.is_some()
+            || self.search.is_some()
+            || self.panel.is_some()
+            || self.frozen()
+            || self.replay.active()
+    }
+
+    fn close_overlays(&mut self) {
+        self.info = None;
+        self.search = None;
+        self.panel = None;
+        self.review = None;
+        self.replay.close();
+        self.left = 0;
     }
 
     // Local inspection can only return to an unarmed board. Publishing or
@@ -258,10 +273,7 @@ impl View {
         if self.screen == Screen::Mirror {
             self.toggle_mirror();
         }
-        self.search = None;
-        self.panel = None;
-        self.review = None;
-        self.left = 0;
+        self.close_overlays();
         self.mode = Mode::Proposal;
         self.selected = selected;
         self.details = details;
@@ -497,13 +509,15 @@ impl View {
 
 // Include the prompt in a mostly empty PTY even if the guest window is
 // shorter. If a full-screen editor has text below its cursor, follow it.
-fn live_end(rows: &[Vec<Run>], height: usize) -> usize {
+fn live_end(rows: &[impl AsRef<[Run]>], height: usize) -> usize {
     let cursor = rows
         .iter()
-        .position(|row| row.iter().any(|r| r.3 & 16 != 0));
-    let used = rows
-        .iter()
-        .rposition(|row| row.iter().any(|r| !r.0.trim().is_empty() || r.3 & 16 != 0));
+        .position(|row| row.as_ref().iter().any(|r| r.3 & 16 != 0));
+    let used = rows.iter().rposition(|row| {
+        row.as_ref()
+            .iter()
+            .any(|r| !r.0.trim().is_empty() || r.3 & 16 != 0)
+    });
     let end = height.max(used.map_or(0, |i| i + 1)).min(rows.len());
     cursor.map_or(end, |i| end.min(i + height))
 }
@@ -737,7 +751,14 @@ impl View {
         lines
     }
 
-    fn perform(&mut self, client: &mut Client, action: Request, step: usize) -> RemoteResult<()> {
+    fn perform(
+        &mut self,
+        client: &mut Client,
+        poller: &mut super::stream::Poller,
+        state: &mut State,
+        action: Request,
+        step: usize,
+    ) -> RemoteResult<()> {
         let history = matches!(action, Request::History { .. });
         let writing = matches!(action, Request::Write { .. });
         let (clear, notice) = match action {
@@ -766,7 +787,7 @@ impl View {
             };
         }
         self.mode = Mode::Proposal;
-        match client.exchange(action)? {
+        match poller.act(client, state, action)? {
             Response::History(page) if history => {
                 self.review
                     .as_mut()
@@ -835,6 +856,8 @@ pub(super) fn run(
         let Some(endpoint) = &endpoint else {
             return Err("session disconnected".into());
         };
+        // Drop local copies of the old session before waiting for a rejoin.
+        view.reconnected(uncertain);
         let Some((new_client, fresh)) =
             reconnect::recover(endpoint, &state, &tty, &stopped, uncertain)?
         else {
@@ -842,7 +865,6 @@ pub(super) fn run(
         };
         client = new_client;
         state = fresh;
-        view.reconnected(uncertain);
     }
 }
 
@@ -871,12 +893,20 @@ fn connected(
             return Duration::from_millis(220);
         }
         Duration::from_millis(match view.screen {
-            Screen::Mirror if local && active.elapsed() < Duration::from_secs(2) => 25,
+            Screen::Mirror if active.elapsed() < Duration::from_secs(2) => {
+                if local {
+                    25
+                } else {
+                    35
+                }
+            }
             Screen::Mirror => 85,
             _ => 220,
         })
     };
     let mut active = Instant::now();
+    view.replay
+        .observe(state.frame.as_ref().unwrap(), None, active);
     let mut poller = super::stream::Poller::default();
     let mut poll_at = active + interval(view, active);
     let mut pending = false;
@@ -897,11 +927,7 @@ fn connected(
                 if blocked || since.elapsed() >= STALLED {
                     keyboard = Keyboard::default();
                     tty.discard_input()?;
-                    view.info = None;
-                    view.search = None;
-                    view.panel = None;
-                    view.review = None;
-                    view.left = 0;
+                    view.close_overlays();
                     view.paused = true;
                     if view.notice == WAITING || view.notice.is_empty() {
                         view.notice = "画面已恢复 · ^G 继续 · 暂停期间输入已丢弃".into();
@@ -952,7 +978,7 @@ fn connected(
                             .review
                             .as_mut()
                             .is_some_and(|r| !std::mem::replace(&mut r.new_output, true));
-                    if view.search.is_none() {
+                    if view.search.is_none() && !view.replay.active() {
                         if view.frozen() {
                             redraw |= first_output;
                         } else {
@@ -980,11 +1006,7 @@ fn connected(
                         if next.writable {
                             // Make the explicit resume prompt visible even
                             // if a local overlay was active at the time.
-                            view.info = None;
-                            view.panel = None;
-                            view.search = None;
-                            view.review = None;
-                            view.left = 0;
+                            view.close_overlays();
                             redraw = true;
                             view.paused = true;
                             view.mode = Mode::Proposal;
@@ -1030,7 +1052,14 @@ fn connected(
                 Response::Error { .. } => return Ok(Exit::Closed),
                 _ => return Err("unexpected session response".into()),
             }
-            poll_at = Instant::now() + interval(view, active);
+            let now = Instant::now();
+            if view
+                .replay
+                .observe(state.frame.as_ref().unwrap(), poller.mapping.as_ref(), now)
+            {
+                redraw |= view.search.is_none();
+            }
+            poll_at = now + interval(view, active);
         }
         let size = ui::size();
         if redraw || size != last_size {
@@ -1068,6 +1097,8 @@ fn connected(
                 lines
             } else if let Some(search) = &view.search {
                 search.lines(size)
+            } else if view.replay.active() {
+                view.replay.lines(size)
             } else if view.info.is_some() {
                 view.info_lines(state, size)
             } else if let Some(panel) = &mut view.panel {
@@ -1197,7 +1228,9 @@ fn connected(
                     }
                     _ => {
                         if let Some(action) = search.key(event) {
-                            if let Err(error) = view.perform(&mut client, action, step) {
+                            if let Err(error) =
+                                view.perform(&mut client, &mut poller, state, action, step)
+                            {
                                 if mirror {
                                     return Ok(Exit::Disconnected { uncertain: false });
                                 }
@@ -1208,6 +1241,16 @@ fn connected(
                             break;
                         }
                     }
+                }
+                continue;
+            }
+            if view.replay.active() {
+                view.replay_key(state, event, size);
+                if !view.replay.active() || view.quit {
+                    keyboard = Keyboard::default();
+                    tty.discard_input()?;
+                    poll_at = Instant::now();
+                    break;
                 }
                 continue;
             }
@@ -1232,7 +1275,8 @@ fn connected(
                     _ => continue,
                 };
                 if let Some(action) = view.review_key(state.frame.as_ref().unwrap(), key, step) {
-                    if let Err(error) = view.perform(&mut client, action, step) {
+                    if let Err(error) = view.perform(&mut client, &mut poller, state, action, step)
+                    {
                         if mirror {
                             return Ok(Exit::Disconnected { uncertain: false });
                         }
@@ -1250,13 +1294,21 @@ fn connected(
                 }
                 continue;
             }
-            if let Event::Control(key @ ('o' | 'b' | 'p')) = event
+            if let Event::Control(key @ ('o' | 'b' | 'p' | 'n')) = event
                 && !view.paused
             {
                 view.disarm();
                 match key {
                     'o' => view.info = Some(0),
                     'p' => view.panel = Some(proposals::Panel::new(state, view.selected)),
+                    'n' => {
+                        // End always lands on a live, unarmed screen, even
+                        // when entering from a scrolled proposal board.
+                        view.close_overlays();
+                        view.details = false;
+                        view.replay
+                            .open(state.frame.as_ref().unwrap(), Instant::now());
+                    }
                     _ => view.freeze(state.frame.as_ref().unwrap()),
                 }
                 poll_at = Instant::now();
@@ -1317,7 +1369,7 @@ fn connected(
                     expected = Some(state.turn + 1);
                 }
                 let writing = matches!(action, Request::Write { .. });
-                if let Err(error) = view.perform(&mut client, action, step) {
+                if let Err(error) = view.perform(&mut client, &mut poller, state, action, step) {
                     if mirror {
                         return Ok(Exit::Disconnected { uncertain: true });
                     }
@@ -1346,6 +1398,21 @@ fn connected(
 mod tests {
     use super::super::Proposal;
     use super::*;
+
+    pub(super) fn cells(line: &str) -> usize {
+        let mut visible = String::new();
+        let mut escape = false;
+        for ch in line.chars() {
+            if ch == '\x1b' {
+                escape = true;
+            } else if escape {
+                escape = ch != 'm';
+            } else {
+                visible.push(ch);
+            }
+        }
+        visible.width()
+    }
 
     pub(super) fn state(role: Role) -> State {
         let mut rows = vec![vec![]; 29];

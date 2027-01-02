@@ -69,6 +69,24 @@ struct Catalog {
     has_activity: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_controls: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_admission: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionInfo {
+    member: u64,
+    name: String,
+    role: Role,
+    focused: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Admission {
+    sealed: bool,
+    connections: Vec<ConnectionInfo>,
 }
 
 /// Local owner metadata only. Never copy a grid, proposal body or credentials
@@ -85,6 +103,8 @@ struct Activity {
     // use a strict Activity schema, including while input is paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<Admission>,
 }
 
 impl Activity {
@@ -93,6 +113,20 @@ impl Activity {
             && self.members.len() <= MAX_PEOPLE
             && self.members.iter().all(|n| label(n, 48))
             && self.focus.as_ref().is_none_or(|f| self.members.contains(f))
+            && self.admission.as_ref().is_none_or(|a| {
+                let mut last = 0;
+                let mut focus = None;
+                a.connections.len() == self.members.len()
+                    && a.connections.iter().zip(&self.members).all(|(c, name)| {
+                        let in_order = c.member > last;
+                        last = c.member;
+                        in_order
+                            && c.name == *name
+                            && (!c.focused
+                                || (c.role == Role::Edit && focus.replace(&c.name).is_none()))
+                    })
+                    && focus == self.focus.as_ref()
+            })
             && self.proposal_count <= MAX_PROPOSALS
             && self.remaining_seconds.is_none_or(|n| n <= 86400)
     }
@@ -175,6 +209,9 @@ impl State {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
     Inspect,
+    Members,
+    Seal { sealed: bool },
+    Remove { member: u64 },
     Pause,
     Resume,
     Extend { minutes: u64 },
@@ -232,6 +269,15 @@ enum Request {
     },
     Focus {
         acquire: bool,
+    },
+    // Only after the v2 poll probe. The same write gate is used for
+    // both requests. A combined receipt may include the new projection.
+    WriteSync {
+        base: String,
+        input: wire::Input,
+        turn: u64,
+        generation: u32,
+        alternate: bool,
     },
     Write {
         input: wire::Input,
@@ -303,9 +349,10 @@ impl Client {
     }
 
     fn exchange(&mut self, request: Request) -> RemoteResult<Response> {
+        let sync = matches!(request, Request::WriteSync { .. });
         let incremental =
-            matches!(&request, Request::Poll { known } if stream::negotiated(known, self));
-        let writing = matches!(request, Request::Write { .. });
+            sync || matches!(&request, Request::Poll { known } if stream::negotiated(known, self));
+        let writing = sync || matches!(request, Request::Write { .. });
         let result = match self {
             Client::Local(stream) => wire::send(stream, &request, wire::MAX_REQUEST)
                 .and_then(|_| wire::receive(stream, wire::MAX_REPLY))

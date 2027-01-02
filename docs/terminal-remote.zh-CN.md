@@ -12,7 +12,7 @@
 
 > **允许输入相当于允许手机用该终端的账户执行命令。** 先选需要共享的应用。默认只读。不要共享正在处理重要凭据的会话。启动共享的控制台也可能在共享范围内，建议从范围外的控制台启动，或使用下面的图形配对窗口。
 
-需要让其他终端或多个 agent 同时参与一个标签时，右键源标签选 **Share / Manage Session…**，在另一端的标签菜单选 **Mirror Shared Session**。也可在另一个终端运行 `jterm-phone session`。参见[五终端镜像与提案](terminal-session.zh-CN.md)。手机原有的配对和权限独立保留。
+需要让其他终端或多个 agent 同时参与一个标签时，右键源标签选 **Share to Pool / Manage…**，在另一端的标签菜单选 **Probe Session Pool…**。也可在另一个终端运行 `jterm-phone session`。参见[五终端镜像与提案](terminal-session.zh-CN.md)。手机原有的配对和权限独立保留。
 
 ## 一次配对，以后从手机打开
 

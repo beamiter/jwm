@@ -5,33 +5,45 @@ use std::cmp::Ordering;
 
 const LOCAL: &str = "jterm-sync-v1:";
 const GUEST: &str = "invite-sync-v1:";
+// A v2 probe still uses an ordinary, side-effect-free Poll. Only a
+// matching Update proves both the invitation host and broker support a
+// combined input receipt. A cache miss is retried as v1 on the next poll.
+const LOCAL_SYNC: &str = "jterm-sync-v2:";
+const GUEST_SYNC: &str = "invite-sync-v2:";
 const FRESH: u8 = u8::MAX;
 const _: () = assert!(wire::MAX_ROWS <= FRESH as usize);
 
+pub(super) fn valid_revision(rev: &str) -> bool {
+    rev.len() == 16 && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn revision<'a>(known: &'a str, prefix: &str) -> Option<&'a str> {
-    known
-        .strip_prefix(prefix)
-        .filter(|rev| rev.len() == 16 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+    known.strip_prefix(prefix).filter(|rev| valid_revision(rev))
 }
 
 pub(super) fn local_base(known: &str) -> Option<&str> {
-    revision(known, LOCAL)
+    revision(known, LOCAL).or_else(|| revision(known, LOCAL_SYNC))
+}
+
+pub(super) fn sync_probe(known: &str) -> bool {
+    revision(known, LOCAL_SYNC).is_some()
 }
 
 pub(super) fn negotiated(known: &str, client: &Client) -> bool {
-    revision(
-        known,
-        match client {
-            Client::Local(_) => LOCAL,
-            Client::Guest(_) => GUEST,
-        },
-    )
-    .is_some()
+    match client {
+        Client::Local(_) => local_base(known).is_some(),
+        Client::Guest(_) => revision(known, GUEST)
+            .or_else(|| revision(known, GUEST_SYNC))
+            .is_some(),
+    }
 }
 
 // An older host passes the guest marker through verbatim. Even a new broker
 // then returns an ordinary State, which the older host knows how to decode.
 pub(super) fn forwarded(known: String) -> String {
+    if let Some(rev) = revision(&known, GUEST_SYNC) {
+        return format!("{LOCAL_SYNC}{rev}");
+    }
     match revision(&known, GUEST) {
         Some(rev) => format!("{LOCAL}{rev}"),
         None => known,
@@ -49,6 +61,10 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub(super) fn matches(&self, revision: &str) -> bool {
+        self.revision == revision
+    }
+
     pub(super) fn new(frame: &wire::Frame) -> Self {
         let mut scratch = Vec::new();
         let mut rows = Vec::with_capacity(frame.rows.len());
@@ -244,14 +260,78 @@ impl Mapping {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Protocol {
+    #[default]
+    Probe,
+    Combined,
+    Incremental,
+    Full,
+}
+
 #[derive(Default)]
 pub(super) struct Poller {
-    legacy: bool,
+    protocol: Protocol,
+    pending: Option<(State, Mapping)>,
     spare_rows: Vec<Vec<wire::Run>>,
     pub mapping: Option<Mapping>,
 }
 
 impl Poller {
+    // The viewer and the agent always call poll immediately after an
+    // action. Feed a combined receipt through the same reconstruction,
+    // validation and input barriers as a separate poll.
+    pub(super) fn act(
+        &mut self,
+        client: &mut Client,
+        state: &mut State,
+        action: Request,
+    ) -> RemoteResult<Response> {
+        if self.pending.is_some() {
+            return Err("unconsumed session update".into());
+        }
+        let Request::Write {
+            input,
+            turn,
+            generation,
+            alternate,
+        } = action
+        else {
+            return client.exchange(action);
+        };
+        if self.protocol != Protocol::Combined {
+            return client.exchange(Request::Write {
+                input,
+                turn,
+                generation,
+                alternate,
+            });
+        }
+        let base = &state
+            .frame
+            .as_ref()
+            .ok_or("missing session frame")?
+            .revision;
+        match client.exchange(Request::WriteSync {
+            base: base.clone(),
+            input,
+            turn,
+            generation,
+            alternate,
+        })? {
+            Response::Update(update) => {
+                if update.turn <= turn {
+                    return Err("input receipt does not match the live pane".into());
+                }
+                // Do not acknowledge a malformed delta. The agent must stop
+                // its queue and the viewer must keep its draft on uncertainty.
+                self.pending = Some(update.restore(state, &mut self.spare_rows)?);
+                Ok(Response::Ok)
+            }
+            other => Ok(other),
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         client: &mut Client,
@@ -262,15 +342,30 @@ impl Poller {
             .as_ref()
             .ok_or("missing session frame")?
             .revision;
-        let known = match client {
-            _ if self.legacy => rev.clone(),
-            Client::Local(_) => format!("{LOCAL}{rev}"),
-            Client::Guest(_) => format!("{GUEST}{rev}"),
-        };
+        let probe = state.role == Role::Edit && self.protocol == Protocol::Probe;
         self.mapping = None;
-        match client.exchange(Request::Poll { known })? {
-            Response::Update(update) if !self.legacy => {
+        if let Some((next, mapping)) = self.pending.take() {
+            self.mapping = Some(mapping);
+            return Ok(Response::State(next));
+        }
+        let prefix = match client {
+            _ if self.protocol == Protocol::Full => "",
+            Client::Local(_) if probe => LOCAL_SYNC,
+            Client::Guest(_) if probe => GUEST_SYNC,
+            Client::Local(_) => LOCAL,
+            Client::Guest(_) => GUEST,
+        };
+        let known = format!("{prefix}{rev}");
+        let reply = client.exchange(Request::Poll { known })?;
+        if self.protocol == Protocol::Probe && !matches!(reply, Response::Busy) {
+            self.protocol = Protocol::Incremental;
+        }
+        match reply {
+            Response::Update(update) if self.protocol != Protocol::Full => {
                 let (next, mapping) = update.restore(state, &mut self.spare_rows)?;
+                if probe {
+                    self.protocol = Protocol::Combined;
+                }
                 self.mapping = Some(mapping);
                 Ok(Response::State(next))
             }
@@ -279,7 +374,7 @@ impl Poller {
             Response::State(mut next) => {
                 // A capability probe alone must not emit a duplicate watch
                 // event or hide a permission change on a static screen.
-                if !self.legacy
+                if self.protocol != Protocol::Full
                     && let (Some(a), Some(b)) = (&state.frame, &next.frame)
                     && a.revision == b.revision
                     && a.generation == b.generation
@@ -288,7 +383,9 @@ impl Poller {
                 {
                     next.frame = None;
                 }
-                self.legacy = true;
+                if !probe {
+                    self.protocol = Protocol::Full;
+                }
                 Ok(Response::State(next))
             }
             other => Ok(other),
@@ -517,6 +614,134 @@ mod tests {
             assert_eq!(forwarded(known.to_owned()), known);
             assert_eq!(local_base(known), None);
         }
+    }
+
+    #[test]
+    fn v2_is_opt_in_and_receipt_replaces_exactly_one_poll() {
+        let mut current = state();
+        current.role = Role::Edit;
+        current.frame.as_mut().unwrap().writable = true;
+        let (reader, mut broker) = UnixStream::pair().unwrap();
+        let mut client = Client::Local(reader);
+        let mut poller = Poller::default();
+        let write = || Request::Write {
+            input: wire::Input::Key {
+                key: wire::Key::Enter,
+            },
+            turn: 8,
+            generation: 1,
+            alternate: false,
+        };
+        let request =
+            |socket: &mut UnixStream| wire::receive::<Request>(socket, wire::MAX_REQUEST).unwrap();
+        let reply = |socket: &mut UnixStream, message: Response| {
+            wire::send(socket, &message, wire::MAX_REPLY).unwrap()
+        };
+        // No speculative upgrade on the first input.
+        reply(&mut broker, Response::error("refused"));
+        assert!(matches!(
+            poller.act(&mut client, &mut current, write()).unwrap(),
+            Response::Error { .. }
+        ));
+        assert!(matches!(request(&mut broker), Request::Write { .. }));
+        let probe = patch(&current, current.frame.clone().unwrap());
+        reply(&mut broker, Response::Update(probe));
+        let Response::State(mut next) = poller.poll(&mut client, &mut current).unwrap() else {
+            panic!()
+        };
+        assert!(matches!(request(&mut broker), Request::Poll { known } if sync_probe(&known)));
+        let mut echo = patch(&next, next.frame.clone().unwrap());
+        echo.turn = 9;
+        reply(&mut broker, Response::Update(echo));
+        assert!(matches!(
+            poller.act(&mut client, &mut next, write()).unwrap(),
+            Response::Ok
+        ));
+        assert!(matches!(
+            request(&mut broker),
+            Request::WriteSync { turn: 8, .. }
+        ));
+        assert!(poller.act(&mut client, &mut next, write()).is_err());
+        let Response::State(mut changed) = poller.poll(&mut client, &mut next).unwrap() else {
+            panic!()
+        };
+        assert_eq!(changed.turn, 9);
+        assert!(changed.frame.is_some());
+        // A subsequent read is an independent v1 poll. The receipt cannot
+        // ever authorize a second action or stand in for another poll.
+        reply(&mut broker, Response::Unchanged);
+        assert!(matches!(
+            poller.poll(&mut client, &mut changed).unwrap(),
+            Response::Unchanged
+        ));
+        assert!(
+            matches!(request(&mut broker), Request::Poll { known } if known.starts_with(LOCAL))
+        );
+        broker.set_nonblocking(true).unwrap();
+        assert_eq!(
+            std::io::Read::read(&mut broker, &mut [0])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn malformed_combined_reply_never_acknowledges_input() {
+        let mut current = state();
+        current.role = Role::Edit;
+        current.frame.as_mut().unwrap().writable = true;
+        let mut invalid = patch(&current, current.frame.clone().unwrap());
+        invalid.turn += 1;
+        invalid.frame = None;
+        invalid.slots = vec![0];
+        let (reader, mut broker) = UnixStream::pair().unwrap();
+        wire::send(&mut broker, &Response::Update(invalid), wire::MAX_REPLY).unwrap();
+        let mut poller = Poller {
+            protocol: Protocol::Combined,
+            ..Poller::default()
+        };
+        let write = Request::Write {
+            input: wire::Input::Key {
+                key: wire::Key::Enter,
+            },
+            turn: current.turn,
+            generation: 1,
+            alternate: false,
+        };
+        assert!(
+            poller
+                .act(&mut Client::Local(reader), &mut current, write)
+                .is_err()
+        );
+        assert!(poller.pending.is_none());
+    }
+
+    #[test]
+    fn v2_miss_preserves_incremental_delivery_on_a_v1_broker() {
+        let mut current = state();
+        current.role = Role::Edit;
+        let (reader, mut broker) = UnixStream::pair().unwrap();
+        let mut client = Client::Local(reader);
+        let mut poller = Poller::default();
+        let revision = current.frame.as_ref().unwrap().revision.clone();
+        let guest = format!("{GUEST_SYNC}{revision}");
+        assert!(!sync_probe(&guest));
+        assert!(sync_probe(&forwarded(guest)));
+        for (prefix, reply) in [
+            (LOCAL_SYNC, Response::Busy),
+            (LOCAL_SYNC, Response::State(current.clone())),
+            (LOCAL, Response::Unchanged),
+        ] {
+            wire::send(&mut broker, &reply, wire::MAX_REPLY).unwrap();
+            let _ = poller.poll(&mut client, &mut current).unwrap();
+            let Request::Poll { known } = wire::receive(&mut broker, wire::MAX_REQUEST).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(known, format!("{prefix}{revision}"));
+        }
+        assert!(poller.protocol == Protocol::Incremental);
     }
 
     #[test]

@@ -22,6 +22,7 @@ import pexpect
 UP, DOWN, RIGHT, LEFT = ('\x1b[' + key for key in 'ABCD')
 HOME, END, PGUP, PGDN = ('\x1b[' + key for key in ('H', 'F', '5~', '6~'))
 REVIEW, SEARCH, BOARD, INFO, PROPOSALS, COPY = '\x02', '\x06', '\x07', '\x0f', '\x10', '\x19'
+REPLAY = '\x0e'
 DISCARD = 'must-not-write\r'
 SIZE = (14, 100)
 
@@ -99,6 +100,8 @@ class Source:
                     frame = dict(rows=self.rows(start, start + 48), cols=120, history=16,
                                  generation=1, writable=True, alternate=False, clipped=False,
                                  revision=revision, history_cursor='older')
+                    if version == 2:
+                        frame.update(alternate=True, history=0, history_cursor='')
                     reply = (dict(status='unchanged') if req['known'] == revision
                              else dict(status='frame', frame=frame))
                 elif req['op'] == 'history':
@@ -155,6 +158,39 @@ def quotation(screen, source, call, sid):
     screen.see('返回镜像', keys='\x15', until=lambda _: 'EDGE' not in screen.lines[-2])
     screen.see('直接输入', keys=BOARD)
     print('ok  ASCII case toggle, quote into unarmed draft, no automatic publication or write')
+
+
+def replay(screen, source, call, sid):
+    source.version = 2
+    screen.see('直接输入', 'row-347')
+    source.version = 3
+    screen.see('直接输入', 'row-447')
+    screen.see('本地只读', '备用屏', 'row-347', keys=REPLAY)
+    screen.see('本地只读', 'row-247', keys=LEFT)
+    screen.see('本地只读', '备用屏', 'row-347', keys=RIGHT)
+    source.version = 4
+    screen.see('新输出', 'row-347', keys='\x14' + BOARD + DISCARD)
+    assert not call('status', sid)['focus']
+    screen.see('回放搜索', 'row-340', '1/1 行', keys=SEARCH + 'row-340')
+    screen.see('没有更早的历史', keys=PGUP)
+    assert source.history == ['older']
+    screen.see('已引用到草稿', '返回镜像', keys=COPY + DISCARD)
+    assert 'EDGE' in screen.lines[-2]
+    screen.see('返回镜像', keys='\x15', until=lambda _: 'EDGE' not in screen.lines[-2])
+    screen.see('直接输入', 'row-547', keys=BOARD)
+    screen.see('本地只读', 'row-447', keys=REPLAY)
+    screen.see('本地只读', 'row-547', '1/1', keys='\x15')
+    screen.see('直接输入', 'row-547', keys=END + DISCARD)
+    screen.see('本地只读', '1/1', keys=REPLAY)
+    screen.see('直接输入', keys=REPLAY + DISCARD)
+    screen.see('本地只读', keys=REPLAY)
+    screen.see('回放搜索', keys=SEARCH)
+    assert call('pause', sid)['input_paused']
+    assert not call('resume', sid)['input_paused']
+    screen.see('输入已恢复', 'row-547')
+    screen.see('直接输入', keys=DISCARD + BOARD + DISCARD)
+    assert not source.writes and call('status', sid)['proposal_count'] == 2
+    print('ok  vanished alternate screen, replay navigation, local search, quote, clear and exits')
 
 
 def proposals(screen, source, call, sid):
@@ -247,6 +283,7 @@ def run(binary, work):
             screen = Screen(child)
             review(screen, source)
             quotation(screen, source, call, sid)
+            replay(screen, source, call, sid)
             proposals(screen, source, call, sid)
             protection(screen, source)
             child.sendcontrol('q')

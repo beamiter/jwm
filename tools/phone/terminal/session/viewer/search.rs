@@ -17,6 +17,7 @@ pub(super) struct Search {
     message: String,
     ignore_ascii_case: bool,
     can_quote: bool,
+    replay: bool,
 }
 
 impl Search {
@@ -33,14 +34,27 @@ impl Search {
         search
     }
 
-    fn append(&mut self, rows: &[Vec<Run>], cursor: &str) {
+    // A replay contains only the captured grid. Never load a live history
+    // page below a snapshot or transfer a past cursor to another frame.
+    pub(super) fn replay(rows: &[impl AsRef<[Run]>], role: Role) -> Self {
+        let mut search = Self {
+            can_quote: role != Role::View,
+            replay: true,
+            ..Self::default()
+        };
+        search.append(rows, "");
+        search
+    }
+
+    fn append(&mut self, rows: &[impl AsRef<[Run]>], cursor: &str) {
         let from = self.rows.len();
-        self.rows.extend(
-            rows.iter()
-                .rev()
-                .take(MAX_ROWS - from)
-                .map(|r| r.iter().map(|run| run.0.as_str()).collect::<String>()),
-        );
+        self.rows
+            .extend(rows.iter().rev().take(MAX_ROWS - from).map(|r| {
+                r.as_ref()
+                    .iter()
+                    .map(|run| run.0.as_str())
+                    .collect::<String>()
+            }));
         self.cursor = cursor.into();
         self.match_rows(from);
     }
@@ -184,12 +198,17 @@ impl Search {
         } else {
             count
         };
-        let room = width.saturating_sub(11 + count.width());
+        let label = if self.replay && width >= 32 {
+            "回放搜索"
+        } else {
+            "搜索"
+        };
+        let room = width.saturating_sub(7 + label.width() + count.width());
         let query = slice(&self.query, self.query.width().saturating_sub(room), room);
         let mut lines = vec![chrome::bar(
             width,
             Tone::Focus,
-            "搜索",
+            label,
             &format!("  {query}▏"),
             &format!(" {count} "),
         )];

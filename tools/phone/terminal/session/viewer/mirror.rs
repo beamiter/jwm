@@ -105,30 +105,7 @@ impl View {
         let frame = state.frame.as_ref().unwrap();
         let screen = &frame.rows[frame.history..];
         let height = rows.saturating_sub(1);
-        let cursor = screen.iter().enumerate().find_map(|(y, row)| {
-            // Only the cursor row needs Unicode cell widths for viewport selection.
-            let i = row.iter().position(|run| run.3 & 16 != 0)?;
-            let x: usize = row[..i].iter().map(|run| run.0.width()).sum();
-            Some((x + row[i].0.width().max(1), y))
-        });
-        // Preserve the host grid when it fits. On smaller terminals keep
-        // the cursor in view without sending a resize or scroll to the host.
-        let start = if screen.len() <= height {
-            0
-        } else if let Some((_, y)) = cursor {
-            let bottom = if frame.alternate {
-                screen.len()
-            } else {
-                live_end(screen, height)
-            };
-            bottom
-                .saturating_sub(height)
-                .min(y)
-                .max((y + 1).saturating_sub(height))
-        } else {
-            live_end(screen, height).saturating_sub(height)
-        };
-        let left = cursor.map_or(0, |(end, _)| end.saturating_sub(width));
+        let (start, left) = viewport(screen, width, height, frame.alternate);
         let grid = Grid {
             revision: frame.revision.clone(),
             first: frame.history + start,
@@ -154,6 +131,41 @@ impl View {
         lines.insert(0, self.mirror_bar(state, width.saturating_sub(1)));
         (grid, lines)
     }
+}
+
+/// Live and replayed screens follow the cursor using the same geometry.
+pub(super) fn viewport(
+    screen: &[impl AsRef<[Run]>],
+    width: usize,
+    height: usize,
+    alternate: bool,
+) -> (usize, usize) {
+    let cursor = screen.iter().enumerate().find_map(|(y, row)| {
+        // Only the cursor row needs Unicode cell widths for viewport selection.
+        let row = row.as_ref();
+        let i = row.iter().position(|run| run.3 & 16 != 0)?;
+        let x: usize = row[..i].iter().map(|run| run.0.width()).sum();
+        Some((x + row[i].0.width().max(1), y))
+    });
+    // Preserve the host grid when it fits. On smaller terminals keep
+    // the cursor in view without sending a resize or scroll to the host.
+    let start = if screen.len() <= height {
+        0
+    } else if let Some((_, y)) = cursor {
+        let bottom = if alternate {
+            screen.len()
+        } else {
+            live_end(screen, height)
+        };
+        bottom
+            .saturating_sub(height)
+            .min(y)
+            .max((y + 1).saturating_sub(height))
+    } else {
+        live_end(screen, height).saturating_sub(height)
+    };
+    let left = cursor.map_or(0, |(end, _)| end.saturating_sub(width));
+    (start, left)
 }
 
 /// Delete-lines at row two keeps the room header pinned. Only use it

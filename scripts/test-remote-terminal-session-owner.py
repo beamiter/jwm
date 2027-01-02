@@ -202,6 +202,92 @@ def run(binary, work, expiry, legacy=None):
         assert not writes
         print('ok  menu and CLI pause/resume, stale turns, bounded extension, local search and legacy pane')
 
+    def admission_controls():
+        # Two identically named editors share one sealed room. Only the
+        # selected connection number can be removed.
+        sid = share()
+        with interactive('mirror', sid, '--name', 'Ember') as first:
+            first.expect_exact('直接输入')
+            first.sendcontrol('t')
+            first.expect_exact('专注输入')
+            with interactive('mirror', sid, '--name', 'Ember') as second:
+                second.expect_exact('Ember 专注中')
+                info = request('status', sid)
+                access = info['admission']
+                a, b = access['connections']
+                assert not access['sealed'] and a['member'] < b['member']
+                assert a['focused'] and not b['focused']
+                assert a['name'] == b['name'] == 'Ember'
+                assert a['role'] == b['role'] == 'edit'
+                assert '预览内容' not in str(info)
+                request('remove', sid, '--member', str(a['member']), denied=True)
+                with interactive('manage', pane['id']) as menu:
+                    menu.expect_exact('成员管理')
+                    menu.sendline('g')
+                    menu.expect_exact('暂时从共享池隐藏')
+                    menu.sendline('l')
+                    menu.expect_exact('已拒绝新连接和重连')
+                    assert request('seal', sid)['admission']['sealed']
+                    assert not request('probe', '--local')['sessions']
+                    request('snapshot', sid, denied=True)
+                    request('open', sid, '--to', 'ember', denied=True)
+                    report = sp.check_output([*cli, 'extend', sid, '--minutes', '1'],
+                                             cwd=work, env=env, text=True, timeout=6)
+                    assert 'session status' in report and 'session open' not in report
+                    request('remove', sid[:8], '--member', str(a['member']), denied=True)
+                    menu.sendline('1')
+                    menu.expect_exact(f"移除连接 #{a['member']}")
+                    menu.sendline('no')
+                    menu.expect_exact('已拒绝新连接和重连')
+                    assert len(request('status', sid)['members']) == 2
+                    menu.sendline('1')
+                    menu.expect_exact('输入 remove')
+                    menu.sendline('remove')
+                    first.expect(pexpect.EOF)
+                    second.expect_exact('直接输入')
+                    info = request('status', sid)
+                    assert info['focus'] is None and info['admission']['connections'] == [b]
+                    request('remove', sid, '--member', str(a['member']), denied=True)
+                    menu.expect_exact('已拒绝新连接和重连')
+                    menu.sendline('u')
+                    menu.expect_exact('输入 open')
+                    menu.sendline('open')
+                    menu.expect_exact('暂时从共享池隐藏')
+                    menu.sendline('')
+                    menu.expect_exact('结束共享')
+                    menu.sendline('')
+                    menu.expect(pexpect.EOF)
+                assert request('probe', '--local')['sessions'][0]['id'] == sid
+                # A disconnected member cannot use an old connection for
+                # a combined write while waiting for the client's next poll.
+                with socket.socket(socket.AF_UNIX) as link:
+                    link.settimeout(4)
+                    link.connect(str(work / 'jterm-remote-v1/forge.sessions'))
+                    with link.makefile('rb') as reader:
+                        def exchange(op, **fields):
+                            data = json.dumps(dict(op=op, **fields)).encode()
+                            link.sendall(len(data).to_bytes(4, 'big') + data)
+                            return json.loads(reader.read(int.from_bytes(reader.read(4), 'big')))
+                        joined = exchange('join', id=sid, role='edit', name='Ember')
+                        assert joined['frame']['writable']
+                        assert exchange('control', id=sid, action=dict(kind='seal', sealed=True))['status'] == 'error'
+                        info = request('seal', sid)
+                        c = info['admission']['connections'][-1]
+                        assert c['member'] > b['member']
+                        info = request('remove', sid, '--member', str(c['member']))
+                        assert info['admission']['connections'] == [b]
+                        assert exchange('write_sync', turn=0, generation=1, alternate=False,
+                                        base=joined['frame']['revision'], input=dict(kind='key', key='enter'))['status'] == 'error'
+                        assert exchange('history', cursor='older')['status'] == 'error'
+                        assert exchange('poll', known='')['status'] == 'error'
+                assert not request('unseal', sid)['admission']['sealed']
+                assert request('snapshot', sid)['turn'] == 0
+                second.sendcontrol('q')
+                second.expect(pexpect.EOF)
+        assert not writes
+        request('stop', sid)
+        print('ok  seal, hidden directory, duplicate names, stable removal, focus release and unseal')
+
     def rapid_resume():
         # A participant may be rendering a local page when the owner pauses
         # and resumes. Do not rely on any client-side polling delay here.
@@ -425,6 +511,7 @@ def run(binary, work, expiry, legacy=None):
             mirrors()
             owner_controls()
             rapid_resume()
+            admission_controls()
             if legacy:
                 mixed_versions()
             sleeping_display()

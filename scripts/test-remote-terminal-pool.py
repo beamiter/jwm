@@ -12,7 +12,6 @@ import socket
 import subprocess as sp
 import sys
 import tempfile
-import time
 
 import pexpect
 
@@ -42,11 +41,12 @@ def exercise(h, lab):
         for app in lab["APPS"]:
             (bindir / app).symlink_to(h.args.bin_dir / app)
         env["PATH"] = str(bindir) + ":/usr/bin:/bin"
-        h.start(local + "-broker", env, *cli, "serve", "--allow-input")
+        binary = h.args.legacy_remote if env is guest and h.args.legacy_remote else h.jwm
+        h.start(local + "-broker", env, binary, *cli[1:], "serve", "--allow-input")
 
-    def cmd(*args, env=host, raw=False, fail=False):
+    def cmd(*args, env=host, raw=False, fail=False, binary=h.jwm):
         result = sp.run(
-            [*cli, *args, *(() if raw else ("--json",))],
+            [binary, *cli[1:], *args, *(() if raw else ("--json",))],
             cwd=h.path,
             stdin=sp.DEVNULL,
             env=env,
@@ -160,15 +160,74 @@ def exercise(h, lab):
         )
         (window,) = new
         x("windowraise", window, "windowfocus", "--sync", window, "sleep", "0.55")
-        assert all(r["occupied"] for r in probe())
+        assert all(r["connections"] == 1 and not r["occupied"] for r in probe())
+        if h.args.legacy_remote:
+            legacy = cmd("probe", env=guest, binary=h.args.legacy_remote)["sessions"]
+            assert len(legacy) == 2 and all(r["occupied"] and "connections" not in r for r in legacy)
+        assert cmd("seal", one["id"])["admission"]["sealed"]
+        assert probe(1)[0]["id"] == two["id"]
+        assert {r["id"] for r in cmd("probe", "--local")["sessions"]} == {two["id"], private}
+        with cli_tty("mirror", first["id"], "--pool-slot", first["slot"]) as cached:
+            cached.expect_exact("源端已锁定接入")
+            cached.expect_exact("回车关闭")
+            cached.sendline("")
+            cached.expect(pexpect.EOF)
         p.send("alpha\r")
         x("type", "--delay", "40", "beta")
         x("key", "Up", "Return")
         wait(lambda: files["anvil"].read_bytes() == b"alpha\r", "exact first pane")
         wait(lambda: files["forge"].read_bytes() == b"beta\x1b[A\r", "exact second pane")
         assert not files["frost"].read_bytes()
-        cmd("withdraw", one["id"], raw=True)
-        p.expect(pexpect.EOF, timeout=22)
+        assert not cmd("unseal", one["id"])["admission"]["sealed"]
+        assert probe()[0]["slot"] == first["slot"]
+        print("ok  sealed session hidden locally and remotely, cached join refused, existing mirrors live")
+        with ExitStack() as stack:
+            # Race the same pinned snapshot from three more terminals.
+            def attach(name):
+                return stack.enter_context(cli_tty(
+                    "mirror", first["id"], "--pool-slot", first["slot"], "--name", name
+                ))
+
+            peers = [attach(name) for name in ("Forge", "Frost", "Aether")]
+            for peer in peers:
+                peer.expect_exact("直接输入")
+            full = probe()[0]
+            assert full["connections"] == 4 and full["occupied"]
+            assert full["slot"] == first["slot"]
+            extra = attach("fifth")
+            extra.expect_exact("回车关闭")
+            extra.sendline("")
+            extra.expect(pexpect.EOF)
+            assert sorted(cmd("status", one["id"])["members"]) == ["Aether", "Ember", "Forge", "Frost"]
+
+            p.sendcontrol("t")
+            p.expect_exact("专注输入")
+            for peer in peers:
+                peer.expect_exact("Ember 专注中")
+                peer.send("blocked")
+            p.sendcontrol("t")
+            peers[0].expect_exact("直接输入")
+            peers[0].sendcontrol("t")
+            p.expect_exact("Forge 专注中")
+            connected = cmd("seal", one["id"])["admission"]["connections"]
+            holder, = [c for c in connected if c["focused"]]
+            assert holder["name"] == "Forge"
+            remaining = cmd("remove", one["id"], "--member", str(holder["member"]))
+            assert remaining["admission"]["sealed"] and len(remaining["members"]) == 3
+            peers[0].expect(pexpect.EOF)
+            p.expect_exact("直接输入")
+            cmd("unseal", one["id"])
+            vacancy = probe()[0]
+            assert vacancy["connections"] == 3 and not vacancy["occupied"]
+            assert not cmd("status", one["id"])["focus"]
+            peers[0] = attach("Forge")
+            peers[0].expect_exact("直接输入")
+            assert probe()[0]["connections"] == 4
+            assert files["anvil"].read_bytes() == b"alpha\r"
+            cmd("withdraw", one["id"], raw=True)
+            for peer in [p, *peers]:
+                peer.expect(pexpect.EOF)
+        print("ok  four paired mirrors, hard limit, focus handoff, removal, rejoin and group withdrawal")
         assert not cmd("status", one["id"])["members"]
         x("type", "post")
         wait(lambda: files["forge"].read_bytes().endswith(b"post"), "independent mirror survived")
@@ -182,13 +241,33 @@ def exercise(h, lab):
         p.expect_exact("回车关闭")
         p.sendline("")
         p.expect(pexpect.EOF)
-    with cli_tty("pool", "--open", one["id"]) as p:
+    with cli_tty("pool", "--open", one["id"]) as p, ExitStack() as stack:
         p.expect_exact("只读")
-        p.send("blocked\r")
-        time.sleep(0.4)
+        others = [
+            stack.enter_context(cli_tty(
+                "mirror", one["id"], "--pool-slot", replacement["slot"], "--name", name
+            ))
+            for name in ("Forge", "Frost", "Aether")
+        ]
+        for peer in others:
+            peer.expect_exact("只读")
+        lab["stop"](h.relay_server)
+        for peer in [p, *others]:
+            peer.expect_exact("正在重连")
+            peer.send("during-outage\r")
+        h.start_relay()
+        for peer in [p, *others]:
+            peer.expect_exact("已重连", timeout=17)
+            peer.sendcontrol("g")
+            peer.expect_exact("只读")
+            peer.send("blocked\r")
+        resumed = probe()[0]
+        assert resumed["connections"] == 4 and resumed["slot"] == replacement["slot"]
         assert files["anvil"].read_bytes() == b"alpha\r"
-        p.sendcontrol("q")
-        p.expect(pexpect.EOF)
+        for peer in [p, *others]:
+            peer.sendcontrol("q")
+            peer.expect(pexpect.EOF)
+    print("ok  four pinned viewers recover across relay restart without replay or elevation")
     cmd("pause", two["id"])
     assert probe()[1]["paused"]
     cmd("resume", two["id"])
@@ -212,6 +291,16 @@ def exercise(h, lab):
     assert probe(1)[0]["id"] == local["id"]
     assert not files["frost"].read_bytes()
     print("ok  narrow mixed pool, local interactive attach, stop and prune")
+    if h.args.legacy_remote:
+        cmd("publish", local["id"], "--role", "view", env=guest, raw=True, binary=h.args.legacy_remote)
+        legacy = next(r for r in cmd("probe")["sessions"] if r["id"] == local["id"])
+        assert "connections" not in legacy and not legacy["occupied"]
+        with cli_tty("pool", "--open", local["id"], env=host) as p:
+            p.expect_exact("只读")
+            p.sendcontrol("q")
+            p.expect(pexpect.EOF)
+        cmd("withdraw", local["id"], env=guest, raw=True, binary=h.args.legacy_remote)
+        print("ok  v1 client against v2 host and v2 discovery and attach to v1 host")
 
 
 def main():
@@ -222,6 +311,7 @@ def main():
     )
     parser.add_argument("--jwm-remote", type=Path)
     parser.add_argument("--relay-binary", type=Path)
+    parser.add_argument("--legacy-remote", type=Path, help="Optional original single-viewer pool binary")
     args = parser.parse_args()
     lab = runpy.run_path(str(args.core_dir / "scripts/native-terminal-remote-smoke.py"))
     if os.getpid() != 1:
@@ -259,6 +349,8 @@ def main():
     args.bin_dir = args.bin_dir.resolve()
     if args.relay_binary:
         args.relay_binary = args.relay_binary.resolve()
+    if args.legacy_remote:
+        args.legacy_remote = args.legacy_remote.resolve()
     args.backend, args.mode, args.netns, args.tabs = "x11", "raw", False, False
     with tempfile.TemporaryDirectory(prefix="jtp-", dir="/tmp") as tmp, ExitStack() as stack:
         h = lab["Harness"](Path(tmp), args, stack)

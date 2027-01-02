@@ -11,6 +11,7 @@ pub(super) struct Source {
     pub room: Summary,
     pub has_activity: bool,
     pub has_controls: bool,
+    pub has_admission: bool,
 }
 
 impl Source {
@@ -40,11 +41,12 @@ impl Source {
                     room,
                     has_activity: catalog.has_activity,
                     has_controls: catalog.has_controls,
+                    has_admission: catalog.has_admission,
                 });
             }
         }
         result.ok_or_else(|| {
-            "未找到共享来源，请在源标签选择 Share / Manage Session… 或核对会话 ID".into()
+            "未找到共享来源，请在源标签选择 Share to Pool / Manage… 或核对会话 ID".into()
         })
     }
 
@@ -56,6 +58,13 @@ impl Source {
         if !self.has_controls {
             return Err("当前服务不支持会话输入管理和续时，请先升级服务".into());
         }
+        let management = matches!(
+            action,
+            Control::Members | Control::Seal { .. } | Control::Remove { .. }
+        );
+        if management && !self.has_admission {
+            return Err("请先升级服务以管理成员接入".into());
+        }
         let response = Client::connect(self.broker)?
             .exchange(Request::Control {
                 id: self.room.id.clone(),
@@ -65,6 +74,7 @@ impl Source {
         if let Response::Activity(info) = response
             && info.id == self.room.id
             && info.input_paused.is_some()
+            && (!management || info.admission.is_some())
         {
             return Ok(info);
         }
@@ -96,6 +106,9 @@ impl<'a> Monitor<'a> {
     pub(super) fn read(&mut self) -> RemoteResult<Activity> {
         let id = self.source.room.id.clone();
         let broker = self.source.broker;
+        if self.source.has_admission {
+            return self.source.control(Control::Members);
+        }
         if self.source.has_controls {
             return self.source.control(Control::Inspect);
         }
@@ -140,6 +153,7 @@ impl<'a> Monitor<'a> {
             proposal_count: state.proposals.len(),
             remaining_seconds: None,
             input_paused: None,
+            admission: None,
         })
     }
 }
@@ -157,6 +171,9 @@ impl Activity {
             self.members.len(),
             self.proposal_count
         );
+        if self.admission.as_ref().is_some_and(|a| a.sealed) {
+            summary.push_str("  ·  已锁定接入");
+        }
         if let Some(seconds) = self.remaining_seconds {
             summary.push_str(&format!("  ·  剩余 {} 分钟", seconds.div_ceil(60).max(1)));
         }
@@ -175,10 +192,6 @@ struct Report<'a> {
     role: Role,
     #[serde(flatten)]
     activity: &'a Activity,
-}
-
-pub(super) fn run(filter: Option<&str>, json: bool) -> RemoteResult<()> {
-    report(&Source::find(filter)?, Control::Inspect, json)
 }
 
 pub(super) fn report(source: &Source, action: Control, json: bool) -> RemoteResult<()> {
@@ -209,8 +222,34 @@ pub(super) fn report(source: &Source, action: Control, json: bool) -> RemoteResu
         &source.room.id[..8]
     );
     println!("{}", activity.summary());
-    if !activity.members.is_empty() {
+    if let Some(admission) = &activity.admission {
+        for c in &admission.connections {
+            println!(
+                "#{}  {}  ·  {}{}",
+                c.member,
+                c.name,
+                ui::access(c.role),
+                if c.focused { "  ·  专注中" } else { "" }
+            );
+        }
+        if admission.sealed {
+            println!(
+                "已拒绝新连接。允许重新加入  jterm-phone session unseal {}",
+                source.room.id
+            );
+            return Ok(());
+        }
+    } else if !activity.members.is_empty() {
         println!("成员  {}", activity.members.join("  ·  "));
+    }
+    // Pause, resume and extend use the original strict response schema.
+    // Only recommend opening windows when admission is known to be open.
+    if source.has_admission && activity.admission.is_none() {
+        println!(
+            "查看接入状态  jterm-phone session status {}",
+            source.room.id
+        );
+        return Ok(());
     }
     let missing: Vec<_> = source
         .peers()

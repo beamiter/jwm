@@ -83,23 +83,36 @@ impl Route {
     /// re-registration gap. Wait only for explicit offline/busy responses,
     /// never for the phone and never after the end-to-end handshake starts.
     pub fn connect(&self) -> RemoteResult<Link> {
+        Self::connect_any(std::slice::from_ref(self))
+    }
+
+    /// Try the independent rendezvous routes for one pinned publication.
+    /// Only an authenticated offline/busy reply permits trying another
+    /// route. A peer handshake, let alone a request, is never replayed.
+    pub fn connect_any(routes: &[Self]) -> RemoteResult<Link> {
+        if routes.is_empty() {
+            return Err("missing terminal route".into());
+        }
         let mut delays = [150, 300, 450].into_iter();
-        let stream = loop {
-            let socket = connect_with_timeout(self.target.address(), CONNECT_TIMEOUT)?;
-            match self.access().join(socket) {
-                Err(error)
-                    if self.target.id().starts_with(SESSION_PREFIX)
-                        && error.is::<super::Unpaired>() =>
-                {
-                    let Some(delay) = delays.next() else {
-                        return Err(error);
-                    };
-                    std::thread::sleep(Duration::from_millis(delay));
+        loop {
+            for (index, route) in routes.iter().enumerate() {
+                let socket = connect_with_timeout(route.target.address(), CONNECT_TIMEOUT)?;
+                match route.access().join(socket) {
+                    Err(error)
+                        if route.target.id().starts_with(SESSION_PREFIX)
+                            && error.is::<super::Unpaired>() =>
+                    {
+                        if index + 1 == routes.len() {
+                            let Some(delay) = delays.next() else {
+                                return Err(error);
+                            };
+                            std::thread::sleep(Duration::from_millis(delay));
+                        }
+                    }
+                    result => return Link::start(result?, &route.key, route.target.id(), false),
                 }
-                result => break result?,
             }
-        };
-        Link::start(stream, &self.key, self.target.id(), false)
+        }
     }
 
     /// A disconnected viewer relinquishes its slot. Never carry a request,

@@ -65,8 +65,8 @@ pub(super) fn destination(invite: &Path, key: Option<&Path>) -> RemoteResult<(St
 }
 
 impl Guest {
-    pub(super) fn connect(route: &Route) -> RemoteResult<Self> {
-        Ok(Self(route.connect()?))
+    pub(super) fn connect(routes: &[Route]) -> RemoteResult<Self> {
+        Ok(Self(Route::connect_any(routes)?))
     }
 
     pub(super) fn exchange(&mut self, request: Request) -> RemoteResult<Response> {
@@ -90,7 +90,10 @@ fn restrict(request: Request, session: &str, grant: Role, joined: bool) -> Optio
         (true, request @ Request::Propose { .. }) if grant >= Role::Propose => Some(request),
         (
             true,
-            request @ (Request::Write { .. } | Request::Resolve { .. } | Request::Focus { .. }),
+            request @ (Request::Write { .. }
+            | Request::WriteSync { .. }
+            | Request::Resolve { .. }
+            | Request::Focus { .. }),
         ) if grant == Role::Edit => Some(request),
         _ => None,
     }
@@ -255,6 +258,9 @@ mod tests {
                 Control::Resume,
                 Control::Extend { minutes: 1 },
                 Control::Inspect,
+                Control::Members,
+                Control::Seal { sealed: false },
+                Control::Remove { member: 2 },
             ] {
                 assert!(
                     restrict(
@@ -285,6 +291,22 @@ mod tests {
         assert!(restrict(propose(), "tab", Role::Propose, true).is_some());
         assert!(restrict(resolve(), "tab", Role::Propose, true).is_none());
         assert!(restrict(resolve(), "tab", Role::Edit, true).is_some());
+        let write = || Request::WriteSync {
+            base: "a".repeat(16),
+            input: wire::Input::Key {
+                key: wire::Key::Enter,
+            },
+            turn: 1,
+            generation: 1,
+            alternate: false,
+        };
+        for role in [Role::View, Role::Propose, Role::Edit] {
+            assert!(restrict(write(), "tab", role, false).is_none());
+            assert_eq!(
+                restrict(write(), "tab", role, true).is_some(),
+                role == Role::Edit
+            );
+        }
         for acquire in [true, false] {
             let focus = || Request::Focus { acquire };
             assert!(restrict(focus(), "tab", Role::Edit, false).is_none());

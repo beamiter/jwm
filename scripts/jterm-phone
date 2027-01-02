@@ -31,16 +31,19 @@ if (( $# )); then
                 '  jterm-phone           打开中文向导' \
                 '  jterm-phone session   共享单个窗格、加入会话或邀请协作者' \
                 '  jterm-phone session probe [--local] [--json]   查找共享池会话，不读取终端画面' \
-                '  jterm-phone session pool [--open ID,ID]   选择一个或多个会话，分窗口控制' \
-                '  jterm-phone session publish ID [--role edit]   发布给配对设备，默认只读' \
+                '  jterm-phone session pool [--open ID,ID]   按 / 搜索，m 多选，s 核对，o 分窗口打开' \
+                '  jterm-phone session publish ID [--role view|propose|edit]   发布给配对设备，默认只读' \
                 '  jterm-phone session withdraw ID   撤回公网发布，保留本机共享' \
                 '  jterm-phone session status [来源应用或会话 ID]   查看成员、专注输入、提案数和剩余时间' \
+                '  jterm-phone session seal [来源]   锁定接入，已有连接继续工作' \
+                '  jterm-phone session remove 完整会话ID --member 编号   锁定后按连接编号移除成员' \
+                '  jterm-phone session unseal [来源]   允许重新加入，原有有效邀请和发布可再次使用' \
                 '  jterm-phone session pause [来源]   暂停镜像和 agent 输入，保留画面和提案' \
                 '  jterm-phone session resume [来源]   恢复共享输入，镜像按 Ctrl+G 核对后继续' \
                 '  jterm-phone session extend [来源] --minutes 30   为已有共享增加 30 分钟' \
                 '  jterm-phone session open [来源应用或会话 ID]   补齐其余四端，跳过在线的同名终端' \
                 '  jterm-phone session open frost --to ember   另开 Ember 镜像，--to all 另开其余四端' \
-                '  jterm-phone session mirror [来源应用或会话 ID]   镜像直连，Ctrl+F 搜索，Ctrl+O 帮助，Ctrl+T 专注，Ctrl+G 提案，Ctrl+Q 退出' \
+                '  jterm-phone session mirror [来源应用或会话 ID]   镜像直连，Ctrl+N 回放，Ctrl+F 搜索，Ctrl+O 帮助，Ctrl+T 专注，Ctrl+G 提案，Ctrl+Q 或 Ctrl+] 退出' \
                 '  jterm-phone manage    选择权限、扫码配对、暂停或撤销' \
                 '  jterm-phone status    查看连接状态和固定地址' \
                 '  jterm-phone check     出门前检查公网书签能否打开' \

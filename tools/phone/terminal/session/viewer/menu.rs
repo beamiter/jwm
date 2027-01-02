@@ -80,6 +80,20 @@ pub(crate) struct Menu {
     update: Option<Box<dyn Fn() -> Menu + Send>>,
 }
 
+// A searchable menu owns the termios/keyboard state. Its caller owns the
+// filtered rows, backing IDs and any background discovery. The callback
+// may poll non-blockingly when the UI is idle.
+type Refresh<'a> = dyn FnMut(Option<&str>, (usize, usize), bool) -> Option<Menu> + 'a;
+
+pub(crate) const QUERY_MAX: usize = 256;
+
+fn query_line(input: &str, width: usize) -> String {
+    let room = width.saturating_sub(2);
+    let cells = input.width();
+    let text = slice(input, cells.saturating_sub(room), room);
+    format!("{}▏", style(Tone::Strong, text))
+}
+
 impl Menu {
     pub(crate) fn new(heading: &'static str, title: String) -> Self {
         Self {
@@ -94,25 +108,31 @@ impl Menu {
         self.update = Some(Box::new(update));
     }
 
+    // A worker still running while the menu is in raw mode must inherit
+    // the same signal mask, even when discovery started before page().
+    pub(crate) fn background(name: &str, task: impl FnOnce() + Send + 'static) -> RemoteResult<()> {
+        let _mask = Mask::enter()?;
+        std::thread::Builder::new().name(name.into()).spawn(task)?;
+        Ok(())
+    }
+
     // Keep status I/O off the input thread. A slow broker must never trap
     // the user in a menu. Dropping the sender stops the refresh loop.
     fn watch(&mut self) -> Option<(mpsc::Sender<()>, mpsc::Receiver<Menu>)> {
         let update = self.update.take()?;
         let (stop, closed) = mpsc::channel();
         let (send, receive) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("session-status".into())
-            .spawn(move || {
-                while matches!(
-                    closed.recv_timeout(Duration::from_secs(2)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    if send.send(update()).is_err() {
-                        break;
-                    }
+        Self::background("session-status", move || {
+            while matches!(
+                closed.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                if send.send(update()).is_err() {
+                    break;
                 }
-            })
-            .ok()?;
+            }
+        })
+        .ok()?;
         Some((stop, receive))
     }
 
@@ -150,20 +170,33 @@ impl Menu {
         }
     }
 
-    fn fits(&self, (cols, rows): (usize, usize)) -> bool {
+    pub(crate) fn fits(&self, (cols, rows): (usize, usize)) -> bool {
         cols >= 38 && rows >= self.rows.len() + 4
     }
 
+    pub(crate) fn interactive() -> bool {
+        io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && !std::env::var("TERM").is_ok_and(|t| t == "dumb")
+    }
+
     pub(crate) fn choose(
-        mut self,
+        self,
         prompt: &str,
         ask: fn(&str) -> RemoteResult<String>,
     ) -> RemoteResult<String> {
-        if io::stdin().is_terminal()
-            && io::stdout().is_terminal()
-            && !std::env::var("TERM").is_ok_and(|t| t == "dumb")
+        self.choose_with(prompt, ask, None)
+    }
+
+    pub(crate) fn choose_with(
+        mut self,
+        prompt: &str,
+        ask: fn(&str) -> RemoteResult<String>,
+        update: Option<&mut Refresh<'_>>,
+    ) -> RemoteResult<String> {
+        if Self::interactive()
             && self.fits(ui::size())
-            && let Some(result) = self.page(prompt)?
+            && let Some(result) = self.page(prompt, update)?
         {
             return Ok(result);
         }
@@ -177,7 +210,11 @@ impl Menu {
         ask(prompt)
     }
 
-    fn page(&mut self, prompt: &str) -> RemoteResult<Option<String>> {
+    fn page(
+        &mut self,
+        prompt: &str,
+        mut update: Option<&mut Refresh<'_>>,
+    ) -> RemoteResult<Option<String>> {
         let mask = Mask::enter()?;
         let mut tty = Tty::enter()?;
         let watch = self.watch();
@@ -186,12 +223,7 @@ impl Menu {
             mouse: true,
             ..Keyboard::default()
         };
-        let keys: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| row.key.map(|_| i))
-            .collect();
+        let mut keys = Vec::new();
         let mut selected: Option<usize> = None;
         let mut pressed = None;
         let mut input = String::new();
@@ -200,14 +232,48 @@ impl Menu {
         while !mask.interrupted() {
             if let Some((_, updates)) = &watch
                 && let Ok(next) = updates.try_recv()
-                && (self.rows != next.rows || self.heading != next.heading)
-                // Never let an online/offline update move a click target.
-                && self.rows.iter().map(|r| r.key).eq(next.rows.iter().map(|r| r.key))
+                && (self.rows != next.rows
+                    || self.heading != next.heading
+                    || self.title != next.title)
             {
+                // A seal or publication change can add or remove actions.
+                // Reflow only at rest. Presence-only changes keep their keys
+                // and can refresh while the user is typing an app name.
+                let same_keys = self
+                    .rows
+                    .iter()
+                    .map(|r| r.key)
+                    .eq(next.rows.iter().map(|r| r.key));
+                if same_keys
+                    || (selected.is_none()
+                        && pressed.is_none()
+                        && input.is_empty()
+                        && keyboard.bytes.is_empty())
+                {
+                    if !same_keys {
+                        old = (0, 0);
+                    }
+                    *self = next;
+                    refresh = true;
+                }
+            }
+            let size = ui::size();
+            let query = input.strip_prefix('/').filter(|_| update.is_some());
+            // A background response must never move a pressed button,
+            // reinterpret a typed number or remap a keyboard selection.
+            if selected.is_none()
+                && pressed.is_none()
+                && (input.is_empty() || query.is_some())
+                && keyboard.bytes.is_empty()
+                && let Some(draw) = &mut update
+                && let Some(next) = draw(query, size, refresh || size != old)
+            {
+                if self.rows.len() != next.rows.len() {
+                    old = (0, 0);
+                }
                 *self = next;
                 refresh = true;
             }
-            let size = ui::size();
             if !self.fits(size) {
                 return Ok(None);
             }
@@ -219,6 +285,13 @@ impl Menu {
                 refresh = true;
             }
             if refresh {
+                keys.clear();
+                keys.extend(
+                    self.rows
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, row)| row.key.map(|_| i)),
+                );
                 let mut out = String::new();
                 if old == (0, 0) {
                     out.push_str("\x1b[?1006h\x1b[?1000h");
@@ -249,11 +322,20 @@ impl Menu {
                     y,
                     style(
                         Tone::Heading,
-                        &fit("↑↓ 选择  ·  Enter 确认  ·  点击操作  ·  Esc 返回", width),
+                        &fit(
+                            if query.is_some() {
+                                "Enter 筛选  ·  Esc 取消  ·  ^U 清空"
+                            } else {
+                                "↑↓ 选择  ·  Enter 确认  ·  点击操作  ·  Esc 返回"
+                            },
+                            width,
+                        ),
                     ),
                 );
                 let room = width.saturating_sub(input.width() + 2);
-                let entry = if selected.is_some() {
+                let entry = if query.is_some() {
+                    query_line(&input, width)
+                } else if selected.is_some() {
                     String::new()
                 } else {
                     format!("{} {}▏", fit(prompt, room), style(Tone::Strong, &input))
@@ -272,13 +354,73 @@ impl Menu {
                 return Err(e.into());
             }
             if escape && keyboard.bytes == b"\x1b" {
+                if query.is_some() {
+                    keyboard.bytes.clear();
+                    input.clear();
+                    refresh = true;
+                    continue;
+                }
                 break;
             }
             while let Some(event) = keyboard.next() {
                 refresh = true;
+                if update.is_some() && input.starts_with('/') {
+                    match event {
+                        Event::Control('c') | Event::Key(Key::Escape) => input.clear(),
+                        Event::Control('q' | 'd') => return Ok(Some(String::new())),
+                        Event::Key(Key::Enter) | Event::Control('j') => return Ok(Some(input)),
+                        Event::Key(Key::Backspace) => {
+                            if let Some((i, _)) = input[1..].grapheme_indices(true).next_back() {
+                                input.truncate(i + 1);
+                            } else {
+                                input.clear();
+                            }
+                        }
+                        Event::Control('u') => input.truncate(1),
+                        Event::Text(s)
+                            if input.len() + s.len() <= QUERY_MAX + 1
+                                && !s.chars().any(wire::unsafe_character) =>
+                        {
+                            input.push_str(&s)
+                        }
+                        _ => {}
+                    }
+                    // Cancellation restores the committed result set on the
+                    // next draw. A number in the same read belongs to neither.
+                    if input.is_empty() {
+                        keyboard.bytes.clear();
+                    }
+                    continue;
+                }
                 match event {
                     Event::Control('c' | 'q' | 'd') | Event::Key(Key::Escape) => {
                         return Ok(Some(String::new()));
+                    }
+                    Event::Control('f') if update.is_some() => {
+                        selected = None;
+                        input = "/".into();
+                    }
+                    Event::Key(k @ (Key::PageUp | Key::PageDown)) if update.is_some() => {
+                        return Ok(Some(
+                            if matches!(k, Key::PageUp) { "b" } else { "n" }.into(),
+                        ));
+                    }
+                    Event::Text(s)
+                        if update.is_some()
+                            && input.is_empty()
+                            && s.starts_with('/')
+                            && s.len() <= QUERY_MAX + 1
+                            && !s.chars().any(wire::unsafe_character) =>
+                    {
+                        selected = None;
+                        input = s;
+                    }
+                    Event::Key(Key::Enter) | Event::Control('j')
+                        if update.is_some()
+                            && selected.is_some_and(|s| self.rows[keys[s]].key == Some('/')) =>
+                    {
+                        selected = None;
+                        input = "/".into();
                     }
                     Event::Key(Key::Enter) | Event::Control('j') => {
                         return Ok(Some(
@@ -311,7 +453,12 @@ impl Menu {
                         if let Some(i) = pressed.take()
                             && Some(i) == hit
                         {
-                            return Ok(Some(self.rows[keys[i]].key.unwrap().to_string()));
+                            let key = self.rows[keys[i]].key.unwrap();
+                            if update.is_some() && key == '/' {
+                                input = "/".into();
+                            } else {
+                                return Ok(Some(key.to_string()));
+                            }
                         }
                         selected = None;
                     }

@@ -80,7 +80,13 @@ pub(super) fn watch(client: Client, initial: State) -> RemoteResult<()> {
     follow(client, initial, None)
 }
 
-fn act(client: &mut Client, number: u64, command: Command) -> RemoteResult<()> {
+fn act(
+    client: &mut Client,
+    state: &mut State,
+    poller: &mut super::stream::Poller,
+    number: u64,
+    command: Command,
+) -> RemoteResult<()> {
     let receipt = |response: &Response| {
         line(&Receipt {
             line: number,
@@ -92,7 +98,7 @@ fn act(client: &mut Client, number: u64, command: Command) -> RemoteResult<()> {
         Err(message) => return receipt(&Response::error(message)),
     };
     let history = matches!(request, Request::History { .. });
-    match client.exchange(request) {
+    match poller.act(client, state, request) {
         Ok(response @ Response::Error { .. }) => receipt(&response),
         Ok(response @ Response::History(_)) if history => receipt(&response),
         Ok(Response::Ok) if !history => receipt(&Response::Ok),
@@ -130,7 +136,7 @@ fn follow(
             match rx.recv_timeout(INTERVAL) {
                 Ok(command) => {
                     number += 1;
-                    act(&mut client, number, command?)?;
+                    act(&mut client, &mut state, &mut poller, number, command?)?;
                 }
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => (),

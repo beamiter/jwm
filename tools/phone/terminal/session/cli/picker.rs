@@ -84,7 +84,10 @@ fn confirm_pool(peer: &str, grant: Role, heading: &str) -> RemoteResult<bool> {
         Tone::Body,
         format!("共享范围  ·  本机 + {peer}  ·  {}", ui::access(grant)),
     );
-    m.note(Tone::Hint, "共享此窗格的实时画面与可用历史。");
+    m.note(
+        Tone::Hint,
+        "共享实时画面与可用历史，最多同时接入 4 个公网镜像。",
+    );
     if grant == Role::Edit {
         m.note(Tone::Alert, "对方可以用你的账户执行命令。");
     }
@@ -149,18 +152,19 @@ fn preview(app: wire::App, pane: &wire::Pane, native: bool) -> RemoteResult<Opti
     if let Some(pair) = &pair {
         menu.note(Tone::Heading, format!("本机 + {}  ·  已配对", pair.peer));
         menu.choice('v', Tone::Focus, "公网只读  ·  共享 2 小时");
+        menu.choice('t', Tone::Focus, "公网提案  ·  可讨论，不能执行命令");
         if frame.writable {
             menu.choice('w', Tone::Live, "公网可控  ·  共享 2 小时");
         }
     }
     let choice = menu.choose("选择权限 · 直接回车取消  ›", ask)?;
     let (role, title, peer) = if let Some(pair) = pair
-        && (choice == "v" || (choice == "w" && frame.writable))
+        && (matches!(choice.as_str(), "v" | "t") || (choice == "w" && frame.writable))
     {
-        let grant = if choice == "v" {
-            Role::View
-        } else {
-            Role::Edit
+        let grant = match choice.as_str() {
+            "v" => Role::View,
+            "t" => Role::Propose,
+            _ => Role::Edit,
         };
         if !confirm_pool(&pair.peer, grant, &default)? {
             return Ok(None);
@@ -233,10 +237,20 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
             &room.id[..8]
         ),
     );
+    let sealed = activity
+        .and_then(|a| a.admission.as_ref())
+        .is_some_and(|a| a.sealed);
     if let Some(info) = activity {
         menu.note(Tone::Heading, info.summary());
         if info.members.is_empty() {
-            menu.note(Tone::Body, "等待加入 · 可关闭管理页，请保留源标签");
+            menu.note(
+                Tone::Body,
+                if sealed {
+                    "接入已锁定 · 新连接和重连均被拒绝"
+                } else {
+                    "等待加入 · 可关闭管理页，请保留源标签"
+                },
+            );
         } else {
             menu.note(Tone::Body, format!("成员  {}", info.members.join(" · ")));
         }
@@ -244,32 +258,45 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
         menu.note(Tone::Hint, "未能读取状态，共享可能已结束");
         menu.note(Tone::Body, "输入 r 刷新，或按 Esc 返回");
     }
-    let missing = source
-        .peers()
-        .filter(|&app| !activity.is_some_and(|info| info.online(app)))
-        .count();
-    let action = if activity.is_none() {
-        "刷新并补齐其余四端".into()
-    } else if missing == 0 {
-        "四端已在线 · 再次核对".into()
+    if source.has_admission {
+        menu.choice(
+            'g',
+            if sealed { Tone::Alert } else { Tone::Focus },
+            if sealed {
+                "成员管理  ·  已锁定接入，移除成员或解锁"
+            } else {
+                "成员管理  ·  权限、锁定接入与移除"
+            },
+        );
     } else {
-        format!("补齐 {missing} 个终端")
-    };
-    menu.note(Tone::Body, "");
-    menu.choice(
-        '5',
-        Tone::Live,
-        format!("{action}    ·  跳过在线的同名终端"),
-    );
-    for (key, app) in ('6'..='9').zip(source.peers()) {
-        let name = ui::app_name(app);
-        let (tone, mark) = match activity {
-            Some(info) if info.online(app) => (Tone::Live, "● 在线  ·  另开一个镜像"),
-            _ => (Tone::Quiet, "○ 新开镜像"),
-        };
-        menu.choice(key, tone, format!("{name:<8} {mark}"));
+        menu.note(Tone::Body, "");
     }
-    menu.note(Tone::Body, "");
+    if !sealed {
+        let missing = source
+            .peers()
+            .filter(|&app| !activity.is_some_and(|info| info.online(app)))
+            .count();
+        let action = if activity.is_none() {
+            "刷新并补齐其余四端".into()
+        } else if missing == 0 {
+            "四端已在线 · 再次核对".into()
+        } else {
+            format!("补齐 {missing} 个终端")
+        };
+        menu.choice(
+            '5',
+            Tone::Live,
+            format!("{action}    ·  跳过在线的同名终端"),
+        );
+        for (key, app) in ('6'..='9').zip(source.peers()) {
+            let name = ui::app_name(app);
+            let (tone, mark) = match activity {
+                Some(info) if info.online(app) => (Tone::Live, "● 在线  ·  另开一个镜像"),
+                _ => (Tone::Quiet, "○ 新开镜像"),
+            };
+            menu.choice(key, tone, format!("{name:<8} {mark}"));
+        }
+    }
     if let Ok(Some(pair)) = pool::Pair::load()
         && let Ok(status) = browser::inspect(source.broker, &room.id, pool::Action::Inspect)
     {
@@ -290,7 +317,7 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
                     ui::access(role)
                 ),
             );
-        } else {
+        } else if !sealed {
             menu.choice(
                 'w',
                 Tone::Focus,
@@ -298,9 +325,11 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
             );
         }
     }
-    menu.choice('4', Tone::Quiet, "在此镜像");
-    menu.choice('1', Tone::Focus, "进入提案板");
-    menu.choice('2', Tone::Focus, "邀请中继协作者");
+    if !sealed {
+        menu.choice('4', Tone::Quiet, "在此镜像");
+        menu.choice('1', Tone::Focus, "进入提案板");
+        menu.choice('2', Tone::Focus, "邀请中继协作者");
+    }
     if source.has_controls {
         if room.role == Role::Edit {
             menu.choice('p', Tone::Quiet, "暂停共享输入  ·  仍可浏览和提案");
@@ -312,6 +341,104 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
     menu.choice('3', Tone::Alert, "结束共享    ·  保留源窗格");
     menu.note(Tone::Body, "");
     menu
+}
+
+// Keep each page immutable until the owner acts or refreshes. Display
+// names and page positions are never sent back as connection identifiers.
+fn members(source: &status::Source) -> RemoteResult<()> {
+    let mut page = 0;
+    let mut info = source.control(Control::Members)?;
+    loop {
+        let access = info.admission.as_ref().ok_or("成员管理不可用")?;
+        let mut menu = Menu::new("成员管理", source.room.title.clone());
+        menu.note(Tone::Heading, info.summary());
+        menu.note(Tone::Hint, "显示名由成员填写。连接编号只在本次共享中有效。");
+        let per_page = ui::size().1.saturating_sub(12).clamp(1, 8);
+        let pages = access.connections.len().div_ceil(per_page).max(1);
+        page = page.min(pages - 1);
+        let start = page * per_page;
+        let rows = &access.connections[start..(start + per_page).min(access.connections.len())];
+        if access.sealed {
+            menu.note(
+                Tone::Alert,
+                "已拒绝新连接和重连。选择一位成员可移除该连接。",
+            );
+        } else {
+            menu.note(
+                Tone::Body,
+                "允许加入。锁定后可单独移除成员，已有连接继续工作。",
+            );
+        }
+        for (i, c) in rows.iter().enumerate() {
+            let row = format!(
+                "#{}  ·  {}  ·  {}{}",
+                c.member,
+                ui::access(c.role),
+                if c.focused { "专注中  ·  " } else { "" },
+                c.name
+            );
+            if access.sealed {
+                menu.choice((b'1' + i as u8) as char, Tone::Quiet, row);
+            } else {
+                menu.note(Tone::Strong, row);
+            }
+        }
+        if pages > 1 {
+            menu.choice(
+                'n',
+                Tone::Quiet,
+                format!("下一页  ·  {}/{}  ·  b 上一页", page + 1, pages),
+            );
+        }
+        if access.sealed {
+            menu.choice('u', Tone::Alert, "解锁接入  ·  原有邀请和发布将重新生效");
+        } else {
+            menu.choice('l', Tone::Focus, "锁定接入  ·  暂时从共享池隐藏");
+        }
+        menu.choice('r', Tone::Quiet, "刷新成员");
+        let choice = menu.choose("选择操作 · 回车返回", ask)?;
+        info = match choice.as_str() {
+            "" | "q" => return Ok(()),
+            "r" => source.control(Control::Members)?,
+            "n" => {
+                page = (page + 1) % pages;
+                continue;
+            }
+            "b" => {
+                page = (page + pages - 1) % pages;
+                continue;
+            }
+            "l" if !access.sealed => source.control(Control::Seal { sealed: true })?,
+            "u" if access.sealed => {
+                if ask("有效邀请与发布均可再次加入，输入 open 解锁")? != "open" {
+                    continue;
+                }
+                source.control(Control::Seal { sealed: false })?
+            }
+            number if access.sealed => {
+                let Some(c) = number
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| rows.get(i))
+                else {
+                    continue;
+                };
+                let prompt = format!("移除连接 #{}（{}），输入 remove 确认", c.member, c.name);
+                if ask(&prompt)? != "remove" {
+                    continue;
+                }
+                match source.control(Control::Remove { member: c.member }) {
+                    Ok(info) => info,
+                    Err(error) => {
+                        ask(&format!("移除未确认 · {error} · 回车刷新"))?;
+                        source.control(Control::Members)?
+                    }
+                }
+            }
+            _ => continue,
+        };
+    }
 }
 
 fn existing(room: &Summary) -> RemoteResult<bool> {
@@ -332,6 +459,10 @@ fn existing(room: &Summary) -> RemoteResult<bool> {
             .as_str()
         {
             "r" => continue,
+            "g" if source.has_admission => {
+                members(&source)?;
+                continue;
+            }
             "w" => {
                 let pair = pool::Pair::required()?;
                 if confirm_pool(&pair.peer, room.role, &room.title)? {

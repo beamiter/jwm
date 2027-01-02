@@ -116,6 +116,11 @@ struct Room {
     board: Mutex<Board>,
 }
 
+struct Member {
+    name: String,
+    role: Role,
+}
+
 // Only operations on the same pane serialize. No global catalog lock is
 // held while waiting for the UI thread, a relay or a client.
 struct Board {
@@ -127,7 +132,8 @@ struct Board {
     proposals: Vec<Proposal>,
     next_proposal: u64,
     proposal_revision: u64,
-    members: BTreeMap<u64, String>,
+    members: BTreeMap<u64, Member>,
+    sealed: bool,
     next_member: u64,
     focus: InputFocus,
     input_paused: bool,
@@ -256,9 +262,7 @@ struct Seen {
 impl Drop for Participant {
     fn drop(&mut self) {
         let mut board = self.room.board.lock().unwrap();
-        board.focus.release(self.member);
-        board.members.remove(&self.member);
-        board.revision += 1;
+        board.remove(self.member);
     }
 }
 
@@ -291,11 +295,11 @@ impl Hub {
 
     fn pool(&self, id: &str, action: pool::Action) -> Response {
         if let pool::Action::Publish { role, peer } = action {
-            if !matches!(
-                self.control(id, Some(Control::Inspect)),
-                Response::Activity(_)
-            ) {
+            let Response::Activity(info) = self.control(id, Some(Control::Members)) else {
                 return Response::error(ENDED);
+            };
+            if info.admission.is_none_or(|a| a.sealed) {
+                return Response::error("已锁定接入，请先解锁再发布");
             }
             let mut pool = self.pool.lock().unwrap();
             let Some(room) = self.rooms.lock().unwrap().get(id).cloned() else {
@@ -335,6 +339,7 @@ impl Hub {
             sessions,
             has_activity: true,
             has_controls: true,
+            has_admission: true,
         }
     }
 
@@ -380,18 +385,44 @@ impl Hub {
                 }
                 *expires += Duration::from_secs(60 * minutes);
             }
-            Some(Control::Inspect) | None => {}
+            Some(Control::Seal { sealed }) => board.sealed = sealed,
+            Some(Control::Remove { member }) => {
+                if !board.sealed {
+                    return Response::error("请先锁定接入，防止成员自动重连");
+                }
+                if !board.remove(member) {
+                    return Response::error("此连接已离开，请刷新成员列表");
+                }
+            }
+            Some(Control::Inspect | Control::Members) | None => {}
         }
         Response::Activity(Activity {
             id: room.summary.id.clone(),
-            members: board.members.values().cloned().collect(),
+            members: board.members.values().map(|m| m.name.clone()).collect(),
             focus: board
                 .focus
                 .holder()
-                .map(|member| board.members[&member].clone()),
+                .map(|member| board.members[&member].name.clone()),
             proposal_count: board.proposals.len(),
             remaining_seconds: Some(expires.saturating_duration_since(now).as_secs()),
             input_paused: action.is_some().then_some(board.input_paused),
+            admission: matches!(
+                action,
+                Some(Control::Members | Control::Seal { .. } | Control::Remove { .. })
+            )
+            .then(|| Admission {
+                sealed: board.sealed,
+                connections: board
+                    .members
+                    .iter()
+                    .map(|(&member, m)| ConnectionInfo {
+                        member,
+                        name: m.name.clone(),
+                        role: m.role,
+                        focused: board.focus.holder() == Some(member),
+                    })
+                    .collect(),
+            }),
         })
     }
 
@@ -449,6 +480,7 @@ impl Hub {
                 next_proposal: 1,
                 proposal_revision: 0,
                 members: BTreeMap::new(),
+                sealed: false,
                 next_member: 1,
                 focus: InputFocus::default(),
                 input_paused: false,
@@ -491,23 +523,27 @@ impl Hub {
             return Err("participant name required (max 48 bytes)");
         }
         let room = self.rooms.lock().unwrap().get(id).cloned().ok_or(ENDED)?;
+        let role = room.summary.role.min(role);
         let member = {
             let mut board = room.board.lock().unwrap();
             if !self.live(&room) {
                 return Err(ENDED);
+            }
+            if board.sealed {
+                return Err("源端已锁定接入，暂不接受新连接");
             }
             if board.members.len() >= MAX_PEOPLE {
                 return Err("session full");
             }
             let member = board.next_member;
             board.next_member += 1;
-            board.members.insert(member, name);
+            board.members.insert(member, Member { name, role });
             board.revision += 1;
             member
         };
         Ok(Participant {
             member,
-            role: room.summary.role.min(role),
+            role,
             room,
             seen: None,
             published: None,
@@ -585,6 +621,17 @@ enum RefreshError {
 }
 
 impl Board {
+    // Match only the monotonically allocated number in this room. Removal
+    // and ordinary disconnect can race, and must release focus exactly once.
+    fn remove(&mut self, member: u64) -> bool {
+        if self.members.remove(&member).is_none() {
+            return false;
+        }
+        self.focus.release(member);
+        self.revision += 1;
+        true
+    }
+
     fn unlocked(&mut self, room: &Room) -> bool {
         self.poll = None;
         if self.guard.check().is_ok() {
@@ -666,10 +713,113 @@ impl Participant {
         }
     }
 
+    fn project(
+        &mut self,
+        board: &mut Board,
+        room: &Room,
+        known: &str,
+        incremental: bool,
+        force_reply: bool,
+    ) -> Response {
+        // Keep the write lease live, but do not resend up to 32 KiB of
+        // proposals to every idle guest five times per second.
+        let published = Published::next(
+            self.published.as_ref(),
+            board.turn,
+            board.last_pause,
+            self.role == Role::Edit && board.frame.writable && !board.input_paused,
+        );
+        let writable = published.writable;
+        let send_frame = known != board.frame.revision
+            || self
+                .published
+                .as_ref()
+                .is_none_or(|p| p.writable != writable);
+        // Compute each screen index once, only for opted-in readers.
+        // Keep each participant's own baseline across skipped polls.
+        let previous_index = self.index.take();
+        if incremental {
+            self.index = Some(
+                board
+                    .index
+                    .get_or_insert_with(|| Arc::new(stream::Index::new(&board.frame)))
+                    .clone(),
+            );
+        }
+        if !force_reply
+            && let Some(previous) = &mut self.seen
+            && !send_frame
+            && previous.turn == board.turn
+            && previous.revision == board.revision
+            && previous.focus_epoch == board.focus.epoch
+        {
+            previous.when = Instant::now();
+            return Response::Unchanged;
+        }
+        let proposals_changed = self.sent_proposals != board.proposal_revision;
+        self.sent_proposals = board.proposal_revision;
+        self.remember(&board.frame.history_cursor);
+        self.seen = Some(Seen {
+            revision: board.revision,
+            focus_epoch: board.focus.epoch,
+            when: Instant::now(),
+            turn: board.turn,
+            alternate: board.frame.alternate,
+        });
+        // A static PTY keeps its revision across a permission change.
+        // Send the new effective grant even after a history request or busy poll.
+        self.published = Some(published);
+        let members = board.members.values().map(|m| m.name.clone()).collect();
+        let focus = board.focus.holder().map(|member| Focus {
+            holder: board.members[&member].name.clone(),
+            mine: member == self.member,
+        });
+        if let Some(index) = &self.index {
+            let (frame, slots) = if send_frame {
+                let (mut frame, slots) =
+                    index.encode(&board.frame, known, previous_index.as_deref());
+                frame.writable = writable;
+                (Some(frame), slots)
+            } else {
+                (None, vec![])
+            };
+            return Response::Update(stream::Update {
+                id: room.summary.id.clone(),
+                base: known.to_owned(),
+                members,
+                focus,
+                turn: board.turn,
+                proposals: proposals_changed.then(|| board.proposals.clone()),
+                frame,
+                slots,
+            });
+        }
+        let frame = send_frame.then(|| {
+            let mut frame = board.frame.clone();
+            frame.writable = writable;
+            frame
+        });
+        Response::State(State {
+            id: room.summary.id.clone(),
+            title: room.summary.title.clone(),
+            role: self.role,
+            members,
+            focus,
+            turn: board.turn,
+            proposals: board.proposals.clone(),
+            frame,
+        })
+    }
+
     fn handle(&mut self, hub: &Hub, request: Request) -> Response {
         let room = self.room.clone();
         let arrived = Instant::now();
         let mut board = room.board.lock().unwrap();
+        // An owner removal fences every operation including history and
+        // combined writes, even if the client kept its socket open.
+        if !board.members.contains_key(&self.member) {
+            return Response::error(ENDED);
+        }
         let started = Instant::now();
         let batch = board.poll.filter(|poll| {
             matches!(request, Request::Poll { .. })
@@ -679,9 +829,43 @@ impl Participant {
         if !hub.live(&room) || (batch.is_none() && !board.unlocked(&room)) {
             return Response::error(ENDED);
         }
-        board.focus.expire(Instant::now());
+        let admitted = Instant::now();
+        if !hub.live(&room) {
+            return Response::error(ENDED);
+        }
+        board.focus.expire(admitted);
+        // Normalize before *any* permission, pause, focus or freshness check.
+        let (request, sync) = match request {
+            Request::WriteSync {
+                base,
+                input,
+                turn,
+                generation,
+                alternate,
+            } => {
+                if !stream::valid_revision(&base)
+                    || self
+                        .index
+                        .as_ref()
+                        .is_none_or(|index| !index.matches(&base))
+                {
+                    return Response::error("invalid frame revision");
+                }
+                (
+                    Request::Write {
+                        input,
+                        turn,
+                        generation,
+                        alternate,
+                    },
+                    Some(base),
+                )
+            }
+            request => (request, None),
+        };
         match request {
             Request::Poll { known } => {
+                let probe = stream::sync_probe(&known);
                 let base = stream::local_base(&known);
                 let known = base.unwrap_or(&known);
                 let refreshed = match batch {
@@ -707,94 +891,7 @@ impl Participant {
                         RefreshError::Ended => Response::error(ENDED),
                     };
                 }
-                // Keep the write lease live, but do not resend up to 32 KiB of
-                // proposals to every idle guest five times per second.
-                let published = Published::next(
-                    self.published.as_ref(),
-                    board.turn,
-                    board.last_pause,
-                    self.role == Role::Edit && board.frame.writable && !board.input_paused,
-                );
-                let writable = published.writable;
-                let send_frame = known != board.frame.revision
-                    || self
-                        .published
-                        .as_ref()
-                        .is_none_or(|p| p.writable != writable);
-                // Compute each screen index once, only for opted-in readers.
-                // Keep each participant's own baseline across skipped polls.
-                let previous_index = self.index.take();
-                if base.is_some() {
-                    let board = &mut *board;
-                    self.index = Some(
-                        board
-                            .index
-                            .get_or_insert_with(|| Arc::new(stream::Index::new(&board.frame)))
-                            .clone(),
-                    );
-                }
-                if let Some(previous) = &mut self.seen
-                    && !send_frame
-                    && previous.turn == board.turn
-                    && previous.revision == board.revision
-                    && previous.focus_epoch == board.focus.epoch
-                {
-                    previous.when = Instant::now();
-                    return Response::Unchanged;
-                }
-                let proposals_changed = self.sent_proposals != board.proposal_revision;
-                self.sent_proposals = board.proposal_revision;
-                self.remember(&board.frame.history_cursor);
-                self.seen = Some(Seen {
-                    revision: board.revision,
-                    focus_epoch: board.focus.epoch,
-                    when: Instant::now(),
-                    turn: board.turn,
-                    alternate: board.frame.alternate,
-                });
-                // A static PTY keeps its revision across a permission change.
-                // Send the new effective grant even after a history request or busy poll.
-                self.published = Some(published);
-                let members = board.members.values().cloned().collect();
-                let focus = board.focus.holder().map(|member| Focus {
-                    holder: board.members[&member].clone(),
-                    mine: member == self.member,
-                });
-                if let Some(index) = &self.index {
-                    let (frame, slots) = if send_frame {
-                        let (mut frame, slots) =
-                            index.encode(&board.frame, known, previous_index.as_deref());
-                        frame.writable = writable;
-                        (Some(frame), slots)
-                    } else {
-                        (None, vec![])
-                    };
-                    return Response::Update(stream::Update {
-                        id: room.summary.id.clone(),
-                        base: known.to_owned(),
-                        members,
-                        focus,
-                        turn: board.turn,
-                        proposals: proposals_changed.then(|| board.proposals.clone()),
-                        frame,
-                        slots,
-                    });
-                }
-                let frame = send_frame.then(|| {
-                    let mut frame = board.frame.clone();
-                    frame.writable = writable;
-                    frame
-                });
-                Response::State(State {
-                    id: room.summary.id.clone(),
-                    title: room.summary.title.clone(),
-                    role: self.role,
-                    members,
-                    focus,
-                    turn: board.turn,
-                    proposals: board.proposals.clone(),
-                    frame,
-                })
+                self.project(&mut board, &room, known, base.is_some(), probe)
             }
             Request::History { cursor } => {
                 self.seen = None;
@@ -830,7 +927,7 @@ impl Participant {
                 let id = board.next_proposal;
                 board.next_proposal += 1;
                 board.proposals_changed();
-                let author = board.members[&self.member].clone();
+                let author = board.members[&self.member].name.clone();
                 board.proposals.push(Proposal {
                     id,
                     author,
@@ -906,6 +1003,20 @@ impl Participant {
                 match reply {
                     wire::Reply::Accepted => {
                         board.focus.accepted(self.member, Instant::now());
+                        // One admission, one write, one receipt. Return an immediate
+                        // projection only within this display frame. Never transfer
+                        // this check to a future poll or a different connection.
+                        if let Some(base) = sync
+                            && admitted.elapsed() < COALESCE
+                            && hub.live(&room)
+                            && board.refresh(hub, &room, true).is_ok()
+                            && admitted.elapsed() < COALESCE
+                            && hub.live(&room)
+                        {
+                            return self.project(&mut board, &room, &base, true, true);
+                        }
+                        // A busy/slow pane must not turn a successful write into
+                        // a retry. The ordinary poll will check the lock again.
                         Response::Ok
                     }
                     wire::Reply::Unconfirmed => {

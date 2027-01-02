@@ -583,19 +583,28 @@ Forge, Ember and Aether. Any of the five can host. On Linux, use the existing
 terminal phone service or start `jwm-remote terminal session serve --allow-input`
 in a separate terminal. Omit `--allow-input` for viewing and proposals only.
 
-**From the tab menu**, right-click the source tab and choose **Share / Manage
-Session…**. Check the selected pane and preview. For editing, choose `3`, type
+**From the tab menu**, right-click the source tab and choose **Share to Pool /
+Manage…**. Check the selected pane and preview. For editing, choose `3`, type
 `edit` to confirm and press Enter to accept the default name. The management
 page shows online names, input focus, proposal count and time left. Click
 **5** to open missing mirrors, or choose **Ember** for one new Ember window.
 You can also use the arrow keys and Enter, or type the number or app name.
-Keep the source tab open. To join in an existing window, use **Mirror Shared
-Session** there.
+Keep the source tab open. To join, choose **Probe Session Pool…** on another tab.
+Press **/** to filter by title, app, access or availability. For example,
+`app:frost role:edit is:free` finds Frost shares with editing access and room
+for another connection. Use **m** to select across pages, **s** to review
+and **o** to open up to eight sessions in separate windows.
 
-When a log scrolls, each mirror can reuse rows from its own last screen.
-This works automatically for local sessions and invitations. Connections
-through a previous client, invitation host or broker keep using full frames.
-Scripts reading `watch` or `agent` still receive complete JSON snapshots.
+With a paired desktop, publish for viewing (**v**), proposals (**t**) or
+editing (**w**). Check the device name before confirming. One publication
+supports up to four concurrent mirrors when both ends are updated.
+Individual invitation files still allow one connection at a time.
+**x** withdraws the publication while keeping local mirrors connected.
+
+Each mirror can reuse unchanged rows as output scrolls. Updated editors and
+agents can receive the next screen with the input receipt, saving a round
+trip. Older peers keep their existing synchronization mode. Scripts reading
+`watch` or `agent` still receive complete JSON snapshots.
 
 ### Open the other four terminals from the command line
 
@@ -638,9 +647,15 @@ available. Press **Esc** to return. This local setting survives reconnection
 and leaves everyone else's permissions unchanged. **Ctrl+T**
 reserves shared input until release, disconnect or 30 seconds without typing.
 **Ctrl+G** toggles the proposal board. **Ctrl+Q** detaches one mirror.
+Use **Ctrl+]** if the terminal intercepts Ctrl+Q.
 `jterm-phone session stop "$sid"` ends the share and keeps the source running.
 Mirrors try to rejoin for 15 seconds after a connection loss. Check the
 recovered screen and press Ctrl+G to resume.
+
+**Ctrl+N** replays recent screens, including full-screen programs that have
+already exited. Step with ← and →, search one frame with Ctrl+F and return
+with Esc. Each window keeps up to two minutes or 256 frames in memory with
+a budget of about 8 MiB. Replay pauses capture. Ctrl+U clears older frames.
 
 **Ctrl+B** freezes the local viewport while the source and other mirrors
 keep running. Use the arrows to scroll, PgUp to load older history and
@@ -656,6 +671,12 @@ wait for the live header before typing. Keys buffered during the transition
 are discarded. Editable mirrors support modified arrows such as Shift+Left,
 function keys and Alt+letter on current terminal builds.
 
+From the source management page, choose **g** then **l** to block new joins
+and reconnects. Existing members keep their permissions. Select a connection
+by number and confirm with `remove` to disconnect it. Use **u** then `open`
+on the members page to reopen access. Valid invitations and publications
+will work again, including for previously removed members.
+
 To keep the screen and proposals live while taking back shared input, run
 `jterm-phone session pause "$sid"` or select **p** in the management tab.
 The local keyboard and paired phone remain independent. Choose **u** and
@@ -665,7 +686,7 @@ restored mirror and press Ctrl+G before typing. Use **+** or
 Up to 24 hours may remain. Existing invitations follow the new expiry.
 
 The `join` command opens the board and `agent` streams JSON in both directions.
-Each relay guest gets a separate, revocable invitation. See
+You can also issue a separate, revocable invitation to each relay guest. See
 [五终端共享会话](docs/terminal-session.zh-CN.md) for pane selection, JWM tiling
 and relay setup.
 

@@ -123,11 +123,12 @@ impl View {
         };
         let mut title = format!("  镜像 {:.8} · {}{crop}", state.id, state.title);
         let full = format!(
-            "  在线 {online}  ^G 提案 {proposals}{focus}  ^B 回看  ^P 列表  ^F 搜索  ^O 帮助  ^Q 退出 "
+            "  在线 {online}  ^G 提案 {proposals}{focus}  ^B 回看  ^N 回放  ^P 列表  ^F 搜索  ^O 帮助  ^Q 退出 "
         );
         let expanded = full.replace('^', "Ctrl+");
-        let short =
-            format!("  {online}人  ^G 提案{proposals}  ^B 回看  ^P 列表  ^O 帮助  ^Q 退出 ");
+        let short = format!(
+            "  {online}人  ^G 提案{proposals}  ^B 回看  ^N 回放  ^P 列表  ^O 帮助  ^Q 退出 "
+        );
         let compact = format!(" {online}人 ^G提案{proposals} ^B回看 ^P列表 ^O帮助 ^Q退出 ");
         let tiny = format!(" {online}人 ^G提案 ^O帮助 ^Q退出 ");
         let free = width.saturating_sub(label.width() + 2);
@@ -284,6 +285,8 @@ impl View {
         );
         add(None, &members);
         add(None, "Ctrl+B   全屏回看  ·  ↑↓ 逐行  ·  End 实时");
+        add(None, "Ctrl+N   画面回放  ·  ←→ 逐帧  ·  Esc 实时");
+        add(None, "         本机暂存最近两分钟  ·  回放中 Ctrl+U 清空");
         add(None, "Ctrl+F   本地搜索  ·  PgUp 载入更早的历史");
         add(None, "Tab      搜索时切换英文大小写匹配");
         if state.role != Role::View {
@@ -346,23 +349,8 @@ impl View {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::state;
+    use super::super::tests::{cells, state};
     use super::*;
-
-    fn cells(line: &str) -> usize {
-        let mut visible = String::new();
-        let mut escape = false;
-        for ch in line.chars() {
-            if ch == '\x1b' {
-                escape = true;
-            } else if escape {
-                escape = ch != 'm';
-            } else {
-                visible.push(ch);
-            }
-        }
-        visible.width()
-    }
 
     #[test]
     fn narrow_headers_and_info_do_not_wrap_into_the_shared_grid() {

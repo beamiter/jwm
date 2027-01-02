@@ -78,7 +78,16 @@ pub(super) fn run(session: Option<&str>, targets: Targets, json: bool) -> Remote
         None
     };
     let mut monitor = Monitor::new(&source);
-    let before = missing.then(|| monitor.read()).transpose()?;
+    let before = (missing || source.has_admission)
+        .then(|| monitor.read())
+        .transpose()?;
+    if before
+        .as_ref()
+        .and_then(|a| a.admission.as_ref())
+        .is_some_and(|a| a.sealed)
+    {
+        return Err("已锁定接入，请先解锁再打开新镜像".into());
+    }
     let mut report = Report {
         id: source.room.id.clone(),
         opened: vec![],
@@ -87,7 +96,7 @@ pub(super) fn run(session: Option<&str>, targets: Targets, json: bool) -> Remote
         pending: vec![],
     };
     for app in targets.select(source.pane.app).0 {
-        if before.as_ref().is_some_and(|info| info.online(app)) {
+        if missing && before.as_ref().is_some_and(|info| info.online(app)) {
             report.skipped.push(app);
             continue;
         }
