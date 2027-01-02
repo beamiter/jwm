@@ -12,6 +12,7 @@ Use --stream 500 --hold 2 to send text and interrupt each PTY while
 Use --fresh-login --jwm PATH to repeat a full private desktop login.
 Use --pause-resume to suspend sharing while typing and while reading history.
 Use --check-counts to verify the relay check while closing test tabs.
+Use --chords to verify custom combinations through the managed /terminal route.
 Use --codex PATH --jwm PATH to tap through an offline Codex reply. Choose
 --codex-view inline for touch history, or legacy-frost for a pre-upgrade
 Frost in the test bin directory. The default tests full-screen pagination.
@@ -480,6 +481,18 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone, sp
             page.tap('#sheet-body button.primary')
             message = f'手机测试 {n} · {app} 中文🌍'
             page.fill('#text', message)
+            if options.chords:
+                page.tap('#chord-open:enabled')
+                page.tap('#modifiers [data-mod="shift"]')
+                page.tap('#chord-keys [data-chord="left"]:enabled')
+                page.tap('#modifiers [data-mod="ctrl"]:enabled')
+                page.tap('#chord-pages [data-page="letters"]')
+                page.tap('#chord-keys [data-chord="p"]:enabled')
+                page.wait_for_selector('#chord-keys button:enabled')
+                page.tap('#chord-close')
+                assert page.input_value('#text') == message
+                expected[app] += b'\x1b[1;2D\x10'
+                wait('PTY Shift+Left, Ctrl+P', lambda: report.read_bytes() == expected[app], daemon)
             if options.stream:
                 if options.hold:
                     page.wait_for_timeout(round(1000 * options.hold))
@@ -522,7 +535,7 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone, sp
         perf = cdp.send('Performance.getMetrics')['metrics']
         heap = next(v['value'] for v in perf if v['name'] == 'JSHeapUsedSize')
         print(json.dumps(dict(round=n, elapsed_s=round(time.monotonic() - since),
-             writes=n * 10, browser_heap_mib=round(heap / 2**20, 1),
+             writes=n * len(apps) * (4 if options.chords else 2), browser_heap_mib=round(heap / 2**20, 1),
              worker=stats(daemon), relay=stats(relay),
              tap_median_ms=statistics.median(acknowledgements[-5:]))), flush=True)
         if n == 1 and options.browser_away:
@@ -566,7 +579,7 @@ def exercise(*, binary, work, env, cleanup, relay, bookmark, wm, page, phone, sp
 
     finish()
     timings = sorted(acknowledgements)
-    print(f'PASS {options.rounds} rounds, {len(timings) * 2} exact inputs, '
+    print(f'PASS {options.rounds} rounds, {len(timings) * (4 if options.chords else 2)} exact inputs, '
           f'tap p50/p95 {statistics.median(timings)}/{timings[(len(timings)*95-1)//100]} ms',
           flush=True)
 
@@ -595,6 +608,7 @@ def main():
     parser.add_argument('--aether-scrollback', type=int,
                         help='physical rows kept by the private Aether fixture, e.g. 4096 for long wrapped replies')
     parser.add_argument('--rounds', type=int, default=1)
+    parser.add_argument('--chords', action='store_true', help='tap Shift+Left and Ctrl+P on each real PTY')
     parser.add_argument('--hold', type=float, default=0, help='seconds to keep each live pane open')
     parser.add_argument('--stream', type=int, default=0, metavar='LINES_PER_SEC',
                         help='produce 25–5000 lines/second under the draft until Ctrl+C')

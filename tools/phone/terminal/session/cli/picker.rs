@@ -2,7 +2,8 @@
 //! every action below uses the full UUID from the exact list the user saw.
 use super::*;
 use crate::phone::terminal::APPS;
-use unicode_width::UnicodeWidthStr;
+use ui::Tone;
+use viewer::menu::Menu;
 
 fn ask(prompt: &str) -> RemoteResult<String> {
     print!("{prompt} ");
@@ -28,26 +29,30 @@ fn join(session: Option<String>, invite: Option<PathBuf>) -> RemoteResult<()> {
     })))
 }
 
-fn role(limit: Role) -> RemoteResult<Option<Role>> {
-    println!("  1  只读    查看画面、历史和提案");
+fn role(limit: Role, mut menu: Menu) -> RemoteResult<Option<Role>> {
+    menu.note(Tone::Body, "");
+    menu.choice('1', Tone::Quiet, "只读    查看画面、历史和提案");
     if limit >= Role::Propose {
-        println!("  2  提案    还可提出方案，提案不会送入终端");
+        menu.choice('2', Tone::Focus, "提案    讨论方案，不执行命令");
     }
     if limit == Role::Edit {
-        println!("  3  编辑    还可输入、执行命令，拥有该终端的账户权限");
+        menu.choice('3', Tone::Alert, "编辑    可用源账户执行命令");
     }
-    Ok(match ask("选择权限 · 直接回车取消")?.as_str() {
-        "1" => Some(Role::View),
-        "2" if limit >= Role::Propose => Some(Role::Propose),
-        "3" if limit == Role::Edit && ask("确认授予命令执行权限，请输入 edit")? == "edit" => {
-            Some(Role::Edit)
-        }
-        _ => None,
-    })
+    menu.note(Tone::Body, "");
+    Ok(
+        match menu.choose("选择权限 · 直接回车取消  ›", ask)?.as_str() {
+            "1" => Some(Role::View),
+            "2" if limit >= Role::Propose => Some(Role::Propose),
+            "3" if limit == Role::Edit && ask("确认授予命令执行权限，请输入 edit")? == "edit" => {
+                Some(Role::Edit)
+            }
+            _ => None,
+        },
+    )
 }
 
 fn invite(room: &Summary) -> RemoteResult<()> {
-    let Some(role) = role(room.role)? else {
+    let Some(role) = role(room.role, Menu::new("邀请协作者", room.title.clone()))? else {
         return Ok(());
     };
     println!("每位同时在线的协作者使用不同的中继 ID。双方需要已有的 JWM 中继配置。");
@@ -68,18 +73,23 @@ fn invite(room: &Summary) -> RemoteResult<()> {
 }
 
 fn preview(app: wire::App, pane: &wire::Pane) -> RemoteResult<Option<Summary>> {
-    let response = Client::connect(app)?.exchange(Request::Preview {
+    let response = setup_request(app, || Request::Preview {
         pane: pane.id.clone(),
     })?;
-    let Response::Preview { frame } = response.result()? else {
+    let Response::Preview { frame } = response else {
         return Err("missing pane preview".into());
     };
-    println!(
-        "\n{}  PID {}  #{}  ·  末尾预览",
-        pane.app.name(),
-        pane.pid,
-        pane.number
+    let mut menu = Menu::new(
+        "共享预览",
+        format!(
+            "{}  #{}  ·  PID {}",
+            ui::app_name(pane.app),
+            pane.number,
+            pane.pid
+        ),
     );
+    menu.note(Tone::Heading, "最近的输出");
+    let (width, height) = ui::size();
     let lines: Vec<_> = frame
         .rows
         .iter()
@@ -87,22 +97,31 @@ fn preview(app: wire::App, pane: &wire::Pane) -> RemoteResult<Option<Summary>> {
         .filter(|s| !s.trim().is_empty())
         .collect();
     if lines.is_empty() {
-        println!("  （空白窗格）");
+        menu.note(Tone::Body, "  （空白窗格）");
     }
-    for line in &lines[lines.len().saturating_sub(6)..] {
-        let short = viewer::slice(line, 0, 68);
-        println!("  │ {short}{}", if line.width() > 68 { "…" } else { "" });
+    for line in &lines[lines
+        .len()
+        .saturating_sub(height.saturating_sub(10).clamp(1, 6))..]
+    {
+        menu.note(
+            Tone::Body,
+            format!("  │ {}", ui::fit(line, width.saturating_sub(5).min(88))),
+        );
     }
-    println!("共享范围包括本窗格的实时输出和可回看的历史。请先核对内容。");
-    let Some(role) = role(if frame.writable {
-        Role::Edit
-    } else {
-        Role::Propose
-    })?
+    menu.note(Tone::Body, "");
+    menu.note(Tone::Hint, "会共享实时输出和历史，请先核对内容。");
+    let Some(role) = role(
+        if frame.writable {
+            Role::Edit
+        } else {
+            Role::Propose
+        },
+        menu,
+    )?
     else {
         return Ok(None);
     };
-    let default = format!("{} · #{}", pane.app.name(), pane.number);
+    let default = format!("{} · #{}", ui::app_name(pane.app), pane.number);
     let title = ask(&format!("会话名 [{default}]"))?;
     let room = share(
         app,
@@ -127,60 +146,131 @@ pub(super) fn interactive<T>(result: RemoteResult<T>) -> RemoteResult<T> {
     result
 }
 
-fn existing(room: &Summary) -> RemoteResult<bool> {
-    let accent = |s: &str| {
-        if io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-            format!("\x1b[1;36m{s}\x1b[0m")
+fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
+    let room = &source.room;
+    let heading = if activity.is_some() {
+        "共享中"
+    } else {
+        "状态待确认"
+    };
+    let mut menu = Menu::new(heading, room.title.clone());
+    menu.note(
+        Tone::Strong,
+        format!(
+            "{} #{}  ·  {}  ·  {}",
+            ui::app_name(source.pane.app),
+            source.pane.number,
+            ui::access(room.role),
+            &room.id[..8]
+        ),
+    );
+    if let Some(info) = activity {
+        menu.note(Tone::Heading, info.summary());
+        if info.members.is_empty() {
+            menu.note(Tone::Body, "等待加入 · 可关闭管理页，请保留源标签");
         } else {
-            s.to_owned()
+            menu.note(Tone::Body, format!("成员  {}", info.members.join(" · ")));
         }
-    };
-    let role = match room.role {
-        Role::View => "只读",
-        Role::Propose => "提案",
-        Role::Edit => "可编辑",
-    };
-    println!(
-        "\n{}  {}  ·  {role}  ·  {}",
-        accent("共享中"),
-        room.title,
-        &room.id[..8]
-    );
-    println!(
-        "\n{}  anvil   forge   ember   frost   aether",
-        accent("打开镜像")
-    );
-    println!(
-        "          输入 {} 同时打开其余四端，或用 {} 指定多端。",
-        accent("all"),
-        accent("ember,forge")
-    );
-    println!("\n其他操作  1 提案协作    2 邀请中继协作者    3 结束共享    4 在此镜像");
-    match ask("输入目标应用或操作编号 · 回车返回  ›")?.as_str() {
-        "1" => join(Some(room.id.clone()), None)?,
-        "2" => invite(room)?,
-        "3" if ask("结束会断开所有协作者，原窗格继续运行。输入 stop 确认")? == "stop" =>
-        {
-            super::run(Some(Action::Stop {
-                session: room.id.clone(),
-                json: false,
-            }))?;
-        }
-        "4" => {
-            Target {
-                session: Some(room.id.clone()),
-                name: "mirror".into(),
-                invite: None,
-                relay_key_file: None,
-            }
-            .mirror()?;
-        }
-        value if !value.is_empty() && value != "3" => {
-            open::run(&room.id, open::targets(value)?, false)?;
-        }
-        _ => return Ok(false),
+    } else {
+        menu.note(Tone::Hint, "未能读取状态，共享可能已结束");
+        menu.note(Tone::Body, "输入 r 刷新，或按 Esc 返回");
     }
-    Ok(true)
+    let missing = source
+        .peers()
+        .filter(|&app| !activity.is_some_and(|info| info.online(app)))
+        .count();
+    let action = if activity.is_none() {
+        "刷新并补齐其余四端".into()
+    } else if missing == 0 {
+        "四端已在线 · 再次核对".into()
+    } else {
+        format!("补齐 {missing} 个终端")
+    };
+    menu.note(Tone::Body, "");
+    menu.choice(
+        '5',
+        Tone::Live,
+        format!("{action}    ·  跳过在线的同名终端"),
+    );
+    for (key, app) in ('6'..='9').zip(source.peers()) {
+        let name = ui::app_name(app);
+        let (tone, mark) = match activity {
+            Some(info) if info.online(app) => (Tone::Live, "● 在线  ·  另开一个镜像"),
+            _ => (Tone::Quiet, "○ 新开镜像"),
+        };
+        menu.choice(key, tone, format!("{name:<8} {mark}"));
+    }
+    menu.note(Tone::Body, "");
+    menu.choice('4', Tone::Quiet, "在此镜像");
+    menu.choice('1', Tone::Focus, "进入提案板");
+    menu.choice('2', Tone::Focus, "邀请中继协作者");
+    menu.choice('r', Tone::Quiet, "刷新在线状态");
+    menu.choice('3', Tone::Alert, "结束共享    ·  保留源窗格");
+    menu.note(Tone::Body, "");
+    menu
+}
+
+fn existing(room: &Summary) -> RemoteResult<bool> {
+    let source = status::Source::find(Some(&room.id))?;
+    loop {
+        let activity = source.activity();
+        if let Err(error) = &activity {
+            println!("成员暂不可用 · {error}");
+        }
+        let mut menu = action_menu(&source, activity.as_ref().ok());
+        if source.has_activity {
+            let origin = source.clone();
+            menu.update_with(move || action_menu(&origin, origin.activity().as_ref().ok()));
+        }
+        match menu
+            .choose("输入编号或应用名 · 回车返回  ›", ask)?
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "r" => continue,
+            "1" => join(Some(room.id.clone()), None)?,
+            "2" => invite(room)?,
+            "3" => {
+                if ask("结束会断开所有协作者，原窗格继续运行。输入 stop 确认")? != "stop"
+                {
+                    return Ok(false);
+                }
+                super::run(Some(Action::Stop {
+                    session: room.id.clone(),
+                    json: false,
+                }))?;
+            }
+            "4" => {
+                Target {
+                    session: Some(room.id.clone()),
+                    name: "mirror".into(),
+                    invite: None,
+                    relay_key_file: None,
+                }
+                .mirror()?;
+            }
+            "" | "q" => return Ok(false),
+            value => {
+                let targets = match value {
+                    "5" | "all" | "missing" => open::Targets::Missing,
+                    "6" | "7" | "8" | "9" => {
+                        let index = usize::from(value.as_bytes()[0] - b'6');
+                        let app = source.peers().nth(index).ok_or("目标应用不可用")?;
+                        open::targets(app.name())?
+                    }
+                    _ => match open::targets(value) {
+                        Ok(targets) => targets,
+                        Err(_) => {
+                            println!("未识别目标。输入 5 补齐，或输入列表中的编号。");
+                            continue;
+                        }
+                    },
+                };
+                open::run(Some(&room.id), targets, false)?;
+            }
+        }
+        return Ok(true);
+    }
 }
 
 pub(super) fn manage(id: &str) -> RemoteResult<()> {

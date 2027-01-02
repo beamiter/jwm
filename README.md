@@ -585,9 +585,12 @@ in a separate terminal. Omit `--allow-input` for viewing and proposals only.
 
 **From the tab menu**, right-click the source tab and choose **Share / Manage
 Session…**. Check the selected pane and preview. For editing, choose `3`, type
-`edit` to confirm and press Enter to accept the default name. In the management
-tab, enter `all` for four new windows or `ember` for just Ember. Keep the source
-tab open. To join in an existing window, use **Mirror Shared Session** there.
+`edit` to confirm and press Enter to accept the default name. The management
+page shows online names, input focus, proposal count and time left. Click
+**5** to open missing mirrors, or choose **Ember** for one new Ember window.
+You can also use the arrow keys and Enter, or type the number or app name.
+Keep the source tab open. To join in an existing window, use **Mirror Shared
+Session** there.
 
 ### Open the other four terminals from the command line
 
@@ -603,27 +606,31 @@ Use `--role view` for read-only access or `--role propose` for suggestions.
 pane='PANE_ID'
 sid=$(jterm-phone session share "$pane" --role edit --minutes 120 \
   --title 'Frost · Codex' --json | jq -er '.id') &&
-  jterm-phone session open "$sid" --to all --json
+  jterm-phone session open "$sid" --json
 ```
 
 If `share` reports `terminal busy`, refresh `jterm-phone session list` and
-retry sharing only if the pane is still unshared. For an existing share, set
-`sid` to its **session ID** and run only `open`. With exactly one Frost share,
-`jterm-phone session open frost --to all` also works. Each call opens new
-windows. Check `opened` and `failed` for launch results, then verify actual
-connections once the windows load. Filter the snapshot to keep terminal
-contents out of the output.
+retry sharing only if the pane is still unshared. With one local share,
+`jterm-phone session open` is enough to restore missing windows. With several,
+pass a unique source app, session ID or unambiguous prefix of six or more
+characters. Check the connections without printing terminal output or drafts.
 
 ```bash
-jterm-phone session snapshot "$sid" --name check --json |
-  jq '{id, role, members, writable: .frame.writable}'
+jterm-phone session status "$sid" --json
 ```
 
-Look for Anvil, Forge, Ember and Aether in `members`. The temporary `check`
-connection is the snapshot reader. Compare the live output in each window.
-If only Ember failed, retry with `jterm-phone session open "$sid" --to ember`.
+Look for Anvil, Forge, Ember and Aether in `members`. The default `--to missing`
+skips online display names, including relay guests with matching names. Names
+are self-reported. Use `--to ember` to force a new Ember window or `--to all`
+for four new ones. The JSON report lists `opened` processes and `failed`
+launches, plus `skipped` and `pending` when present. Give pending windows a
+moment to join and check `status` before retrying.
 
-In an editable mirror, keys go directly to the source process. **Ctrl+T**
+Check the top bar before typing. In an editable mirror, keys go directly to
+the source process. **Ctrl+O** shows members and shortcuts. Press **Tab** on
+that page to block terminal input from this window while keeping proposals
+available. Press **Esc** to return. This local setting survives reconnection
+and leaves everyone else's permissions unchanged. **Ctrl+T**
 reserves shared input until release, disconnect or 30 seconds without typing.
 **Ctrl+G** toggles the proposal board. **Ctrl+Q** detaches one mirror.
 `jterm-phone session stop "$sid"` ends the share and keeps the source running.
@@ -643,8 +650,14 @@ Input targets the selected PTY even when another desktop window has focus.
 Scroll away from the latest output or tap **历史** to browse the terminal's
 retained history. New output won't move your reading position. Tap the
 magnifier to search the loaded rows, then **回到实时** for a fresh frame.
-Review the live target before enabling input. The keyboard menu can pin
-arrows and paging controls.
+Review the live target before enabling input. For **Shift+Left**, tap
+**组合 → Shift → ←**. Stack **Ctrl**, **Alt** and **Shift** in any order.
+The next key releases them. Tap **连续** to keep them selected for several
+keys, or hold a modifier with one finger and tap a key with another.
+The keyboard menu also pins arrows and paging controls. See the
+[phone keyboard guide](docs/terminal-remote.zh-CN.md#组合键) for examples
+and compatibility with older windows.
+
 Use updated terminal binaries. Start with read-only access on trusted Wi-Fi.
 
 ```bash

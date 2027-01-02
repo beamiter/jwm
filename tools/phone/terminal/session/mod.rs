@@ -5,6 +5,7 @@ mod agent;
 mod cli;
 mod relay;
 mod server;
+mod ui;
 mod viewer;
 
 use super::{Directory, wire};
@@ -60,6 +61,33 @@ struct Summary {
 struct Catalog {
     panes: Vec<wire::Pane>,
     sessions: Vec<Summary>,
+    // Older clients ignore extra catalog fields. Do not change the public
+    // "session list --json" output when combining catalogs on the client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_activity: bool,
+}
+
+/// Local owner metadata only. Never copy a grid, proposal body or credentials
+/// into a status report. A lookup does not join the room or acquire a turn.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activity {
+    id: String,
+    members: Vec<String>,
+    focus: Option<String>,
+    proposal_count: usize,
+    remaining_seconds: Option<u64>,
+}
+
+impl Activity {
+    fn valid(&self) -> bool {
+        wire::valid_pane(&self.id)
+            && self.members.len() <= MAX_PEOPLE
+            && self.members.iter().all(|n| label(n, 48))
+            && self.focus.as_ref().is_none_or(|f| self.members.contains(f))
+            && self.proposal_count <= MAX_PROPOSALS
+            && self.remaining_seconds.is_none_or(|n| n <= 86400)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -130,6 +158,9 @@ impl State {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     List,
+    Activity {
+        id: String,
+    },
     Preview {
         pane: String,
     },
@@ -179,6 +210,7 @@ enum Request {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum Response {
     Catalog(Catalog),
+    Activity(Activity),
     Preview { frame: wire::Frame },
     Shared(Summary),
     State(State),
@@ -250,6 +282,7 @@ impl Client {
             other => other?,
         };
         let valid = match &response {
+            Response::Activity(info) => info.valid(),
             Response::History(page) => page.valid(),
             Response::Preview { frame } => frame.valid(),
             Response::State(state) => state.valid(),

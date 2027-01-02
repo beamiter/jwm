@@ -1429,6 +1429,204 @@ async function narrowCodex(page, fixture) {
   console.log("ok  narrow Codex title, untouched source, padding and no multi-line input without a cursor");
 }
 
+async function phoneChords(page, fixture) {
+  fixture.screenBound = true;
+  fixture.workspace = {chords:fixture.panes.filter(p => p.writable).map(p => p.id)};
+  await connect(page, fixture);
+  await open(page);
+  await arm(page);
+  await page.fill("#text", "保留这份草稿");
+  await shot(page, "chords-entry");
+  const entry = await page.locator("#chord-open").boundingBox();
+  const mod = name => page.locator('[data-mod="' + name + '"]');
+  const group = name => page.locator('#chord-pages [data-page="' + name + '"]');
+  const key = name => page.locator('[data-chord="' + name + '"]');
+  const pressed = locator => locator.getAttribute("aria-pressed").then(v => v === "true");
+  const ready = () => page.waitForSelector('#controls[aria-busy=false] #chord-keys button:enabled');
+  const send = async (name, flags) => {
+    const sent = fixture.arrival("input"), count = fixture.writes.length;
+    await key(name).tap();
+    await sent;
+    await ready();
+    assert.equal(fixture.writes.length, count + 1);
+    const packet = fixture.writes.at(-1);
+    assert.deepEqual(packet.input, {kind:"chord", key:name, shift:false, ctrl:false, alt:false, ...flags});
+    assert.equal(packet.alternate, !!fixture.alternate);
+    assert.equal(packet.generation, fixture.generation);
+    assert.equal(packet.pane, fixture.reads.at(-1).pane);
+  };
+  await page.tap("#chord-open");
+  await ready();
+  assert.equal(await page.evaluate(r =>
+    document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest("button")?.id, entry),
+  "chord-close", "a double tap on the opener cannot send a terminal key");
+  assert(await page.isHidden("#composer"));
+  assert(await page.isHidden("#shortcuts"));
+  const hold = page.locator("#chord-hold");
+  assert(await hold.isDisabled());
+  await mod("shift").tap();
+  assert(await pressed(mod("shift")));
+  assert.equal(fixture.writes.length, 0);
+  await shot(page, "chords-shift");
+  await send("left", {shift:true});
+  assert(!await pressed(mod("shift")));
+  await send("left");
+  const cdp = await page.context().newCDPSession(page);
+  const center = async (item, id) => {
+    const r = await item.boundingBox();
+    return {x:r.x + r.width / 2, y:r.y + r.height / 2, id};
+  };
+  const touch = (type, ...touchPoints) => cdp.send("Input.dispatchTouchEvent", {type, touchPoints});
+  const finger = await center(mod("shift"), 1), arrow = await center(key("left"), 2);
+  const before = fixture.writes.length;
+  await touch("touchStart", finger);
+  assert(await pressed(mod("shift")));
+  await touch("touchStart", finger, arrow);
+  await touch("touchCancel");
+  assert(!await pressed(mod("shift")));
+  assert.equal(fixture.writes.length, before);
+  await touch("touchStart", finger);
+  await touch("touchStart", finger, arrow);
+  const simultaneous = fixture.arrival("input");
+  await touch("touchEnd");
+  await simultaneous;
+  await ready();
+  assert(!await pressed(mod("shift")));
+  assert.equal(fixture.writes.length, before + 1);
+  assert.deepEqual(fixture.writes.at(-1).input, {kind:"chord", key:"left", shift:true, ctrl:false, alt:false});
+  await cdp.detach();
+  await mod("shift").focus();
+  const physical = fixture.arrival("input");
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  await physical;
+  await ready();
+  assert.deepEqual(fixture.writes.at(-1).input, {kind:"chord", key:"left", shift:true, ctrl:true, alt:false});
+  await mod("ctrl").tap();
+  await mod("shift").tap();
+  await hold.tap();
+  await shot(page, "chords-hold");
+  for (const k of ["right", "right", "home"]) await send(k, {shift:true, ctrl:true});
+  assert(await pressed(hold));
+  await mod("alt").tap();
+  await send("page_down", {ctrl:true, shift:true, alt:true});
+  await hold.tap();
+  assert(!await pressed(mod("ctrl")));
+  assert(!await pressed(mod("shift")));
+  assert(!await pressed(mod("alt")));
+  await group("letters").tap();
+  await mod("alt").tap();
+  await shot(page, "chords-letters");
+  await send("b", {alt:true});
+  await mod("ctrl").tap();
+  await send("p", {ctrl:true});
+  await mod("shift").tap();
+  await group("symbols").tap();
+  assert.equal(await key("2").textContent(), "@");
+  await shot(page, "chords-symbols");
+  await send("2", {shift:true});
+  assert.equal(await key("2").textContent(), "2");
+  await group("functions").tap();
+  await mod("shift").tap();
+  await send("f12", {shift:true});
+  for (const [width, height] of [[320,568], [360,640], [393,852], [812,375], [740,320], [1280,720]]) {
+    await page.setViewportSize({width, height});
+    await page.waitForFunction(h => document.getElementById("workspace").clientHeight === h, height);
+    for (const name of ["letters", "symbols", "functions", "nav"]) {
+      await group(name).tap();
+      const {hidden, small, screen} = await page.evaluate(() => {
+        const pad = document.getElementById("chord-pad");
+        const hidden = [], small = [];
+        for (const node of pad.querySelectorAll("button")) {
+          const r = node.getBoundingClientRect();
+          if (r.x < 0 || r.right > innerWidth + 1 || r.y < 0 || r.bottom > innerHeight + 1)
+            hidden.push(node.textContent);
+          if (r.width < 43 || r.height < 43) small.push(node.textContent);
+        }
+        return {hidden, small, screen:document.getElementById("screen").clientHeight};
+      });
+      assert.deepEqual(hidden, [], name + " offscreen at " + width + "x" + height);
+      assert.deepEqual(small, [], name + " touch target at " + width + "x" + height);
+      assert(screen > 64, "keep live output visible " + width + "x" + height + " " + screen);
+    }
+    await shot(page, "chords-" + width);
+  }
+  await page.setViewportSize({width:393, height:852});
+  await mod("shift").tap();
+  await hold.tap();
+  await page.tap("#chord-close");
+  assert.equal(await page.inputValue("#text"), "保留这份草稿");
+  await page.tap("#more");
+  await page.tap(".combine");
+  assert(!await pressed(mod("shift")));
+  assert(!await pressed(hold));
+  await mod("shift").tap();
+  await page.goBack();
+  await page.waitForSelector("#chord-open");
+  assert.equal(await page.inputValue("#text"), "保留这份草稿");
+  await page.tap("#chord-open");
+  assert(!await pressed(mod("shift")));
+  await mod("shift").tap();
+  await hold.tap();
+  let release;
+  fixture.holdWrite = new Promise(resolve => { release = resolve; });
+  const start = fixture.writes.length;
+  const arrival = fixture.arrival("input");
+  await key("left").tap();
+  await arrival;
+  assert(await key("left").isDisabled());
+  await key("left").evaluate(node => node.click());
+  await page.waitForFunction(() => document.getElementById("chord-hint").textContent.includes("回执"));
+  release();
+  await ready();
+  assert.equal(fixture.writes.length, start + 1);
+  await page.tap("#lock");
+  await arm(page);
+  await page.tap("#chord-open");
+  assert(!await pressed(mod("shift")));
+  await mod("ctrl").tap();
+  await hold.tap();
+  fixture.alternate = true;
+  fixture.revision++;
+  await page.waitForSelector("#chord-pad", {state:"hidden"});
+  await page.tap("#chord-open");
+  assert(!await pressed(mod("ctrl")));
+  await send("end");
+  await mod("alt").tap();
+  await hold.tap();
+  fixture.dropReply = true;
+  await key("left").tap();
+  await page.waitForSelector("#warning");
+  assert(await page.isHidden("#chord-pad"));
+  await arm(page);
+  await page.tap("#chord-open");
+  assert(!await pressed(mod("alt")));
+  await mod("shift").tap();
+  await hold.tap();
+  fixture.workspace = {};
+  fixture.catalog++;
+  await page.waitForSelector("#chord-pad", {state:"hidden", timeout:8000});
+  assert(await page.isHidden("#chord-open"));
+  await page.tap("#more");
+  assert(await page.isVisible(".chord-legacy"));
+  await page.tap("#close");
+  fixture.workspace = {windows:["frost"], tabs:[panes[0].id]};
+  fixture.catalog++;
+  await page.waitForSelector("#chord-open", {timeout:8000});
+  await page.fill("#text", "不要丢失草稿");
+  await page.tap("#chord-open");
+  await page.tap(".chord-legacy .combine");
+  assert.equal(await page.inputValue("#text"), "不要丢失草稿");
+  assert(await page.isHidden("#open-confirm"));
+  await page.fill("#text", "");
+  await page.tap("#chord-open");
+  await shot(page, "chords-legacy");
+  await page.tap(".chord-legacy .combine");
+  assert.equal(await page.innerText("#open-confirm"), "打开 Frost 窗口");
+  assert.equal(fixture.opens.length, 0);
+  assert.equal(fixture.writes.length, start + 3);
+  console.log("ok  one-shot, stacked, latched and screen-bound chords, drafts, touch sizes and legacy fallback");
+}
+
 async function fullScreenKeys(page, fixture) {
   fixture.screenBound = true;
   fixture.alternate = true;
@@ -3329,6 +3527,7 @@ async function run() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
     await new Fixture("/terminal", true).run(browser, wakeLock);
+    await new Fixture("/terminal", true).run(browser, phoneChords);
     await new Fixture("/terminal", true).run(browser, openFromEmpty);
     await new Fixture("/terminal", true).run(browser, nativeTabs);
     await new Fixture("/terminal", true).run(browser, backgroundTabReceipt);

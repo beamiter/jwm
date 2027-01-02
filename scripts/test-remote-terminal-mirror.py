@@ -41,7 +41,10 @@ def native_pair(h, run, focus, x, wait, original):
     x('key', 'ctrl+shift+t')
     wait((h.path / 'studio/frost/received2').exists, 'Frost sibling')
     menu(frost, 'frost', 127, 231)
-    x('key', '3', 'Return')
+    # The third permission can be selected with a click. It still needs
+    # an explicit typed confirmation before anyone can execute commands.
+    x('mousemove', '--window', frost, '535', '364', 'click', '1')
+    time.sleep(.2)
     x('type', 'edit')
     x('key', 'Return', 'Return')
     screenshot(h, frost, 'frost-shared')
@@ -51,6 +54,10 @@ def native_pair(h, run, focus, x, wait, original):
     ember = focus('studio', 'ember')
     menu(ember, 'ember', 109, 391)
     wait(lambda: 'Ember' in run('snapshot', sid)['members'], 'native Ember mirror')
+    focus('studio', 'frost')
+    x('key', 'r', 'Return')
+    screenshot(h, frost, 'frost-members')
+    focus('studio', 'ember')
     return sid
 
 
@@ -177,6 +184,9 @@ def exercise(h, lab, source, targets, native=False):
         x('type', 'Frost  ')
         expected += b'Frost  '
         check_bytes(expected)
+        # Menu interactions can outlive the phone's last frame. Observe
+        # the source again before issuing a new phone input grant.
+        choose(original, 'Frost  ')
     send('源端更新')
     expected += '源端更新'.encode()
     check_bytes(expected)
@@ -202,6 +212,9 @@ def exercise(h, lab, source, targets, native=False):
             if h.args.screenshots:
                 x('mousemove', '1500', '900')  # keep tab tooltips out of both frames
                 screenshot(h, win, 'ember-live')
+                x('key', 'ctrl+o')
+                screenshot(h, win, 'ember-info')
+                x('key', 'ctrl+o')
                 screenshot(h, focus('studio', 'frost'), 'frost-live')
                 focus('studio', 'ember')
         x('key', 'Return')

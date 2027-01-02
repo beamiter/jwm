@@ -5,18 +5,24 @@
 ## 两步打开镜像
 
 1. 在 **Frost** 里右键要共享的标签，选 **Share / Manage Session…**。在新开的管理标签核对来源和预览。需要两边都能输入时，选 **3 编辑**，输入 `edit` 确认，再按回车使用默认名称。也可选 **1 只读** 或 **2 提案**。遇到分屏，只共享该标签中选中的一个窗格。管理标签可关闭。
-2. 共享成功后，在管理标签输入 **`ember`** 并按回车。Ember 会在本机新窗口接入这个标签。输入 **`all`** 同时打开其余四端，或输入 **`ember,forge`** 打开指定两端。管理标签可关闭，源标签需要保持运行。
+2. 在管理页点 **5 补齐**，其余四端中缺少的镜像会在本机打开。只想开 Ember 时，点 **Ember** 或输入 `ember` 再按回车。也可以用 ↑↓ 选择、Enter 确认。离开管理页请按 Esc，源标签需要保持运行。
+
+新版管理页自动更新在线成员、提案数、专注输入者和剩余时间，按 `r` 再回车可手动刷新。小窗口和纯文本环境可直接输入编号。输入 `5` 或 `all` 会跳过已有同名成员的终端。指定应用名、输入 `ember,forge` 或选择 **6–9** 会另开窗口。显示名由参与者自报，远端同名成员也会计入，不能用来验证身份。
 
 如果想在已有窗口接入，右键该窗口的普通终端标签，选 **Mirror Shared Session**。有一个本机共享时直接打开新标签，有多个时按来源、PID、窗格号和标题选择。从源端打开的专用镜像窗口不向手机服务登记，避免镜像重复出现在共享列表。需要手机控制的新标签请开在普通窗口中。
 
-**看底栏再输入。** 显示「直接输入」时，键入的文字和支持的按键立即发到源终端，Enter 会提交，Ctrl+C 会传到源进程。显示「只读」时，输入不会传到源终端。编辑授权允许用源终端账户执行命令。本机同一账户下的进程均可使用这份授权。
+**看顶栏再输入。** 显示「直接输入」时，键入的文字和支持的按键立即发到源终端，Enter 会提交，Ctrl+C 会传到源进程。显示「只读」或「本地只看」时，输入不会传到源终端。编辑授权允许用源终端账户执行命令。本机同一账户下的进程均可使用这份授权。窄窗口里的 `^G` 表示 Ctrl+G，其他按键同理。
 
 | 操作 | 效果 |
 | --- | --- |
+| Ctrl+O | 打开会话信息，查看在线成员、专注输入者和可用按键。↑↓ 或 PgUp/PgDn 滚动，Esc 或 Ctrl+O 返回 |
+| 信息页按 Tab | 有编辑权限时开启或关闭「本地只看」。可继续提案和回看。若正在专注输入，先返回镜像按 Ctrl+T 释放 |
 | Ctrl+T | 申请或释放专注输入。编辑者可临时保留镜像和 agent 的输入权 |
 | Ctrl+G | 在镜像和提案界面之间切换。可先写草稿、听取其他 agent 的方案，再回到镜像。草稿不会随切换发出 |
 | Ctrl+Q 或 Ctrl+] | 仅离开当前镜像。关闭镜像标签的效果相同 |
 | 再次右键源标签，选 Share / Manage Session… | 选 **2** 发出中继邀请，或选 **3** 并输入 `stop` 断开全部镜像，保留原进程 |
+
+「本地只看」适合在观摩另一个人的操作时防止误触。这个设置仅作用于当前连接，自动重连时保留，另开的镜像仍按共享权限工作。要限制协作者的权限，请在创建共享或邀请时选择只读或提案。
 
 镜像跟随源终端的文字、颜色和光标。窗口较小时自动跟随光标，保留源终端的行列数。需要回看历史或左右平移时按 Ctrl+G。可直接使用方向键、退格、Tab、Shift+Tab、Esc、Delete、Home、End、PgUp、PgDn，以及 Ctrl+A/C/D/E/K/L/R/U/W/Z。镜像不转发鼠标或任意终端控制序列。多行粘贴可在提案界面起草。遇到输入冲突或粘贴被拒时，按 Ctrl+G 核对现场，再按一次返回。
 
@@ -24,15 +30,18 @@
 
 ```bash
 jterm-phone session                 # 选择源标签并共享
+jterm-phone session status          # 查看唯一共享的状态，不输出终端内容
+jterm-phone session open            # 补齐唯一共享所缺的镜像
+jterm-phone session open frost      # 只补齐 Frost 发起的共享
 jterm-phone session open frost --to ember       # 从唯一的 Frost 共享打开 Ember 窗口
-jterm-phone session open 01234567 --to all      # 用会话 ID 打开其余四端
+jterm-phone session open 01234567 --to all      # 强制另开四个窗口
 jterm-phone session open frost --to anvil,forge # 只打开两个窗口
 jterm-phone session mirror          # 自动发现本机共享
 jterm-phone session mirror frost    # 只从 Frost 的共享中选择
 jterm-phone session mirror 01234567 # 指定会话 ID 或唯一前缀
 ```
 
-同一应用有多个共享时，`open` 需要会话 ID 或至少六位的唯一前缀，用 `jterm-phone session list` 查看。启动只在当前图形桌面执行。加 `--json` 可分别读取已启动的进程和失败原因，实际在线成员以共享会话中的列表为准。手机、中继和 agent 协议不能代为启动这些窗口。
+本机只有一个共享时，`open` 和 `status` 都可省略来源。同一应用有多个共享时，需指定会话 ID 或至少六位的唯一前缀，用 `jterm-phone session list` 查看。窗口只在当前图形桌面打开。手机、中继和 agent 协议不能代为启动这些窗口。
 
 ## 从当前标签打开其余四端
 
@@ -59,7 +68,7 @@ jterm-phone session list --json |
 pane='PANE_ID'
 sid=$(jterm-phone session share "$pane" --role edit --minutes 120 \
   --title 'Frost · Codex' --json | jq -er '.id') &&
-  jterm-phone session open "$sid" --to all --json
+  jterm-phone session open "$sid" --json
 ```
 
 `share` 返回新的**会话 ID**，这里保存为 `sid`。默认有效期为两小时。关闭源窗格、服务停止或检测到 JWM 锁屏都会提前结束共享。
@@ -68,14 +77,15 @@ sid=$(jterm-phone session share "$pane" --role edit --minutes 120 \
 
 ### 3. 核对四端是否在线
 
-`open` 的 `opened` 列出启动的应用和进程，`failed` 列出启动失败的原因。窗口载入后再查一次在线成员。以下命令只显示核验字段，完整快照含终端画面。
+`open` 默认使用 `--to missing`。`opened` 列出已启动的进程，`failed` 列出失败原因。如果有 `skipped`，表示跳过了已经在线的同名成员。`pending` 表示已启动但尚未确认加入，可稍后再查状态。
 
 ```bash
-jterm-phone session snapshot "$sid" --name check --json |
-  jq '{id, role, members, writable: .frame.writable}'
+jterm-phone session status "$sid" --json
 ```
 
-核对 `id` 与 `sid` 一致，`members` 中有 Anvil、Forge、Ember 和 Aether。`check` 是本次查询的临时连接。对照源标签自然产生的新输出，四个镜像应同时更新。无需向正在工作的 Codex 发送测试命令。若只有 Ember 启动失败，修复后运行 `jterm-phone session open "$sid" --to ember`。重复使用 `--to all` 会再开四个窗口。
+核对 `id` 与 `sid` 一致，`members` 中有 Anvil、Forge、Ember 和 Aether。对照源标签自然产生的新输出，四个镜像应同时更新。缺少任意一端可再次运行 `jterm-phone session open "$sid"`。显式指定 `--to ember` 会另开一个 Ember，`--to all` 会另开四个窗口。
+
+新版服务的 `status` 只查询元数据，不占成员名额。输出包含 `focus`、`proposal_count`、`remaining_seconds` 等字段，不含终端画面或提案正文。连接旧版服务时会临时以「状态查询」只读加入，剩余时间不可用，管理页需手动刷新。
 
 在镜像中按 `Ctrl+Q` 可单独离开。要断开所有镜像并保留原来的 Codex，运行 `jterm-phone session stop "$sid"`。
 
@@ -85,11 +95,13 @@ jterm-phone session snapshot "$sid" --name check --json |
 
 1. 用 `jwm-tool msg get_nmaster` 记录当前主列窗口数。第一步查询到的 JWM 窗口 `id` 仅用于窗口管理，与窗格 ID、会话 ID 分开使用。
 2. 如果 Frost 在副列，先聚焦它，再按默认快捷键 `Alt+Enter` 提到主列。也可用 `jwm-tool msg focus_window --args '{"id":WINDOW_ID}'` 聚焦，先把 `WINDOW_ID` 换成实际的数字窗口 ID。确认焦点后运行 `jwm-tool msg zoom`。Frost 已在主位时跳过这一步。
-3. 运行 `jwm-tool msg set_nmaster --args '{"value":2}'`。需要恢复时把 `2` 改回原值。如果镜像底栏被裁掉，调整该窗口高度，再核对「直接输入」或「只读」状态。
+3. 运行 `jwm-tool msg set_nmaster --args '{"value":2}'`。需要恢复时把 `2` 改回原值。窗口较窄时先看顶栏的输入状态，按 Ctrl+O 查看完整信息。
 
 ## 多人接力和断线恢复
 
 默认允许各编辑者轮流输入。要连续敲一段命令，先在镜像按 **Ctrl+T**，看到「专注输入」后再开始。其他镜像显示持有者名称，仍能实时浏览和发提案。再次按 **Ctrl+T** 或断开连接即可交还。最后一次成功输入后空闲 30 秒也会自动释放。轮询和发提案不会续期。专注仅约束共享连接，源端键盘和已配对手机仍能输入。显示名可以相同，控制权按实际连接判断。
+
+源窗格暂时繁忙时，镜像会等待新的画面，期间的输入会丢弃。如果显示「暂停」，请核对恢复后的画面，按 **Ctrl+G** 继续。显示器休眠时，桌面锁状态查询可能变慢。检测到锁屏就会撤销共享。
 
 镜像与本机服务或中继失联后会清除旧画面，在 15 秒内尝试重新加入原会话。会话 ID、授权、来源代次必须一致。恢复时会显示实时画面，保留未发布的提案草稿，按 **Ctrl+G** 确认后才能继续操作。期间输入会丢弃，未确认的操作不会重发，专注输入需要重新申请。按 **Ctrl+Q** 可取消重连。已经停止、过期的共享和重启后消失的会话无法接回。
 
@@ -103,7 +115,7 @@ jterm-phone session snapshot "$sid" --name check --json |
 - 没开手机服务时，先在独立终端运行 `jterm-phone session serve` 并保持运行。默认允许只读和提案。需要创建可编辑会话时用 `jterm-phone session serve --allow-input`。可用 `--apps anvil,frost` 限制应用。
 
 1. 留着要共享的标签，在**另一个标签**运行 `jterm-phone session`。选择空心圆对应的编号，核对应用、PID、窗格号和最后几行预览。新开的窗格可能要等两秒，按 `r` 再回车刷新。
-2. 选 **2 提案**，取名「构建排查」。该会话默认保留两小时。本机同一 Linux 账户下的五端再次运行同一命令，选择实心圆对应的会话，再选 **1 在此加入**。
+2. 选 **2 提案**，取名「构建排查」。该会话默认保留两小时。本机同一 Linux 账户下的五端再次运行同一命令，选择实心圆对应的会话，再选 **1 进入提案板**。
 3. 在底部输入想法，按 Enter 发布。用 ↑↓ 选择提案，Tab 看全文，Ctrl+Y 将选中内容复制到空草稿。复制和发布都不会执行它。按 Ctrl+Q 离开，原标签照常工作。
 4. 再次进入选择界面，选中该会话后选 **3 结束共享**，输入 `stop`。全部邀请立即失去访问权。重新共享同一标签会得到新 ID。
 

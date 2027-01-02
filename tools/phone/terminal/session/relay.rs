@@ -214,6 +214,17 @@ mod tests {
         };
         let resolve = || Request::Resolve { id: 1 };
         assert!(restrict(Request::List, "tab", Role::Edit, true).is_none());
+        for joined in [false, true] {
+            assert!(
+                restrict(
+                    Request::Activity { id: "tab".into() },
+                    "tab",
+                    Role::Edit,
+                    joined
+                )
+                .is_none()
+            );
+        }
         assert!(restrict(Request::Stop { id: "tab".into() }, "tab", Role::Edit, true).is_none());
         assert!(restrict(propose(), "tab", Role::Edit, false).is_none());
         assert!(restrict(propose(), "tab", Role::View, true).is_none());

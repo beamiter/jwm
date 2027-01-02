@@ -23,6 +23,8 @@ class Lock(socketserver.StreamRequestHandler):
     def handle(self):
         for line in self.rfile:
             assert json.loads(line) == {'query': 'get_system_ui'}
+            if self.server.delay:
+                time.sleep(self.server.delay)
             locked = self.server.locked.is_set()
             ui = dict(active=locked, kind='lock_screen' if locked else None)
             self.wfile.write(json.dumps(dict(success=True, data=ui)).encode() + b'\n')
@@ -43,6 +45,7 @@ def run(binary, work, expiry):
     panes = [pane]
     writes = []
     busy = threading.Event()
+    stall = threading.Event()
     generation = 1
 
     def request(*args, denied=False):
@@ -70,7 +73,7 @@ def run(binary, work, expiry):
                                  revision=revision, clipped=False)
                     reply = (dict(status='unchanged') if packet['known'] == revision
                              else dict(status='frame', frame=frame))
-                    if busy.is_set():
+                    if busy.is_set() or stall.is_set():
                         busy.clear()
                         reply = dict(status='busy')
                 else:
@@ -116,6 +119,40 @@ def run(binary, work, expiry):
         return pexpect.spawn(cli[0], cli[1:] + list(args), cwd=str(work), env=env,
                              encoding='utf-8', timeout=6)
 
+    def sleeping_display():
+        # A sleeping compositor may take a second for every lock check.
+        # Connect while the monitor is already asleep. Every
+        # client must stay connected, discard buffered input and see recovery.
+        sid = share()
+        with ExitStack() as stack:
+            viewers = []
+            wm.delay = 1.0
+            for name in ('Anvil', 'Ember', 'Frost', 'Aether'):
+                child = stack.enter_context(interactive('mirror', sid, '--name', name))
+                viewers.append(child)
+            for child in viewers:
+                child.expect_exact('直接输入')
+            assert len(request('status')['members']) == 4
+            stall.set()
+            for child in viewers:
+                child.expect_exact('正在自动刷新', timeout=8)
+                child.send('during-stall\r')
+            time.sleep(2.5)
+            wm.delay = 0
+            stall.clear()
+            for child in viewers:
+                child.expect_exact('画面已恢复', timeout=8)
+                assert '正在重连' not in child.before
+                child.send('before-confirm\r\x07after-confirm\r')
+                child.expect_exact('直接输入')
+            assert len(request('status')['members']) == 4 and not writes
+            wm.locked.set()
+            for child in viewers:
+                child.expect(pexpect.EOF)
+            assert not request('list')['sessions'] and not writes
+            wm.locked.clear()
+        print('ok  four overlapping slow lock checks, stalled source, explicit resume and lock revocation')
+
     def mirrors():
         with interactive('mirror') as child:
             child.expect_exact('i 用邀请文件连接')
@@ -123,18 +160,47 @@ def run(binary, work, expiry):
             child.expect(pexpect.EOF)
         panes.append(other)
         wait(lambda: len(request('list')['panes']) == 2)
+        busy.set()
         with interactive('manage', other['id']) as child:
             child.expect_exact('第二窗格')
+            assert not busy.is_set()
             child.expect_exact('选择权限')
-            child.sendline('2')
+            child.send('\x1b[B\x1b[B')
+            child.expect_exact('› 2')
+            child.send('\r')
             child.expect_exact('会话名')
             child.sendline('思路讨论')
+            child.expect_exact('补齐 4 个终端')
+            child.expect_exact('结束共享')
+            child.sendline('r')
             child.expect_exact('结束共享')
             child.sendline('')
             child.expect(pexpect.EOF)
         room, = request('list')['sessions']
         assert room['pane'] == other['id'] and room['role'] == 'propose'
+        with interactive('manage', other['id']) as child:
+            child.expect_exact('结束共享')
+            child.send('em')
+            with interactive('mirror', room['id'], '--name', 'Ember') as joining:
+                joining.expect_exact('只读')
+                child.expect_exact('补齐 3 个终端')
+                child.expect_exact('● 在线')
+                child.expect_exact('em')
+                joining.sendcontrol('q')
+                joining.expect(pexpect.EOF)
+            child.expect_exact('补齐 4 个终端')
+            assert request('status')['members'] == []
+            child.send('\x1b[A')
+            child.expect_exact('› 3')
+            child.send('\x1b')
+            child.expect(pexpect.EOF)
+        assert request('list')['sessions'] == [room]
+        print('ok  automatic presence, typed filter retained, arrow selection, escape, no accidental stop')
+        busy.set()
         sid = share()
+        assert not busy.is_set()
+        request('status', denied=True)
+        request('open', denied=True)
         result = sp.run([*cli, 'open', 'Forge', '--to', 'all'], env=env, cwd=work,
                         capture_output=True, timeout=5, text=True)
         assert result.returncode and '多个匹配' in result.stderr, result
@@ -143,8 +209,8 @@ def run(binary, work, expiry):
             child.expect_exact('输入编号')
             option, = [line.split()[0] for line in child.before.splitlines() if '思路讨论' in line]
             child.sendline(option)
-            child.expect_exact('第二窗格')
             child.expect_exact('只读')
+            child.expect_exact('第二窗格')
             child.send('typed directly\r')
             child.sendcontrol('g')
             child.expect_exact('返回镜像')
@@ -166,6 +232,33 @@ def run(binary, work, expiry):
         with interactive('mirror', sid[:12]) as child:
             child.expect_exact('直接输入')
             assert not busy.is_set()
+            status = request('status')
+            assert status['id'] == sid and status['members'] == ['mirror']
+            assert 0 < status['remaining_seconds'] <= 60
+            assert 'frame' not in status and '预览内容' not in str(status)
+            child.sendcontrol('o')
+            child.expect_exact('会话信息')
+            child.send('never send\r\t')
+            child.expect_exact('本地只看已开启')
+            child.send('\x0fdiscard-on-exit\r')
+            child.expect_exact('本地只看')
+            child.send('no-input\r')
+            child.expect_exact('按键未发送')
+            child.sendcontrol('g')
+            child.expect_exact('返回镜像')
+            child.send('\x05\x05safe proposal\r')
+            child.expect_exact('提议已发布')
+            assert request('status', 'forge')['proposal_count'] == 1
+            child.sendcontrol('o')
+            child.expect_exact('会话信息')
+            child.send('\t')
+            child.expect_exact('Tab 开启本地只看')
+            child.sendcontrol('o')
+            child.expect_exact('返回镜像')
+            child.sendcontrol('g')
+            child.expect_exact('直接输入')
+            assert not writes
+            print('ok  live status, local info, input protection, proposal-only draft and return')
             child.send('\x1b[200~a\rb\x1b[201~\r')
             child.expect_exact('粘贴未发送')
             request('stop', sid)
@@ -178,6 +271,7 @@ def run(binary, work, expiry):
     with ExitStack() as cleanup:
         wm = cleanup.enter_context(socketserver.ThreadingUnixStreamServer(str(work / 'jwm-ipc.sock'), Lock))
         wm.locked = threading.Event()
+        wm.delay = 0
         threading.Thread(target=wm.serve_forever, daemon=True).start()
         cleanup.callback(wm.shutdown)
         broker = cleanup.enter_context(sp.Popen([*cli, 'serve', '--apps', 'forge', '--allow-input'],
@@ -197,9 +291,11 @@ def run(binary, work, expiry):
             refused(session['id'])
             print('ok  picker preview, edit confirmation, stop cancellation and confirmed stop')
             mirrors()
+            sleeping_display()
 
             sid = share()
             wm.locked.set()
+            request('status', sid, denied=True)
             refused(sid)
             picker(('unlock the desktop', None), denied=True)
             request('share', pane['id'], denied=True)

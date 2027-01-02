@@ -1,5 +1,6 @@
 mod open;
 mod picker;
+mod status;
 use super::super::{Local, Selection, apps};
 use super::*;
 use crate::RelayArgs;
@@ -79,18 +80,25 @@ pub(crate) enum Action {
     Join(Target),
     /// Preview and manage one exact pane, as selected by a native tab menu.
     Manage { pane: String },
-    /// Open new local mirror windows for this exact shared session.
+    /// Show local members, focus, proposal count and expiry without printing terminal content.
+    Status {
+        /// Session ID, unique prefix or source app. Omit for a single share.
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open missing mirrors for the only local share or a specified session.
     Open {
-        /// A local session ID, unique prefix, or app with exactly one share.
-        session: String,
-        /// One or more apps (e.g. ember,forge). "all" opens the other four.
-        #[arg(long, value_parser = open::targets)]
+        /// Session ID, unique prefix or source app. Omit for a single share.
+        session: Option<String>,
+        /// "missing" skips online display names. "all" or a list (ember,forge) always opens new windows.
+        #[arg(long, value_parser = open::targets, default_value = "missing")]
         to: open::Targets,
         #[arg(long)]
         json: bool,
     },
     /// Mirror a live terminal. Editable sessions forward typing immediately.
-    /// Ctrl+Q or Ctrl+] detaches, Ctrl+G opens proposals, Ctrl+T toggles input focus.
+    /// Ctrl+O shows people and shortcuts, Ctrl+G proposals, Ctrl+T focus, Ctrl+Q detaches.
     Mirror {
         /// Session ID, unique prefix, or app (e.g. frost). Omit to discover.
         #[arg(conflicts_with = "invite")]
@@ -323,6 +331,22 @@ fn acknowledge(response: Response, json: bool) -> RemoteResult<()> {
     }
 }
 
+// A busy response to preview/share comes before any grant is created.
+// Retry only that explicit refusal, with the original pane and broker pinned.
+// Never replay a transport error, command, key or other side effect.
+fn setup_request(app: wire::App, request: impl Fn() -> Request) -> RemoteResult<Response> {
+    let start = std::time::Instant::now();
+    loop {
+        let response = Client::connect(app)?.exchange(request())?;
+        if !matches!(&response, Response::Error { message } if message == BUSY)
+            || start.elapsed() >= Duration::from_secs(1)
+        {
+            return response.result();
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn share(
     app: wire::App,
     pane: String,
@@ -331,13 +355,13 @@ fn share(
     minutes: u64,
 ) -> RemoteResult<Summary> {
     let title = title.unwrap_or_else(|| format!("JTerm · {}", &pane[..8]));
-    let response = Client::connect(app)?.exchange(Request::Share {
-        pane,
-        title,
+    let response = setup_request(app, || Request::Share {
+        pane: pane.clone(),
+        title: title.clone(),
         role,
         minutes,
     })?;
-    let Response::Shared(room) = response.result()? else {
+    let Response::Shared(room) = response else {
         return Err("missing share receipt".into());
     };
     Ok(room)
@@ -351,10 +375,8 @@ fn receipt(room: &Summary, minutes: u64) {
         minutes
     );
     println!("镜像  jwm-remote terminal session mirror {}", room.id);
-    println!(
-        "打开其余四端  jterm-phone session open {} --to all",
-        room.id
-    );
+    println!("补齐其余四端  jterm-phone session open {}", room.id);
+    println!("查看在线成员  jterm-phone session status {}", room.id);
     println!(
         "协作  jwm-remote terminal session join {} --name <名字>",
         room.id
@@ -398,7 +420,8 @@ pub(in crate::phone::terminal) fn run(action: Option<Action>) -> RemoteResult<()
             let (client, state) = target.join()?;
             viewer::run(client, state, None)
         }
-        Action::Open { session, to, json } => open::run(&session, to, json),
+        Action::Status { session, json } => status::run(session.as_deref(), json),
+        Action::Open { session, to, json } => open::run(session.as_deref(), to, json),
         Action::Manage { pane } => picker::interactive(picker::manage(&pane)),
         Action::Mirror {
             session,

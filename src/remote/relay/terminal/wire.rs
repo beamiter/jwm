@@ -30,9 +30,10 @@ const PAGED_CATALOG: &str = "jterm-history-v1";
 // must negotiate on every hop before sending any of the new fields.
 const CODEX_CATALOG: &str = "jterm-codex-v1";
 
-// Only this probe can return a workspace with native creation capabilities.
+// Workspace probes can return native creation capabilities.
 // Never send new commands or catalog fields to an unnegotiated v1 peer.
 const OPEN_CATALOG: &str = "jterm-open-v1";
+const CHORD_CATALOG: &str = "jterm-chords-v1";
 
 pub fn valid_pane(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -176,15 +177,31 @@ impl Request {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn chord_catalog() -> Self {
+        Self::Read {
+            pane: String::new(),
+            known: CHORD_CATALOG.into(),
+            pages: false,
+            codex: false,
+        }
+    }
+
+    pub fn wants_chords(&self) -> bool {
+        matches!(self, Self::Read { pane, known, pages: false, codex: false }
+            if pane.is_empty() && known == CHORD_CATALOG)
+    }
+
     pub fn wants_workspace(&self) -> bool {
         matches!(self, Self::Read { pane, known, pages: false, codex: false }
-            if pane.is_empty() && known == OPEN_CATALOG)
+            if pane.is_empty() && matches!(known.as_str(), OPEN_CATALOG | CHORD_CATALOG))
     }
 
     pub fn is_catalog(&self) -> bool {
         matches!(self, Self::List)
+            || self.wants_workspace()
             || matches!(self, Self::Read { pane, known, pages: false, codex: false }
-                if pane.is_empty() && matches!(known.as_str(), PAGED_CATALOG | CODEX_CATALOG | OPEN_CATALOG))
+                if pane.is_empty() && matches!(known.as_str(), PAGED_CATALOG | CODEX_CATALOG))
     }
 
     pub fn valid(&self) -> bool {
@@ -216,9 +233,69 @@ impl Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Input {
-    Text { text: String, submit: bool },
-    Key { key: Key },
-    Codex { action: CodexAction },
+    Text {
+        text: String,
+        submit: bool,
+    },
+    Key {
+        key: Key,
+    },
+    /// One physical key with its modifiers. No modifier-down state or
+    /// user-provided escape sequence ever travels to the terminal.
+    Chord {
+        key: String,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        alt: bool,
+        #[serde(default)]
+        ctrl: bool,
+    },
+    Codex {
+        action: CodexAction,
+    },
+}
+
+/// The phone keyboard has a fixed US layout. Resolve Shift locally and
+/// preserve the unshifted key for keyboard protocols that distinguish it.
+pub fn chord_name(key: &str, shift: bool) -> Option<&'static str> {
+    const BASE: &str = "abcdefghijklmnopqrstuvwxyz`1234567890-=[]\\;',./";
+    const SHIFT: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ~!@#$%^&*()_+{}|:\"<>?";
+    Some(match key {
+        "left" => "ArrowLeft",
+        "right" => "ArrowRight",
+        "up" => "ArrowUp",
+        "down" => "ArrowDown",
+        "home" => "Home",
+        "end" => "End",
+        "page_up" => "PageUp",
+        "page_down" => "PageDown",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "tab" => "Tab",
+        "enter" => "Enter",
+        "escape" => "Escape",
+        "backspace" => "Backspace",
+        "space" => " ",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
+        _ if key.len() == 1 => {
+            let i = BASE.find(key)?;
+            let layout = if shift { SHIFT } else { BASE };
+            &layout[i..i + 1]
+        }
+        _ => return None,
+    })
 }
 
 // No generic pointer, escape payload or free-form modifier. The terminal owner
@@ -301,6 +378,7 @@ impl Input {
     pub fn valid(&self) -> bool {
         match self {
             Self::Key { .. } => true,
+            Self::Chord { key, shift, .. } => chord_name(key, *shift).is_some(),
             Self::Codex { action } => match action {
                 CodexAction::Toggle { row, id } => valid_disclosure(*row, id),
                 CodexAction::Scroll { lines } => matches!(*lines, -16..=-1 | 1..=16),
@@ -445,6 +523,8 @@ pub enum Reply {
         panes: Vec<Pane>,
         windows: Vec<App>,
         tabs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chords: Vec<String>,
     },
     /// A native tab reports its exact, fresh PTY identity.
     Opened {
@@ -527,6 +607,42 @@ pub fn peer(stream: &std::os::unix::net::UnixStream) -> io::Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chords_are_one_physical_key_and_only_boolean_modifiers() {
+        let valid =
+            |json: &str| serde_json::from_str::<Input>(json).is_ok_and(|input| input.valid());
+        assert!(valid(r#"{"kind":"chord","key":"left","shift":true}"#));
+        assert!(valid(
+            r#"{"kind":"chord","key":"f12","ctrl":true,"alt":true}"#
+        ));
+        assert!(!valid(r#"{"kind":"chord","key":"@"}"#));
+        for key in [
+            "",
+            " ",
+            "A",
+            "shift",
+            "ctrl_c",
+            "a\n",
+            "\u{1b}[D",
+            "é",
+            "f13",
+            "left+right",
+        ] {
+            let json = serde_json::json!({"kind": "chord", "key": key});
+            assert!(!valid(&json.to_string()));
+        }
+        assert!(!valid(r#"{"kind":"chord","key":"x","ctrl":1}"#));
+        assert!(!valid(r#"{"kind":"chord","key":"x","raw":"abc"}"#));
+        assert_eq!(chord_name("2", true), Some("@"));
+        assert_eq!(chord_name("'", true), Some("\""));
+        assert_eq!(chord_name("/", true), Some("?"));
+        let probe = Request::chord_catalog();
+        assert!(
+            probe.valid() && probe.is_catalog() && probe.wants_workspace() && probe.wants_chords()
+        );
+        assert!(!Request::open_catalog().wants_chords());
+    }
 
     #[test]
     fn native_open_is_negotiated_and_has_no_free_form_arguments() {

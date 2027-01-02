@@ -40,6 +40,10 @@ impl View {
             // another writer's partial command. Ctrl+G opens the board.
             return None;
         }
+        if self.protected {
+            self.notice = "按键未发送 · ^O 查看输入设置".into();
+            return None;
+        }
         if taken(state) {
             self.notice = "按键未发送 · ^G 提案".into();
             return None;
@@ -121,36 +125,7 @@ impl View {
             .map(|r| paint(r, left, width))
             .collect();
         lines.resize(height, String::new());
-        let access = if self.mode == Mode::Check {
-            "暂停 · ^G 核对".into()
-        } else if let Some(focus) = &state.focus {
-            if focus.mine {
-                "专注输入 · ^T 释放".into()
-            } else {
-                format!("{} 专注中", focus.holder)
-            }
-        } else if state.role == Role::Edit && frame.writable {
-            "直接输入 · ^T 专注".into()
-        } else {
-            "只读".into()
-        };
-        let status = if self.paused {
-            format!(" {}  ^Q 退出", self.notice)
-        } else if self.notice.is_empty() {
-            let crop = if frame.clipped { " · 裁剪" } else { "" };
-            format!(
-                " 镜像 · {access}  ^G 提案 {}  ^Q 退出  │  {}  ·  {} 人{crop}",
-                state.proposals.len(),
-                state.title,
-                state.members.len()
-            )
-        } else {
-            format!(" 镜像 · {access}  {}  ^Q 退出", self.notice)
-        };
-        lines.push(format!(
-            "\x1b[7m{}",
-            slice(&status, 0, width.saturating_sub(1))
-        ));
+        lines.insert(0, self.mirror_bar(state, width.saturating_sub(1)));
         lines
     }
 }

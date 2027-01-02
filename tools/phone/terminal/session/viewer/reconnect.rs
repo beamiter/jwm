@@ -1,6 +1,6 @@
 //! After a lost connection, only rejoin the already resolved source. All
 //! previous input, write authority, pending receipts and history cursors die
-//! with the connection. The only editable UI state to retain is the draft.
+//! with the connection. Keep the draft and the user's local input guard.
 use super::*;
 use std::sync::mpsc;
 use std::thread;
@@ -23,6 +23,7 @@ impl View {
         *self = Self {
             draft,
             screen,
+            protected: self.protected,
             paused: true,
             notice: if uncertain {
                 "已重连 · ^G 继续 · 上次操作未确认，未重发".into()
@@ -137,17 +138,19 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_keeps_only_the_draft_and_pauses_even_after_a_lost_receipt() {
+    fn reconnect_preserves_the_local_guard_and_draft_and_pauses_after_a_lost_receipt() {
         let mut view = View {
             screen: Screen::MirrorBoard,
             draft: "计划甲".into(),
             selected: Some(8),
             details: true,
             mode: Mode::Submit,
+            protected: true,
             ..View::default()
         };
         view.reconnected(true);
         assert!(view.screen == Screen::MirrorBoard && view.paused);
+        assert!(view.protected && !view.can_write(&state(Role::Edit)));
         assert!(view.notice.contains("未确认"));
         assert!(view.mode == Mode::Proposal && view.selected.is_none() && !view.details);
         assert_eq!(view.draft, "计划甲");

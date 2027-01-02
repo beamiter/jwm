@@ -278,6 +278,74 @@ footer span, .pane-name > *, .session-text > *, .machine h2 { overflow: hidden; 
 #submit-mode[aria-pressed=true] { color: var(--mint) }
 #submit-mode::before { content: ""; position: absolute; inset: 5px 3px; border-radius: 8px; background: currentColor; opacity: .09 }
 #send svg { stroke-width: 2.5 }
+/* The composer has a dedicated entry so the quick keys still fit without
+   scrolling. The expanded keyboard never covers the live terminal. */
+#chord-open { flex: none; padding: 0 10px; min-width: 44px; border-radius: 10px; font-size: .83rem; color: var(--mint); background: #203339 }
+#sheet-body .combine { background: var(--green); color: var(--mint); width: 100% }
+.chord-legacy { font-size: .83rem; color: var(--muted) }
+.chord-legacy .combine { margin-top: 8px }
+#chord-pad {
+  grid-column: 1 / -1;
+  width: 100%; max-width: 760px; margin: auto;
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: calc(var(--vh) * .64 - var(--bottom));
+  max-height: calc(64cqh - var(--bottom));
+}
+.chord-foot { flex: none; display: grid; grid-template-columns: 44px 1fr; gap: 6px }
+#modifiers, #chord-pages, #chord-keys { display: grid; gap: 5px; grid-template-columns: repeat(4, minmax(0, 1fr)) }
+#modifiers { flex: none }
+#modifiers [data-mod] { touch-action: none; -webkit-touch-callout: none }
+#chord-pad button { min-width: 0; min-height: 44px; padding: 0 2px; border-radius: 9px; white-space: nowrap; font-size: .88rem }
+#modifiers button { color: #d3deeb; background: #283542; box-shadow: inset 0 0 0 1px #364451 }
+#modifiers button[aria-pressed=true] { background: var(--mint); color: #09271b; font-weight: 720; box-shadow: none }
+#modifiers #chord-hold[aria-pressed=true] { background: var(--amber); color: #391e01 }
+#modifiers button[aria-pressed=true]:focus-visible { outline-color: #132d29; outline-offset: -4px }
+#chord-pages { background: var(--bg); border-radius: 11px; gap: 2px }
+#chord-pages button { color: var(--muted); font-size: .81rem }
+#chord-pages [aria-pressed=true] { color: var(--mint); background: var(--green); box-shadow: inset 0 0 0 1px #31564d }
+/* Keep the modifiers in place across pages. Shorter pages have larger
+   targets, and only the key grid scrolls when the keyboard shrinks. */
+#chord-keys { height: 193px; min-height: 44px; overflow-y: auto; overscroll-behavior: contain; grid-auto-rows: minmax(44px, 1fr); padding-bottom: 2px }
+#chord-keys:is([data-page="letters"], [data-page="symbols"]) { grid-template-columns: repeat(7, minmax(0, 1fr)) }
+#chord-keys button { font: 550 1rem/1 var(--mono); background: #26313e; box-shadow: inset 0 1px #ffffff12, 0 2px #0e131a }
+#chord-keys[data-page="nav"] button { font-size: .9rem }
+#chord-keys[data-page="nav"] button:nth-child(-n+4) { background: #293e49; color: var(--mint) }
+#chord-keys button svg { width: 22px; height: 22px; pointer-events: none }
+#chord-keys [data-chord="up"] svg { transform: rotate(90deg) }
+#chord-keys [data-chord="down"] svg { transform: rotate(-90deg) }
+#chord-keys [data-chord="right"] svg { transform: rotate(180deg) }
+#chord-keys [data-chord="space"] { grid-column: span 2 }
+#chord-keys [data-chord="enter"] { background: var(--green); color: var(--mint) }
+#chord-hint { flex: none; font-size: .77rem; text-align: center; line-height: 1.4; text-wrap: balance }
+#chord-pad:has([data-mod][aria-pressed=true]) #chord-hint { color: var(--mint) }
+#chord-pad:has(#chord-hold[aria-pressed=true]) #chord-hint { color: var(--amber) }
+@container terminal (max-width: 360px) {
+  #chord-open { padding-inline: 6px }
+  #chord-hint { font-size: .72rem }
+}
+@container terminal (max-width: 357px) {
+  #chord-keys { height: 242px }
+  #chord-keys:is([data-page="letters"], [data-page="symbols"]) { grid-template-columns: repeat(6, minmax(0, 1fr)) }
+}
+@container terminal (min-width: 510px) {
+  #chord-keys { height: 144px }
+  #chord-keys[data-page="nav"] { grid-template-columns: repeat(8, minmax(0, 1fr)) }
+  #chord-keys[data-page="functions"] { grid-template-columns: repeat(6, minmax(0, 1fr)) }
+  #chord-keys:is([data-page="letters"], [data-page="symbols"]) { grid-template-columns: repeat(10, minmax(0, 1fr)) }
+}
+@container terminal (min-width: 660px) {
+  #chord-keys { height: 95px }
+  #chord-keys:is([data-page="letters"], [data-page="symbols"]) { grid-template-columns: repeat(13, minmax(0, 1fr)) }
+}
+@container terminal (max-height: 360px) {
+  #terminal:has(#chord-pad:not([hidden])) #statusbar:has(#live[data-state=ok]) { display: none }
+  #chord-pad { gap: 4px; max-height: max(144px, calc(100cqh - 119px - var(--bottom))) }
+  #chord-hint { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+}
+@container terminal (min-width: 554px) and (max-height: 270px) {
+  #chord-pad { display: grid; grid-template-columns: 1fr 1.2fr; max-height: none }
+  #chord-keys { grid-column: span 2; grid-row: 1; height: 46px }
+}
 /* Fit Esc, Tab, Ctrl+C and both vertical arrows before the pinned Enter
    key. Remaining shortcuts scroll horizontally, or open in the keypad. */
 @media (max-width: 429px) {

@@ -131,6 +131,22 @@ def exercise(h, lab, native):
 
     wait(lambda: members('frost') == ['Aether', 'Anvil', 'Ember', 'Forge'], 'four Frost mirrors')
     wait(lambda: members('ember') == ['Frost'], 'Frost mirror from the closed picker')
+    status = run('status', 'frost')
+    assert status['id'] == rooms['frost'] and sorted(status['members']) == members('frost')
+    assert status['app'] == 'frost' and 'frame' not in status and status['proposal_count'] == 0
+    skipped = run('open', 'frost')
+    assert not skipped['opened'] and not skipped['failed'] and len(skipped['skipped']) == 4
+    old = wait(lambda: x('search', '--onlyvisible', '--pid', str(windows['ember'])), 'first Ember')
+    x('windowraise', old, 'windowfocus', '--sync', old, 'sleep', '0.25', 'key', 'ctrl+q')
+    wait(lambda: 'Ember' not in run('status', 'frost')['members'], 'detached Ember mirror')
+    repaired = run('open', rooms['frost'], '--to', 'missing')
+    assert not repaired['failed'] and not repaired.get('pending'), repaired
+    assert set(repaired['skipped']) == {'anvil', 'forge', 'aether'}
+    replacement, = repaired['opened']
+    assert replacement['app'] == 'ember' and replacement['pid'] != windows['ember']
+    windows['ember'] = replacement['pid']
+    assert sorted(run('status', 'frost')['members']) == ['Aether', 'Anvil', 'Ember', 'Forge']
+    print('ok  metadata only, no duplicate windows and just one missing peer reopened')
     print('ok  two exact room IDs and a mirror that outlives its management tab')
 
     expected = {name: b'' for name in sources}
@@ -138,6 +154,13 @@ def exercise(h, lab, native):
         source = 'ember' if app == 'frost' else 'frost'
         window = wait(lambda: x('search', '--onlyvisible', '--pid', str(pid)), app + ' window')
         x('windowraise', window, 'windowfocus', '--sync', window, 'sleep', '0.25')
+        # Enter and leave the participant panel through the native host.
+        # A host swallowing Ctrl+O would leak the test string into the PTY.
+        x('key', 'ctrl+o', 'sleep', '0.15', 'key', 'Tab', 'sleep', '0.15', 'key', 'ctrl+o')
+        x('sleep', '0.15', 'type', 'protected')
+        x('key', 'Return', 'sleep', '0.15')
+        assert receipts[source].read_bytes() == expected[source], app
+        x('key', 'ctrl+o', 'sleep', '0.15', 'key', 'Tab', 'sleep', '0.15', 'key', 'ctrl+o', 'sleep', '0.15')
         x('key', 'ctrl+t')
         wait(lambda: run('snapshot', rooms[source]).get('focus') == {
             'holder': app.title(), 'mine': False

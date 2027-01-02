@@ -116,6 +116,7 @@ struct Room {
 // held while waiting for the UI thread, a relay or a client.
 struct Board {
     guard: LockGuard,
+    poll: Option<PollBatch>,
     frame: wire::Frame,
     checked: Option<Instant>,
     proposals: Vec<Proposal>,
@@ -125,6 +126,23 @@ struct Board {
     focus: InputFocus,
     revision: u64,
     turn: u64,
+}
+
+// While the display sleeps JWM may service IPC once a second. A serialized
+// lock query per waiting reader can exceed the five-second client timeout.
+// Batch only reads already queued *before* a fresh lock check starts.
+// A later request, mutation or phone write always needs a new check.
+#[derive(Clone, Copy)]
+struct PollBatch {
+    started: Instant,
+    completed: Instant,
+    busy: bool,
+}
+
+impl PollBatch {
+    fn covers(self, arrived: Instant, now: Instant) -> bool {
+        arrived < self.started && now.duration_since(self.completed) < COALESCE
+    }
 }
 
 // Only shared-session writes are gated. The owner and the paired phone
@@ -249,7 +267,30 @@ impl Hub {
         Catalog {
             panes: self.directory.catalog().1,
             sessions,
+            has_activity: true,
         }
+    }
+
+    fn activity(&self, id: &str) -> Response {
+        let Some(room) = self.rooms.lock().unwrap().get(id).cloned() else {
+            return Response::error(ENDED);
+        };
+        let mut board = room.board.lock().unwrap();
+        if !self.live(&room) || !board.unlocked(&room) || !self.live(&room) {
+            return Response::error(ENDED);
+        }
+        let now = Instant::now();
+        board.focus.expire(now);
+        Response::Activity(Activity {
+            id: room.summary.id.clone(),
+            members: board.members.values().cloned().collect(),
+            focus: board
+                .focus
+                .holder()
+                .map(|member| board.members[&member].clone()),
+            proposal_count: board.proposals.len(),
+            remaining_seconds: Some(room.expires.saturating_duration_since(now).as_secs()),
+        })
     }
 
     fn share(&self, pane: String, title: String, role: Role, minutes: u64) -> Response {
@@ -298,6 +339,7 @@ impl Hub {
             ended: AtomicBool::new(false),
             board: Mutex::new(Board {
                 guard,
+                poll: None,
                 frame,
                 checked: Some(Instant::now()),
                 proposals: vec![],
@@ -377,6 +419,7 @@ impl Hub {
             } else {
                 match request {
                     Request::List => Response::Catalog(self.list()),
+                    Request::Activity { id } => self.activity(&id),
                     Request::Preview { pane } => self.preview(&pane),
                     // The local owner can clear a proposal even on a
                     // propose-only board, without enabling PTY input.
@@ -431,6 +474,7 @@ enum RefreshError {
 
 impl Board {
     fn unlocked(&mut self, room: &Room) -> bool {
+        self.poll = None;
         if self.guard.check().is_ok() {
             return true;
         }
@@ -506,14 +550,37 @@ impl Participant {
 
     fn handle(&mut self, hub: &Hub, request: Request) -> Response {
         let room = self.room.clone();
+        let arrived = Instant::now();
         let mut board = room.board.lock().unwrap();
-        if !hub.live(&room) || !board.unlocked(&room) {
+        let started = Instant::now();
+        let batch = board.poll.filter(|poll| {
+            matches!(request, Request::Poll { .. })
+                && poll.covers(arrived, started)
+                && board.turn == room.input.load(Ordering::Acquire)
+        });
+        if !hub.live(&room) || (batch.is_none() && !board.unlocked(&room)) {
             return Response::error(ENDED);
         }
         board.focus.expire(Instant::now());
         match request {
             Request::Poll { known } => {
-                if let Err(response) = board.refresh(hub, &room, known.is_empty()) {
+                let refreshed = match batch {
+                    Some(poll) if poll.busy => Err(RefreshError::Busy),
+                    Some(_) => Ok(()),
+                    None => {
+                        let result = board.refresh(hub, &room, known.is_empty());
+                        board.poll = Some(PollBatch {
+                            started,
+                            completed: Instant::now(),
+                            busy: matches!(result, Err(RefreshError::Busy)),
+                        });
+                        result
+                    }
+                };
+                if !hub.live(&room) {
+                    return Response::error(ENDED);
+                }
+                if let Err(response) = refreshed {
                     self.seen = None;
                     return match response {
                         RefreshError::Busy => Response::Busy,
@@ -626,7 +693,9 @@ impl Participant {
                 if let Err(message) = board.focus.admit(self.member, seen.focus_epoch) {
                     return Response::error(message);
                 }
-                if !input.valid() || matches!(input, wire::Input::Codex { .. }) {
+                if !input.valid()
+                    || !matches!(input, wire::Input::Text { .. } | wire::Input::Key { .. })
+                {
                     return Response::error("send one line or one named key");
                 }
                 if turn != board.turn
@@ -680,6 +749,22 @@ impl Participant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_queued_readers_can_share_an_in_flight_lock_query() {
+        let first = Instant::now();
+        let started = first + Duration::from_millis(100);
+        let completed = started + Duration::from_secs(1);
+        let batch = PollBatch {
+            started,
+            completed,
+            busy: false,
+        };
+        assert!(batch.covers(first, completed));
+        assert!(!batch.covers(started, completed));
+        assert!(!batch.covers(started + Duration::from_millis(1), completed));
+        assert!(!batch.covers(first, completed + COALESCE));
+    }
 
     #[test]
     fn focus_belongs_to_one_connection_and_invalidates_writes_across_transitions() {

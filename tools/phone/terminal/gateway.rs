@@ -71,6 +71,8 @@ struct Machine<'a> {
     windows: Vec<wire::App>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tabs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    chords: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -486,10 +488,12 @@ impl Gateway {
                 panes,
                 windows: vec![],
                 tabs: vec![],
+                chords: vec![],
             };
             if self.allow_input && known.is_some() && online {
                 entry.windows.extend(workspace.windows);
                 entry.tabs.extend(workspace.tabs);
+                entry.chords.extend(workspace.chords);
             }
             machines.push(entry);
         }
@@ -731,6 +735,7 @@ impl Gateway {
             || current.machine != write.machine
             || current.pane != write.pane
             || seen.generation != write.generation
+            || (matches!(&write.input, wire::Input::Chord { .. }) && write.alternate.is_none())
             || write.alternate.is_some_and(|shown| shown != seen.alternate)
             || now.saturating_duration_since(seen.updated) > VIEW_LEASE
         {

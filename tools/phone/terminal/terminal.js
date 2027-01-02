@@ -46,7 +46,7 @@
     showMessage("toast", "");
   }
   const sheet = $("sheet");
-  let editor = null;
+  let editor = null, chordPad = null;
   function closeSheet() {
     const area = sheet.querySelector("textarea, input");
     if (area) area.value = "";
@@ -55,6 +55,7 @@
     $("sheet-body").replaceChildren();
   }
   function modal(title, ...children) {
+    closeChords();
     clearToast();
     $("sheet-title").textContent = title;
     $("sheet-body").replaceChildren(...children);
@@ -597,7 +598,7 @@
       return "正在核对终端列表，请稍后再试";
     return "";
   }
-  function openPanel(id, from) {
+  function openPanel(id, from, preferWindow = false) {
     const m = openHost(id), owner = session;
     if (!m || inactive()) return;
     const blocked = openBlocked(owner);
@@ -610,7 +611,7 @@
     const origin = target;
     const tabs = m.panes.filter(p => canAddTab(m, p));
     const windows = m.windows || [];
-    let kind = (from && canAddTab(m, from)) || !windows.length ? "tab" : "window";
+    let kind = (!preferWindow && from && canAddTab(m, from)) || !windows.length ? "tab" : "window";
     let app = from?.app ?? (kind === "tab" ? tabs[0]?.app : windows[0]);
     let anchor = from?.id, start = "shell";
     const anchors = new Map(from ? [[from.app, from.id]] : []);
@@ -2178,6 +2179,10 @@
     const handoff = session?.handoff;
     if (handoff?.catalog && t.seen >= handoff.until) session.handoff = null;
     const verifying = !!session?.handoff;
+    const chords = supportsChords(t);
+    if (chordPad && !currentChords(t)) closeChords();
+    $("chord-open").hidden = !chords && !canOpenForChords(t);
+    $("chord-open").setAttribute("aria-controls", chords ? "chord-pad" : "sheet");
     const may = session?.control && t.pane.writable && t.frame?.writable !== false;
     const stale = t.frame && !t.ready && t.failures > 0;
     $("find").hidden = t.armed || !$("find-bar").hidden;
@@ -2185,7 +2190,7 @@
     $("copy-lines").hidden = !t.frame || (!t.browse && $("find-bar").hidden);
     $("history").hidden = !!t.browse || !$("find-bar").hidden || !hasHistory(t);
     $("history").disabled = !t.ready || !!writing || composing;
-    $("pin-keys").hidden = !t.armed || !t.frame?.alternate;
+    $("pin-keys").hidden = !t.armed || !t.frame?.alternate || !!chordPad;
     $("codex").hidden = !t.frame?.codex || !$("find-bar").hidden;
     $("codex").disabled = !!writing || composing || !(t.ready || t.browse);
     if (sheet.open) updateCodexMenu(t);
@@ -2219,6 +2224,8 @@
     $("send").disabled = !!writing || !t.armed || !canWrite(t) || composing;
     $("edit-draft").disabled = $("send").disabled;
     $("pin-keys").disabled = $("send").disabled;
+    $("chord-open").disabled = $("send").disabled;
+    if (chordPad) updateChordAccess();
     if (editor && !editor.note) {
       editor.take.disabled = $("send").disabled || editor.composing || editor.invalid ||
         (!!editor.paste && !t.frame?.codex?.prompt);
@@ -2235,6 +2242,7 @@
   }
   function disarm(report = false) {
     stopPages();
+    closeChords();
     if (target) {
       target.armed = false;
       target.wheelPin = target.pivot = pull = null;
@@ -2253,6 +2261,7 @@
     if (report) toast("输入已锁定");
   }
   function retire(t) {
+    if (chordPad?.target === t) closeChords();
     stopPages();
     clearTimeout(t.timer);
     if (t.abort) t.abort.abort();
@@ -2524,6 +2533,7 @@
         t.recheck = null;
         const switched = t.frame && f.alternate !== t.frame.alternate;
         const appChanged = t.frame && !!t.frame.codex !== !!f.codex;
+        if (switched || appChanged || t.frame?.generation !== f.generation) closeChords();
         if (t.frame?.codex?.latest && !f.codex?.latest && f.codex?.prompt) follow = true;
         if (appChanged) {
           t.wheelPin = t.pivot = pull = null;
@@ -2705,6 +2715,9 @@
     if (!hold) stopPages();
     const t = target, owner = session;
     if (!t?.armed || composing || editor) return;
+    if (input.kind === "chord") {
+      if (!currentChords(t)) return closeChords();
+    } else closeChords();
     const move = input.kind === "key" && movement.has(input.key);
     if (writing) {
       if (move && canBuffer(t)) {
@@ -2749,7 +2762,8 @@
       const reason = {
         read_only: "当前终端只允许查看。",
         busy: "终端正忙，输入未发送。请核对画面再试。",
-        invalid: input.kind === "codex" && input.action.name === "toggle" ?
+        invalid: input.kind === "chord" ? "当前窗口或键盘模式不支持这组按键，请核对后再启用输入。" :
+          input.kind === "codex" && input.action.name === "toggle" ?
           "未切换活动。请核对最新分组，再启用输入。" : "终端不支持这次输入。",
         gone: "画面或会话已变化，输入未发送。请先核对终端。",
       };
@@ -2949,6 +2963,197 @@
       showKeys(!$("keys").classList.contains("navigation"));
   };
   $("enter-key").onclick = () => send({kind:"key", key:"enter"});
+
+  // Only the phone remembers a selected modifier. A tap produces one
+  // generation-bound write, never a remote key-down awaiting a key-up.
+  const modifierButtons = [...$("modifiers").querySelectorAll("[data-mod]")];
+  const directionKeys = [
+    ["←", "left", "左方向键"], ["↑", "up", "上方向键"], ["↓", "down", "下方向键"], ["→", "right", "右方向键"],
+    ["Home", "home"], ["End", "end"], ["PgUp", "page_up"], ["PgDn", "page_down"],
+    ["Esc", "escape"], ["Tab", "tab"], ["Ins", "insert"], ["Del", "delete"],
+    ["⌫", "backspace", "退格"], ["空格", "space"], ["回车", "enter"]
+  ];
+  const signs = "1234567890-=[]\\;',./`", shifted = "!@#$%^&*()_+{}|:\"<>?~";
+  const chordKeys = {
+    nav:directionKeys,
+    letters:[..."abcdefghijklmnopqrstuvwxyz"].map(c => [c, c]),
+    symbols:[...signs].map(c => [c, c]),
+    functions:Array.from({length:12}, (_, i) => ["F" + (i + 1), "f" + (i + 1)])
+  };
+  function supportsChords(t) {
+    return session?.screen_bound === true &&
+      machines.some(m => m.id === t.machine && m.online && m.chords?.includes(t.pane.id));
+  }
+  function canOpenForChords(t) {
+    return session?.screen_bound === true && openHost(t.machine)?.windows?.includes(t.pane.app);
+  }
+  function currentChords(t) {
+    return chordPad && chordPad.target === t && chordPad.view === t.view &&
+      t.armed && canWrite(t) && !composing && t.frame.generation === chordPad.generation &&
+      t.frame.alternate === chordPad.alternate && supportsChords(t);
+  }
+  function closeChords(focus = false) {
+    if (!chordPad) return;
+    chordPad = null;
+    $("chord-pad").hidden = true;
+    $("composer").hidden = $("shortcuts").hidden = false;
+    $("chord-open").setAttribute("aria-expanded", "false");
+    $("chord-keys").replaceChildren();
+    $("chord-hint").textContent = "";
+    $("pin-keys").hidden = !target?.armed || !target.frame?.alternate;
+    if (focus) $("chord-open").focus({preventScroll:true});
+  }
+  function selectedMods() {
+    const active = new Set(chordPad.mods);
+    for (const finger of chordPad.held.values()) active.add(finger.mod);
+    return active;
+  }
+  function updateChordAccess() {
+    const busy = !!writing;
+    for (const node of modifierButtons) node.disabled = busy;
+    $("chord-hold").disabled = busy || !chordPad.mods.size;
+    for (const key of $("chord-keys").children) key.disabled = busy;
+    const names = modifierButtons.filter(b => b.getAttribute("aria-pressed") === "true").map(b => b.textContent);
+    const hint = writing?.slow ? "正在等待回执，请勿重复发送" :
+      !names.length ? "点按或按住修饰键，再点主键，例如 Shift + ←" :
+      chordPad.held.size ? names.join(" + ") + " · 按住不放，另一指点主键" :
+      names.join(" + ") + (chordPad.hold ? " · 已保持，点「连续」松开" : " · 仅下一键，点「连续」保持");
+    showMessage("chord-hint", hint);
+  }
+  function renderChords() {
+    const {page, hold} = chordPad, mods = selectedMods();
+    for (const b of modifierButtons) b.setAttribute("aria-pressed", String(mods.has(b.dataset.mod)));
+    $("chord-hold").setAttribute("aria-pressed", String(hold));
+    for (const b of $("chord-pages").children) b.setAttribute("aria-pressed", String(b.dataset.page === page));
+    const grid = $("chord-keys");
+    if (grid.dataset.page !== page || !grid.childElementCount) {
+      grid.dataset.page = page;
+      grid.replaceChildren(...chordKeys[page].map(([label, key, name]) => {
+        const node = button(label, () => pressChord(key));
+        node.dataset.chord = key;
+        if (name) {
+          node.setAttribute("aria-label", name);
+          node.replaceChildren(icon(key === "backspace" ? "erase" : "back"));
+        }
+        return node;
+      }));
+      grid.scrollTop = 0;
+    }
+    if (page === "symbols" || page === "letters") {
+      for (const node of grid.children) {
+        const c = node.dataset.chord;
+        const label = !mods.has("shift") ? c :
+          page === "letters" ? c.toUpperCase() : shifted[signs.indexOf(c)];
+        if (node.textContent !== label) node.textContent = label;
+      }
+    }
+    updateChordAccess();
+  }
+  function openChords() {
+    const t = target;
+    closeSheet();
+    if (!t?.armed || writing || composing || !canWrite(t) || !supportsChords(t)) return;
+    stopPages();
+    field.blur();
+    clearToast();
+    chordPad = {target:t, view:t.view, generation:t.frame.generation, alternate:t.frame.alternate,
+      page:"nav", mods:new Set(), hold:false, held:new Map(), contact:null};
+    $("chord-open").setAttribute("aria-expanded", "true");
+    $("shortcuts").hidden = $("composer").hidden = $("pin-keys").hidden = true;
+    $("chord-pad").hidden = false;
+    renderChords();
+    modifierButtons[0].focus({preventScroll:true});
+    if (follow) scrollEnd();
+  }
+  function pressChord(key, active = null) {
+    if (!currentChords(target)) return closeChords();
+    if (writing || sheet.open) return;
+    const {mods, hold} = chordPad;
+    const selected = active || selectedMods();
+    const input = {kind:"chord", key, shift:selected.has("shift"), ctrl:selected.has("ctrl"), alt:selected.has("alt")};
+    if (!hold) mods.clear();
+    renderChords();
+    send(input);
+  }
+  function toggleMod(mod) {
+    if (!currentChords(target) || writing) return;
+    if (!chordPad.mods.delete(mod)) chordPad.mods.add(mod);
+    if (!chordPad.mods.size) chordPad.hold = false;
+    renderChords();
+  }
+  for (const b of modifierButtons) b.onclick = () => toggleMod(b.dataset.mod);
+
+  // A second finger does not reliably generate a click on mobile. Own only
+  // modifier touches and their simultaneous key tap. Ordinary single-finger
+  // keys keep native scrolling, click handling and assistive activation.
+  const pad = $("chord-pad");
+  pad.addEventListener("touchstart", event => {
+    if (!currentChords(target) || !event.cancelable) return;
+    const node = event.target.closest("button");
+    const mod = node?.dataset.mod, key = node?.dataset.chord;
+    if (!mod && !(key && chordPad.held.size)) return;
+    event.preventDefault();
+    if (node.disabled || writing) return;
+    const id = event.changedTouches[0].identifier;
+    if (mod) {
+      chordPad.held.set(id, {mod, node, used:false});
+      renderChords();
+    } else if (!chordPad.contact) {
+      for (const finger of chordPad.held.values()) finger.used = true;
+      chordPad.contact = {id, node, key, mods:selectedMods()};
+    }
+  }, {passive:false});
+  function finishChordTouch(event) {
+    if (!chordPad) return;
+    for (const touch of event.changedTouches) {
+      const {held, contact} = chordPad;
+      const finger = held.get(touch.identifier);
+      const hit = document.elementFromPoint(touch.clientX, touch.clientY)?.closest("button");
+      if (finger) {
+        held.delete(touch.identifier);
+        if (event.type === "touchcancel") chordPad.contact = null;
+        if (!finger.used && event.type === "touchend" && hit === finger.node && !writing)
+          toggleMod(finger.mod);
+        else renderChords();
+      } else if (contact?.id === touch.identifier) {
+        chordPad.contact = null;
+        if (event.type === "touchend" && hit === contact.node && !writing) pressChord(contact.key, contact.mods);
+      }
+      if (!chordPad) break;
+    }
+  }
+  pad.addEventListener("touchend", finishChordTouch);
+  pad.addEventListener("touchcancel", finishChordTouch);
+  for (const b of $("chord-pages").children) b.onclick = () => {
+    if (!currentChords(target)) return;
+    chordPad.page = b.dataset.page;
+    renderChords();
+  };
+  $("chord-hold").onclick = () => {
+    if (!currentChords(target) || writing || !chordPad.mods.size) return;
+    chordPad.hold = !chordPad.hold;
+    if (!chordPad.hold) chordPad.mods.clear();
+    renderChords();
+  };
+  $("chord-open").onclick = () => {
+    if (target && supportsChords(target)) openChords();
+    else if (target?.armed) $("more").click();
+  };
+  $("chord-close").onclick = () => closeChords(true);
+  pad.addEventListener("keydown", event => {
+    if (event.isComposing || event.keyCode === 229 || !currentChords(target)) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeChords(true);
+    } else if (/^Arrow(Up|Down|Left|Right)$/.test(event.key) && !event.metaKey) {
+      event.preventDefault();
+      if (event.repeat || writing) return;
+      const mods = selectedMods();
+      for (const mod of ["shift", "ctrl", "alt"]) if (event[mod + "Key"]) mods.add(mod);
+      pressChord(event.key.slice(5).toLowerCase(), mods);
+    }
+  });
+  window.addEventListener("blur", () => closeChords());
   $("more").onclick = () => {
     const keys = el("div", "keypad");
     for (const key of [...quick, ...other]) keys.append(keyButton(key, true));
@@ -2960,7 +3165,17 @@
     });
     const actions = el("div", "sheet-actions");
     actions.append(toggle, button("展开草稿", editDraft));
-    modal("按键与草稿", actions, keys);
+    const t = target;
+    const supported = supportsChords(t);
+    const combine = supported ? button("自定义组合键 · Shift / Ctrl / Alt", openChords, "combine") :
+      el("div", "chord-legacy", "此窗口仅支持预设按键。电脑端升级后，请新开窗口使用组合键。原窗口和任务会保留。");
+    if (!supported && canOpenForChords(t)) {
+      combine.append(button("选择新窗口 · " + appNames[t.pane.app], () => {
+        if (t === target && canOpenForChords(t)) openPanel(t.machine, t.pane, true);
+        else closeSheet();
+      }, "combine"));
+    }
+    modal("按键与草稿", combine, actions, keys);
   };
   $("shortcuts").onmousedown = $("composer").onmousedown = $("pin-keys").onmousedown = (e) => {
     // Keep an open soft keyboard while tapping individual keys.
@@ -3129,7 +3344,7 @@
     if (performance.now() >= suppressEnterUntil) submitText();
   };
   function submitText() {
-    if (composing || writing || editor || !session) return;
+    if (composing || writing || editor || chordPad || !session) return;
     const text = field.value;
     if (!text) {
       if (appendEnter) send({kind:"key", key:"enter"});
@@ -3366,6 +3581,7 @@
     if ((composing || findComposing || editor?.composing) && active?.matches("input,textarea"))
       active.blur();
     else if (sheet.open) closeSheet();
+    else if (chordPad) closeChords(true);
     else if (!$("find-bar").hidden) $("find-close").click();
     else return false;
     return true;

@@ -39,6 +39,7 @@ pub(super) struct Workspace {
     pub panes: Vec<Pane>,
     pub windows: BTreeSet<App>,
     pub tabs: BTreeSet<String>,
+    pub chords: BTreeSet<String>,
 }
 
 impl From<Vec<Pane>> for Workspace {
@@ -223,6 +224,20 @@ impl Directory {
         let revision = state.revision;
         let online = !self.remote || !state.owners.is_empty();
         let mut workspace = Workspace::from(state.panes());
+        if self.control && online {
+            for pane in &workspace.panes {
+                if pane.writable
+                    && let Some((_, owner, _)) = state.lookup(&pane.id)
+                {
+                    if owner.workspace.chords.contains(&pane.id) {
+                        workspace.chords.insert(pane.id.clone());
+                    }
+                    if state.allow_open && owner.workspace.tabs.contains(&pane.id) {
+                        workspace.tabs.insert(pane.id.clone());
+                    }
+                }
+            }
+        }
         if self.control && state.allow_open && online {
             if self.remote {
                 for owner in state.owners.values() {
@@ -230,15 +245,6 @@ impl Directory {
                 }
             } else if state.owners.len() < MAX_PROCESSES {
                 workspace.windows.clone_from(&state.windows);
-            }
-            for pane in &workspace.panes {
-                if pane.writable
-                    && state
-                        .lookup(&pane.id)
-                        .is_some_and(|(_, o, _)| o.workspace.tabs.contains(&pane.id))
-                {
-                    workspace.tabs.insert(pane.id.clone());
-                }
             }
             if workspace.panes.len() == wire::MAX_PANES {
                 workspace.tabs.clear();
@@ -402,6 +408,16 @@ impl Directory {
         if matches!(command, Request::Write { .. }) && !writable {
             return Err(Reply::ReadOnly);
         }
+        if matches!(
+            command,
+            Request::Write {
+                input: wire::Input::Chord { .. },
+                ..
+            }
+        ) && !owner.workspace.chords.contains(id)
+        {
+            return Err(Reply::Invalid);
+        }
         Ok((owner.channel.clone(), writable))
     }
 
@@ -448,6 +464,11 @@ impl Directory {
                 panes: catalog.panes,
                 windows: catalog.windows.into_iter().collect(),
                 tabs: catalog.tabs.into_iter().collect(),
+                chords: if command.wants_chords() {
+                    catalog.chords.into_iter().collect()
+                } else {
+                    vec![]
+                },
             };
         }
         if command.is_catalog() {
@@ -549,19 +570,24 @@ impl Directory {
         stop: &AtomicBool,
         mut exchange: impl FnMut(&Request, Instant) -> RemoteResult<Reply>,
     ) -> RemoteResult<()> {
-        let check = |reply, workspace| -> RemoteResult<Workspace> {
-            let (mut panes, windows, tabs) = match reply {
+        let check = |reply, request: &Request| -> RemoteResult<Workspace> {
+            let (mut panes, windows, tabs, chords) = match reply {
                 Reply::Workspace {
                     panes,
                     windows,
                     tabs,
-                } if workspace => (panes, windows, tabs),
-                Reply::Catalog { panes } if !workspace => (panes, vec![], vec![]),
+                    chords,
+                } if request.wants_workspace() => (panes, windows, tabs, chords),
+                Reply::Catalog { panes } if !request.wants_workspace() => {
+                    (panes, vec![], vec![], vec![])
+                }
                 _ => return Err("invalid terminal catalog".into()),
             };
             if (source.is_some() && !windows.is_empty())
                 || windows.len() > super::APPS.len()
                 || tabs.len() > panes.len()
+                || chords.len() > panes.len()
+                || (!request.wants_chords() && !chords.is_empty())
             {
                 return Err("invalid terminal capabilities".into());
             }
@@ -584,10 +610,17 @@ impl Directory {
             if tabs.iter().any(|id| !ids.contains(id)) {
                 return Err("unknown tab destination".into());
             }
+            let mut supported = BTreeSet::new();
+            for id in chords {
+                if !panes.iter().any(|p| p.writable && p.id == id) || !supported.insert(id) {
+                    return Err("invalid terminal chord destination".into());
+                }
+            }
             Ok(Workspace {
                 panes,
                 windows: windows.into_iter().collect(),
                 tabs: tabs.into_iter().collect(),
+                chords: supported,
             })
         };
         let (send, receive) = mpsc::sync_channel::<Call>(1);
@@ -596,36 +629,50 @@ impl Directory {
         // initial catalog in one round trip. v1 peers keep their original
         // strict grammar and never see a page request or a new frame field.
         let mut probe = |q: &Request| exchange(q, Instant::now() + timeout);
-        let opening = if self.control {
-            match probe(&Request::open_catalog())? {
-                reply @ Reply::Workspace { .. } => Some(check(reply, true)?),
-                Reply::Invalid | Reply::Catalog { .. } => None,
-                _ => return Err("invalid terminal capabilities".into()),
+        let mut opening = None;
+        if self.control {
+            for request in [Request::chord_catalog(), Request::open_catalog()] {
+                match probe(&request)? {
+                    reply @ Reply::Workspace { .. } => {
+                        opening = Some((check(reply, &request)?, request));
+                        break;
+                    }
+                    Reply::Invalid | Reply::Catalog { .. } => {}
+                    _ => return Err("invalid terminal capabilities".into()),
+                }
             }
-        } else {
-            None
-        };
-        let workspace = opening.is_some();
-        let (initial, pages, codex) = match opening {
-            Some(data) => (data, true, true),
+        }
+        let (initial, poll, pages, codex) = match opening {
+            Some((data, request)) => (data, request, true, true),
             None => match probe(&Request::codex_catalog())? {
                 Reply::Invalid => match probe(&Request::paged_catalog())? {
-                    Reply::Invalid => (check(probe(&Request::List)?, false)?, false, false),
-                    reply => (check(reply, false)?, true, false),
+                    Reply::Invalid => (
+                        check(probe(&Request::List)?, &Request::List)?,
+                        Request::List,
+                        false,
+                        false,
+                    ),
+                    reply => (
+                        check(reply, &Request::paged_catalog())?,
+                        Request::List,
+                        true,
+                        false,
+                    ),
                 },
-                reply => (check(reply, false)?, true, true),
+                reply => (
+                    check(reply, &Request::codex_catalog())?,
+                    Request::List,
+                    true,
+                    true,
+                ),
             },
         };
-        let poll = if workspace {
-            Request::open_catalog()
-        } else {
-            Request::List
-        };
+        let workspace = poll.wants_workspace();
         let lease = self.register(send, initial);
         let mut next = Instant::now() + REFRESH;
         while !stop.load(Ordering::Acquire) {
             if Instant::now() >= next {
-                let panes = check(exchange(&poll, Instant::now() + timeout)?, workspace)?;
+                let panes = check(exchange(&poll, Instant::now() + timeout)?, &poll)?;
                 lease.publish(panes);
                 next = Instant::now() + REFRESH;
             }
@@ -1046,6 +1093,132 @@ mod tests {
     }
 
     #[test]
+    fn a_chord_needs_the_current_writable_owner_and_displayed_screen() {
+        let dir = Directory::new(true, false);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let owner = listen(&dir, true, writes.clone());
+        let (mut g, token) = gateway(&dir, true);
+        let id = pane(true).id;
+        let mut supported = Workspace::from(vec![pane(true)]);
+        supported.chords.insert(id.clone());
+        owner.publish(supported);
+        // Opening a new tab is independently disabled.
+        let catalog = poll(&mut g, &token, 0).1;
+        let machine = &catalog["machines"][0];
+        assert_eq!(machine["chords"], json!([id]));
+        assert!(machine["tabs"].is_null());
+        assert!(post(&mut g, &token, "list", Value::Null).1["machines"][0]["chords"].is_null());
+        let (mut read_only, token_ro) = gateway(&dir, false);
+        assert!(poll(&mut read_only, &token_ro, 0).1["machines"][0]["chords"].is_null());
+        assert!(
+            matches!(dir.handle(Request::open_catalog()), Reply::Workspace {chords,..} if chords.is_empty())
+        );
+        assert!(
+            matches!(dir.handle(Request::chord_catalog()), Reply::Workspace {chords,..} if chords == [id.clone()])
+        );
+        let mut api = |path, data| post(&mut g, &token, path, data);
+        assert_eq!(api("frame", view("one", 1)).1["frame"]["alternate"], false);
+        let chord = |seq| {
+            let mut packet = key("one", 1, seq);
+            packet["input"] = json!({"kind":"chord","key":"left","shift":true});
+            packet
+        };
+        assert_eq!(api("input", chord(1)).0, 409);
+        let mut stale = chord(2);
+        stale["alternate"] = json!(true);
+        assert_eq!(api("input", stale).0, 409);
+        let mut live = chord(3);
+        live["alternate"] = json!(false);
+        assert_eq!(api("input", live.clone()).1["status"], "accepted");
+        assert_eq!(api("input", live).0, 409);
+        owner.publish(vec![pane(true)]);
+        let mut old = chord(4);
+        old["alternate"] = json!(false);
+        assert_eq!(api("input", old).1["status"], "invalid");
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert!(poll(&mut g, &token, catalog["revision"].as_u64().unwrap() as u32).1["machines"][0]["chords"].is_null());
+    }
+
+    #[test]
+    fn workspace_probes_downgrade_without_sending_chords_to_old_peers() {
+        for supports_chords in [false, true] {
+            let dir = Directory::new(true, true);
+            let peer = dir.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = stop.clone();
+            let worker = thread::spawn(move || {
+                let mut initial = true;
+                let mut writes = 0;
+                peer.run(None, &done, |command, _| {
+                    if std::mem::take(&mut initial) {
+                        assert!(command.wants_chords());
+                        if !supports_chords {
+                            return Ok(Reply::Invalid);
+                        }
+                    }
+                    if command.is_catalog() {
+                        assert!(command.wants_workspace());
+                        assert_eq!(command.wants_chords(), supports_chords);
+                        return Ok(Reply::Workspace {
+                            panes: vec![pane(true)],
+                            windows: vec![],
+                            tabs: vec![],
+                            chords: if supports_chords {
+                                vec![pane(true).id]
+                            } else {
+                                vec![]
+                            },
+                        });
+                    }
+                    match command {
+                        Request::Write {
+                            input: wire::Input::Chord { .. },
+                            ..
+                        } => assert!(supports_chords),
+                        Request::Write {
+                            input: wire::Input::Key { .. },
+                            ..
+                        } => {}
+                        _ => panic!("unexpected command"),
+                    }
+                    writes += 1;
+                    Ok(Reply::Accepted)
+                })
+                .unwrap();
+                writes
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let id = pane(true).id;
+            while dir.owner(&id).is_none() && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let write = |input| {
+                dir.handle(Request::Write {
+                    pane: id.clone(),
+                    generation: 7,
+                    input,
+                })
+            };
+            let result = write(wire::Input::Chord {
+                key: "left".into(),
+                shift: true,
+                alt: false,
+                ctrl: false,
+            });
+            let normal = write(wire::Input::Key {
+                key: wire::Key::Left,
+            });
+            stop.store(true, Ordering::Release);
+            assert_eq!(worker.join().unwrap(), 1 + usize::from(supports_chords));
+            assert!(matches!(normal, Reply::Accepted));
+            assert!(matches!(
+                (result, supports_chords),
+                (Reply::Accepted, true) | (Reply::Invalid, false)
+            ));
+        }
+    }
+
+    #[test]
     fn history_reads_require_an_issued_cursor_and_drop_the_live_write_lease() {
         let dir = Directory::new(true, false);
         let writes = Arc::new(AtomicUsize::new(0));
@@ -1107,6 +1280,7 @@ mod tests {
         Workspace {
             panes: vec![pane(true)],
             tabs: BTreeSet::from(["c".repeat(32)]),
+            chords: BTreeSet::new(),
             windows: BTreeSet::from([app]),
         }
     }

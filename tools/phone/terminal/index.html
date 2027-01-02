@@ -20,6 +20,7 @@
     <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0M12 14v3"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+    <symbol id="i-erase" viewBox="0 0 24 24"><path d="M9 5h12v14H9l-7-7 7-7zm3 4 6 6m0-6-6 6"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v16m7-7-7 7-7-7M5 22h14"/></symbol>
     <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.4 7.1M3 5v6h6M12 7v5l3 2"/></symbol>
     <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
@@ -172,10 +173,30 @@
           <button id="more" aria-label="更多按键"><svg><use href="#i-keyboard"/></svg></button>
         </nav>
         <form id="composer" autocomplete="off">
+          <button type="button" id="chord-open" aria-label="组合键" aria-controls="chord-pad" aria-expanded="false" hidden>组合</button>
           <input id="text" aria-describedby="byte-count" aria-label="终端输入" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="输入命令或文本">
           <button id="submit-mode" type="button" aria-label="发送时附加回车" aria-pressed="true" title="发送时附加回车">附回车</button>
           <button class="primary" id="send" type="submit" aria-label="发送"><svg><use href="#i-send"/></svg></button>
         </form>
+        <section id="chord-pad" aria-label="组合键盘" hidden>
+          <div id="modifiers" role="group" aria-label="修饰键">
+            <button data-mod="shift" aria-pressed="false">Shift</button>
+            <button data-mod="ctrl" aria-pressed="false">Ctrl</button>
+            <button data-mod="alt" aria-pressed="false">Alt</button>
+            <button id="chord-hold" aria-pressed="false" title="保持选中的修饰键，再点一次松开">连续</button>
+          </div>
+          <p id="chord-hint" role="status"></p>
+          <div id="chord-keys" role="group" aria-label="主键"></div>
+          <div class="chord-foot">
+            <button id="chord-close" class="icon" aria-label="收起组合键盘"><svg><use href="#i-close"/></svg></button>
+            <div id="chord-pages" role="group" aria-label="按键分组">
+              <button data-page="nav" aria-pressed="true">方向</button>
+              <button data-page="letters" aria-pressed="false" aria-label="字母">ABC</button>
+              <button data-page="symbols" aria-pressed="false" aria-label="数字和符号">123 / #</button>
+              <button data-page="functions" aria-pressed="false" aria-label="功能键">F1–12</button>
+            </div>
+          </div>
+        </section>
       </div>
     </section>
   </main>
