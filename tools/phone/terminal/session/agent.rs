@@ -113,6 +113,7 @@ fn follow(
     commands: Option<Receiver<io::Result<Command>>>,
 ) -> RemoteResult<()> {
     let mut number = 0;
+    let mut poller = super::stream::Poller::default();
     let mut changed = true;
     loop {
         if changed {
@@ -139,13 +140,7 @@ fn follow(
         }
         // Poll after every command, including history (which retires the
         // live write lease). Restore unchanged frames before emitting JSON.
-        let known = state
-            .frame
-            .as_ref()
-            .ok_or("missing session frame")?
-            .revision
-            .clone();
-        let mut next = match client.exchange(Request::Poll { known })? {
+        let mut next = match poller.poll(&mut client, &mut state)? {
             Response::State(next) => next,
             Response::Error { message } => return Err(message.into()),
             Response::Unchanged | Response::Busy => {

@@ -5,6 +5,7 @@ mod agent;
 mod cli;
 mod relay;
 mod server;
+mod stream;
 mod ui;
 mod viewer;
 
@@ -242,6 +243,7 @@ enum Response {
     Preview { frame: wire::Frame },
     Shared(Summary),
     State(State),
+    Update(stream::Update),
     History(wire::HistoryPage),
     Unchanged,
     Busy,
@@ -294,6 +296,8 @@ impl Client {
     }
 
     fn exchange(&mut self, request: Request) -> RemoteResult<Response> {
+        let incremental =
+            matches!(&request, Request::Poll { known } if stream::negotiated(known, self));
         let writing = matches!(request, Request::Write { .. });
         let result = match self {
             Client::Local(stream) => wire::send(stream, &request, wire::MAX_REQUEST)
@@ -314,6 +318,9 @@ impl Client {
             Response::History(page) => page.valid(),
             Response::Preview { frame } => frame.valid(),
             Response::State(state) => state.valid(),
+            // The relay host only forwards the patch. The reader validates
+            // the complete reconstructed State before using it.
+            Response::Update(_) => incremental,
             Response::Error { message } => label(message, 512),
             _ => true,
         };

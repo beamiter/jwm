@@ -488,7 +488,7 @@ pub(super) fn slice(text: &str, left: usize, width: usize) -> &str {
 }
 
 // Reconstruct only allowed SGR attributes. Run data and all peer-provided
-// strings have been checked for control characters in Client::exchange.
+// strings have been checked for control characters before rendering.
 fn paint(row: &[Run], mut left: usize, mut width: usize) -> String {
     let mut line = String::new();
     for Run(text, fg, bg, flags) in row {
@@ -809,7 +809,7 @@ fn connected(
     let mut keyboard = Keyboard::default();
     let mut last = Vec::new();
     let mut last_size = (0, 0);
-    let mut last_grid = None;
+    let mut last_grid: Option<mirror::Grid> = None;
     let mut redraw = true;
     let local = matches!(client, Client::Local(_));
     let interval = |view: &View, active: Instant| {
@@ -823,6 +823,7 @@ fn connected(
         })
     };
     let mut active = Instant::now();
+    let mut poller = super::stream::Poller::default();
     let mut poll_at = active + interval(view, active);
     let mut pending = false;
     let mut expected = None;
@@ -830,12 +831,8 @@ fn connected(
     let mut blocked = false;
     while !view.quit && !stopped.load(Ordering::Acquire) {
         if Instant::now() >= poll_at {
-            let frame = state.frame.as_ref().unwrap();
-            let request = Request::Poll {
-                known: frame.revision.clone(),
-            };
             let requested = Instant::now();
-            let response = match client.exchange(request) {
+            let response = match poller.poll(&mut client, state) {
                 Ok(response) => response,
                 Err(_) if mirror => return Ok(Exit::Disconnected { uncertain: false }),
                 Err(error) => return Err(error),
@@ -881,6 +878,7 @@ fn connected(
                     redraw = true;
                 }
                 Response::State(mut update) => {
+                    let frame = state.frame.as_ref().unwrap();
                     if state.id != update.id
                         || state.title != update.title
                         || state.role != update.role
@@ -960,12 +958,17 @@ fn connected(
             // Typing, notices and presence changes often update only the
             // header. Keep the painted rows until the source grid changes.
             // A resize or a different page always invalidates this cache.
-            let grid = (view.screen == Screen::Mirror
-                && view.search.is_none()
-                && view.info.is_none()
-                && !(waiting.is_some() && blocked))
-                .then(|| state.frame.as_ref().unwrap().revision.clone());
-            let header_only = grid.is_some() && grid == last_grid && size == last_size;
+            if size != last_size
+                || view.screen != Screen::Mirror
+                || view.search.is_some()
+                || view.info.is_some()
+                || (waiting.is_some() && blocked)
+            {
+                last_grid = None;
+            }
+            let header_only = last_grid
+                .as_ref()
+                .is_some_and(|grid| grid.revision == state.frame.as_ref().unwrap().revision);
             let lines = if header_only {
                 vec![view.mirror_bar(state, size.0.saturating_sub(1))]
             } else if waiting.is_some() && blocked {
@@ -986,7 +989,13 @@ fn connected(
             } else if view.info.is_some() {
                 view.info_lines(state, size)
             } else if view.screen == Screen::Mirror {
-                view.mirror_lines(state, size)
+                let previous = last_grid
+                    .as_ref()
+                    .zip(poller.mapping.as_ref())
+                    .map(|(grid, mapping)| (grid, last.as_slice(), mapping));
+                let (grid, lines) = view.mirror_lines(state, size, previous);
+                last_grid = Some(grid);
+                lines
             } else {
                 view.render(state, size)
             };
@@ -1010,7 +1019,6 @@ fn connected(
             } else {
                 last = lines;
             }
-            last_grid = grid;
             last_size = size;
             redraw = false;
         }
@@ -1389,7 +1397,7 @@ mod tests {
             Run("abcdef".into(), -1, -1, 0),
             Run("宽".into(), -1, -1, 16),
         ];
-        let lines = view.mirror_lines(&session, (8, 3));
+        let (_, lines) = view.mirror_lines(&session, (8, 3), None);
         assert_eq!(lines.len(), 3);
         assert!(lines[1].contains("abcdef") && lines[1].ends_with('宽'));
         assert!(!lines.join("").contains("history"));
@@ -1400,9 +1408,68 @@ mod tests {
         frame.history_cursor.clear();
         frame.rows.swap(1, 27);
         assert!(frame.valid());
-        let lines = view.mirror_lines(&session, (4, 3));
+        let (_, lines) = view.mirror_lines(&session, (4, 3), None);
         assert!(lines[1].contains("ef") && lines[1].ends_with('宽'));
         assert!(!lines[1].contains("abcd"));
+    }
+
+    #[test]
+    fn cached_view_matches_full_paint_across_scroll_and_horizontal_cursor_motion() {
+        use super::super::stream::{Index, Poller, Update};
+        use std::os::unix::net::UnixStream;
+        let mut current = state(Role::View);
+        let mut poller = Poller::default();
+        let view = View {
+            screen: Screen::Mirror,
+            ..View::default()
+        };
+        let row = |i| vec![Run(format!("第{i}行 abcdef"), i, -1, 1)];
+        current.frame.as_mut().unwrap().rows = (0..9).map(row).collect();
+        let size = (9, 6);
+        for i in 1..=4 {
+            let (grid, lines) = view.mirror_lines(&current, size, None);
+            let old = current.frame.as_ref().unwrap();
+            let mut next = old.clone();
+            next.revision = format!("{i:016x}");
+            next.rows.remove(0);
+            let mut tail = row(i + 8);
+            if i == 2 {
+                tail.push(Run("宽".into(), -1, -1, 16));
+            } else if i == 3 {
+                next.rows.last_mut().unwrap().pop();
+                next.history = 2;
+            }
+            next.rows.push(tail);
+            let (frame, slots) =
+                Index::new(&next).encode(&next, &old.revision, Some(&Index::new(old)));
+            assert!(!slots.is_empty());
+            let update = Update {
+                id: current.id.clone(),
+                base: old.revision.clone(),
+                members: current.members.clone(),
+                focus: None,
+                turn: current.turn,
+                proposals: None,
+                frame: Some(frame),
+                slots,
+            };
+            let (reader, mut broker) = UnixStream::pair().unwrap();
+            wire::send(&mut broker, &Response::Update(update), wire::MAX_REPLY).unwrap();
+            let Response::State(new) = poller
+                .poll(&mut Client::Local(reader), &mut current)
+                .unwrap()
+            else {
+                panic!()
+            };
+            let cached = view.mirror_lines(
+                &new,
+                size,
+                Some((&grid, &lines, poller.mapping.as_ref().unwrap())),
+            );
+            current = new;
+            current.frame = Some(next);
+            assert_eq!(cached.1, view.mirror_lines(&current, size, None).1);
+        }
     }
 
     #[test]

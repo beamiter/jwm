@@ -83,7 +83,10 @@ fn restrict(request: Request, session: &str, grant: Role, joined: bool) -> Optio
             name,
             role: role.min(grant),
         }),
-        (true, request @ (Request::Poll { .. } | Request::History { .. })) => Some(request),
+        (true, Request::Poll { known }) => Some(Request::Poll {
+            known: super::stream::forwarded(known),
+        }),
+        (true, request @ Request::History { .. }) => Some(request),
         (true, request @ Request::Propose { .. }) if grant >= Role::Propose => Some(request),
         (
             true,

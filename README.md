@@ -592,6 +592,11 @@ You can also use the arrow keys and Enter, or type the number or app name.
 Keep the source tab open. To join in an existing window, use **Mirror Shared
 Session** there.
 
+When a log scrolls, each mirror can reuse rows from its own last screen.
+This works automatically for local sessions and invitations. Connections
+through a previous client, invitation host or broker keep using full frames.
+Scripts reading `watch` or `agent` still receive complete JSON snapshots.
+
 ### Open the other four terminals from the command line
 
 Use another shell on the same graphical desktop under the same Linux account.

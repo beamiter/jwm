@@ -1,6 +1,13 @@
 //! A second view of a live PTY. The source remains in charge of sizing,
 //! cursor/key encoding and drawing. Rebuild safe SGR from the masked grid.
+use super::super::stream::Mapping;
 use super::*;
+
+pub(super) struct Grid {
+    pub revision: String,
+    first: usize,
+    left: usize,
+}
 
 pub(super) fn key_input(event: Event) -> Option<Input> {
     let key = match event {
@@ -89,19 +96,20 @@ impl View {
         })
     }
 
-    pub(super) fn mirror_lines(&self, state: &State, (width, rows): (usize, usize)) -> Vec<String> {
+    pub(super) fn mirror_lines(
+        &self,
+        state: &State,
+        (width, rows): (usize, usize),
+        previous: Option<(&Grid, &[String], &Mapping)>,
+    ) -> (Grid, Vec<String>) {
         let frame = state.frame.as_ref().unwrap();
         let screen = &frame.rows[frame.history..];
         let height = rows.saturating_sub(1);
         let cursor = screen.iter().enumerate().find_map(|(y, row)| {
-            let mut x = 0;
-            for Run(text, _, _, flags) in row {
-                if flags & 16 != 0 {
-                    return Some((x + text.width().max(1), y));
-                }
-                x += text.width();
-            }
-            None
+            // Only the cursor row needs Unicode cell widths for viewport selection.
+            let i = row.iter().position(|run| run.3 & 16 != 0)?;
+            let x: usize = row[..i].iter().map(|run| run.0.width()).sum();
+            Some((x + row[i].0.width().max(1), y))
         });
         // Preserve the host grid when it fits. On smaller terminals keep
         // the cursor in view without sending a resize or scroll to the host.
@@ -121,13 +129,29 @@ impl View {
             live_end(screen, height).saturating_sub(height)
         };
         let left = cursor.map_or(0, |(end, _)| end.saturating_sub(width));
+        let grid = Grid {
+            revision: frame.revision.clone(),
+            first: frame.history + start,
+            left,
+        };
+        let previous = previous.filter(|(old, _, _)| old.left == left);
         let mut lines: Vec<_> = screen[start..]
             .iter()
             .take(height)
-            .map(|r| paint(r, left, width))
+            .enumerate()
+            .map(|(i, r)| {
+                if let Some((old, lines, mapping)) = previous
+                    && let Some(src) = mapping.previous_row(&old.revision, grid.first + i)
+                    && let Some(y) = src.checked_sub(old.first)
+                    && let Some(line) = lines.get(y + 1)
+                {
+                    return line.clone();
+                }
+                paint(r, left, width)
+            })
             .collect();
         lines.resize(height, String::new());
         lines.insert(0, self.mirror_bar(state, width.saturating_sub(1)));
-        lines
+        (grid, lines)
     }
 }

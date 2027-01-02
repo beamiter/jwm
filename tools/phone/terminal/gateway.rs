@@ -197,19 +197,23 @@ struct Delta<'a> {
     frame: DeltaFrame<'a>,
 }
 
-fn index_rows(frame: &wire::Frame, base: Option<&Seen>) -> Result<(RowIndex, Option<Reply>), u16> {
+pub(super) fn row_digest(row: &[wire::Run], scratch: &mut Vec<u8>) -> [u8; 32] {
     use sha2::{Digest, Sha256};
+    // Hash exactly the tuples sent on a full refresh, including colours,
+    // decorations and the cursor. Runs contain only strings and integers.
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, row).expect("serializing runs into a Vec cannot fail");
+    Sha256::digest(scratch).into()
+}
+
+fn index_rows(frame: &wire::Frame, base: Option<&Seen>) -> Result<(RowIndex, Option<Reply>), u16> {
     let mut index = RowIndex::new();
     let mut rows = Vec::with_capacity(frame.rows.len());
     let mut saved = 0;
     let mut bytes = Vec::new();
     for (i, row) in frame.rows.iter().enumerate() {
         if !row.is_empty() {
-            // Hash the same unambiguous tuples sent on a full refresh,
-            // including colours, decorations and the cursor.
-            bytes.clear();
-            serde_json::to_writer(&mut bytes, row).map_err(|_| 500u16)?;
-            let key: [u8; 32] = Sha256::digest(&bytes).into();
+            let key = row_digest(row, &mut bytes);
             index.insert(key, i);
             if let Some(old) = base.and_then(|seen| seen.rows.get(&key)) {
                 rows.push(Row::Previous(*old));

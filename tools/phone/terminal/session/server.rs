@@ -118,9 +118,11 @@ struct Board {
     guard: LockGuard,
     poll: Option<PollBatch>,
     frame: wire::Frame,
+    index: Option<Arc<stream::Index>>,
     checked: Option<Instant>,
     proposals: Vec<Proposal>,
     next_proposal: u64,
+    proposal_revision: u64,
     members: BTreeMap<u64, String>,
     next_member: u64,
     focus: InputFocus,
@@ -214,6 +216,10 @@ struct Participant {
     role: Role,
     seen: Option<Seen>,
     published: Option<Published>,
+    // Independent of the input lease. Writes and history invalidate Seen
+    // but do not invalidate a previously delivered set of proposals.
+    sent_proposals: u64,
+    index: Option<Arc<stream::Index>>,
     cursors: VecDeque<String>,
 }
 
@@ -398,9 +404,11 @@ impl Hub {
                 guard,
                 poll: None,
                 frame,
+                index: None,
                 checked: Some(Instant::now()),
                 proposals: vec![],
                 next_proposal: 1,
+                proposal_revision: 0,
                 members: BTreeMap::new(),
                 next_member: 1,
                 focus: InputFocus::default(),
@@ -463,6 +471,8 @@ impl Hub {
             room,
             seen: None,
             published: None,
+            sent_proposals: 0,
+            index: None,
             cursors: VecDeque::new(),
         })
     }
@@ -543,12 +553,17 @@ impl Board {
         false
     }
 
+    fn proposals_changed(&mut self) {
+        self.revision += 1;
+        self.proposal_revision = self.revision;
+    }
+
     fn resolve(&mut self, id: u64) -> Response {
         let Some(i) = self.proposals.iter().position(|p| p.id == id) else {
             return Response::error("proposal no longer available");
         };
         self.proposals.remove(i);
-        self.revision += 1;
+        self.proposals_changed();
         Response::Ok
     }
 
@@ -566,6 +581,7 @@ impl Board {
         ) {
             wire::Reply::Unchanged => (),
             wire::Reply::Frame { frame } if frame.generation == self.frame.generation => {
+                self.index = None;
                 self.frame = frame
             }
             wire::Reply::Busy => return Err(RefreshError::Busy),
@@ -625,6 +641,8 @@ impl Participant {
         board.focus.expire(Instant::now());
         match request {
             Request::Poll { known } => {
+                let base = stream::local_base(&known);
+                let known = base.unwrap_or(&known);
                 let refreshed = match batch {
                     Some(poll) if poll.busy => Err(RefreshError::Busy),
                     Some(_) => Ok(()),
@@ -662,6 +680,18 @@ impl Participant {
                         .published
                         .as_ref()
                         .is_none_or(|p| p.writable != writable);
+                // Compute each screen index once, only for opted-in readers.
+                // Keep each participant's own baseline across skipped polls.
+                let previous_index = self.index.take();
+                if base.is_some() {
+                    let board = &mut *board;
+                    self.index = Some(
+                        board
+                            .index
+                            .get_or_insert_with(|| Arc::new(stream::Index::new(&board.frame)))
+                            .clone(),
+                    );
+                }
                 if let Some(previous) = &mut self.seen
                     && !send_frame
                     && previous.turn == board.turn
@@ -671,6 +701,8 @@ impl Participant {
                     previous.when = Instant::now();
                     return Response::Unchanged;
                 }
+                let proposals_changed = self.sent_proposals != board.proposal_revision;
+                self.sent_proposals = board.proposal_revision;
                 self.remember(&board.frame.history_cursor);
                 self.seen = Some(Seen {
                     revision: board.revision,
@@ -682,6 +714,31 @@ impl Participant {
                 // A static PTY keeps its revision across a permission change.
                 // Send the new effective grant even after a history request or busy poll.
                 self.published = Some(published);
+                let members = board.members.values().cloned().collect();
+                let focus = board.focus.holder().map(|member| Focus {
+                    holder: board.members[&member].clone(),
+                    mine: member == self.member,
+                });
+                if let Some(index) = &self.index {
+                    let (frame, slots) = if send_frame {
+                        let (mut frame, slots) =
+                            index.encode(&board.frame, known, previous_index.as_deref());
+                        frame.writable = writable;
+                        (Some(frame), slots)
+                    } else {
+                        (None, vec![])
+                    };
+                    return Response::Update(stream::Update {
+                        id: room.summary.id.clone(),
+                        base: known.to_owned(),
+                        members,
+                        focus,
+                        turn: board.turn,
+                        proposals: proposals_changed.then(|| board.proposals.clone()),
+                        frame,
+                        slots,
+                    });
+                }
                 let frame = send_frame.then(|| {
                     let mut frame = board.frame.clone();
                     frame.writable = writable;
@@ -691,11 +748,8 @@ impl Participant {
                     id: room.summary.id.clone(),
                     title: room.summary.title.clone(),
                     role: self.role,
-                    members: board.members.values().cloned().collect(),
-                    focus: board.focus.holder().map(|member| Focus {
-                        holder: board.members[&member].clone(),
-                        mine: member == self.member,
-                    }),
+                    members,
+                    focus,
                     turn: board.turn,
                     proposals: board.proposals.clone(),
                     frame,
@@ -734,7 +788,7 @@ impl Participant {
                 }
                 let id = board.next_proposal;
                 board.next_proposal += 1;
-                board.revision += 1;
+                board.proposals_changed();
                 let author = board.members[&self.member].clone();
                 board.proposals.push(Proposal {
                     id,

@@ -1,0 +1,475 @@
+//! Optional incremental replies for persistent session readers. A poll is
+//! synchronous, so the reader can acknowledge its own last complete view.
+use super::{Client, Focus, Proposal, RemoteResult, Request, Response, Role, State, wire};
+use std::cmp::Ordering;
+
+const LOCAL: &str = "jterm-sync-v1:";
+const GUEST: &str = "invite-sync-v1:";
+const FRESH: u8 = u8::MAX;
+const _: () = assert!(wire::MAX_ROWS <= FRESH as usize);
+
+fn revision<'a>(known: &'a str, prefix: &str) -> Option<&'a str> {
+    known
+        .strip_prefix(prefix)
+        .filter(|rev| rev.len() == 16 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub(super) fn local_base(known: &str) -> Option<&str> {
+    revision(known, LOCAL)
+}
+
+pub(super) fn negotiated(known: &str, client: &Client) -> bool {
+    revision(
+        known,
+        match client {
+            Client::Local(_) => LOCAL,
+            Client::Guest(_) => GUEST,
+        },
+    )
+    .is_some()
+}
+
+// An older host passes the guest marker through verbatim. Even a new broker
+// then returns an ordinary State, which the older host knows how to decode.
+pub(super) fn forwarded(known: String) -> String {
+    match revision(&known, GUEST) {
+        Some(rev) => format!("{LOCAL}{rev}"),
+        None => known,
+    }
+}
+
+// One sorted list per distinct acknowledged screen, shared across readers.
+// Never retain previous grid text in the broker. Stable tie breaking on the
+// position pairs duplicates one-to-one, including when a log scrolls.
+pub(super) struct Index {
+    revision: String,
+    cols: usize,
+    alternate: bool,
+    rows: Vec<([u8; 32], u8, usize)>,
+}
+
+impl Index {
+    pub(super) fn new(frame: &wire::Frame) -> Self {
+        let mut scratch = Vec::new();
+        let mut rows = Vec::with_capacity(frame.rows.len());
+        for (i, row) in frame.rows.iter().enumerate() {
+            if !row.is_empty() {
+                let key = super::super::gateway::row_digest(row, &mut scratch);
+                rows.push((key, i as u8, scratch.len()));
+            }
+        }
+        rows.sort_unstable();
+        Self {
+            revision: frame.revision.clone(),
+            cols: frame.cols,
+            alternate: frame.alternate,
+            rows,
+        }
+    }
+
+    pub(super) fn encode(
+        &self,
+        frame: &wire::Frame,
+        base: &str,
+        previous: Option<&Self>,
+    ) -> (wire::Frame, Vec<u8>) {
+        let Some(old) = previous.filter(|old| {
+            old.revision == base && old.cols == self.cols && old.alternate == self.alternate
+        }) else {
+            return (frame.clone(), vec![]);
+        };
+        let mut slots = vec![FRESH; frame.rows.len()];
+        let mut before = old.rows.iter().peekable();
+        let mut after = self.rows.iter().peekable();
+        let mut saved = 0;
+        while let (Some((a, src, _)), Some((b, dst, bytes))) = (before.peek(), after.peek()) {
+            match a.cmp(b) {
+                Ordering::Less => {
+                    before.next();
+                }
+                Ordering::Greater => {
+                    after.next();
+                }
+                Ordering::Equal => {
+                    slots[*dst as usize] = *src;
+                    saved += *bytes;
+                    before.next();
+                    after.next();
+                }
+            }
+        }
+        // References for very sparse screens can cost more than a full row.
+        if saved <= slots.len() * 4 + 16 {
+            return (frame.clone(), vec![]);
+        }
+        let rows = frame
+            .rows
+            .iter()
+            .zip(&slots)
+            .filter(|(_, s)| **s == FRESH)
+            .map(|(row, _)| row.clone())
+            .collect();
+        (
+            wire::Frame {
+                rows,
+                cols: frame.cols,
+                history: frame.history,
+                alternate: frame.alternate,
+                generation: frame.generation,
+                writable: frame.writable,
+                revision: frame.revision.clone(),
+                clipped: frame.clipped,
+                history_cursor: frame.history_cursor.clone(),
+                codex: frame.codex.clone(),
+            },
+            slots,
+        )
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Update {
+    pub id: String,
+    pub base: String,
+    pub members: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Focus>,
+    pub turn: u64,
+    // Absence reuses the board. An empty array explicitly clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposals: Option<Vec<Proposal>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<wire::Frame>,
+    // Empty for a complete frame. Otherwise one position per output row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<u8>,
+}
+
+impl Update {
+    fn restore(mut self, state: &mut State) -> RemoteResult<(State, Mapping)> {
+        let old = state.frame.as_mut().ok_or("missing session frame")?;
+        if self.id != state.id || self.base != old.revision || self.turn < state.turn {
+            return Err("session update does not match the previous snapshot".into());
+        }
+        if let Some(frame) = &self.frame
+            && (frame.generation != old.generation || (frame.writable && state.role != Role::Edit))
+        {
+            return Err("invalid session target or grant".into());
+        }
+        if !self.slots.is_empty() {
+            let frame = self.frame.as_mut().ok_or("missing session update rows")?;
+            if self.slots.len() > wire::MAX_ROWS
+                || frame.cols != old.cols
+                || frame.alternate != old.alternate
+            {
+                return Err("invalid grid transition".into());
+            }
+            let mut used = [false; wire::MAX_ROWS];
+            let mut fresh = std::mem::take(&mut frame.rows).into_iter();
+            for &slot in &self.slots {
+                let row = if slot == FRESH {
+                    fresh.next().ok_or("missing session row")?
+                } else {
+                    let i = slot as usize;
+                    if i >= old.rows.len() || std::mem::replace(&mut used[i], true) {
+                        return Err("invalid session row reference".into());
+                    }
+                    std::mem::take(&mut old.rows[i])
+                };
+                frame.rows.push(row);
+            }
+            if fresh.next().is_some() {
+                return Err("extra session rows".into());
+            }
+        }
+        let update = State {
+            id: self.id,
+            role: state.role,
+            title: state.title.clone(),
+            members: self.members,
+            focus: self.focus,
+            turn: self.turn,
+            // Frame changes already force a repaint. On metadata-only polls
+            // keep the previous proposals available for change detection.
+            proposals: self.proposals.unwrap_or_else(|| {
+                if self.frame.is_some() {
+                    std::mem::take(&mut state.proposals)
+                } else {
+                    state.proposals.clone()
+                }
+            }),
+            frame: self.frame,
+        };
+        if !update.valid() {
+            return Err("invalid reconstructed session state".into());
+        }
+        Ok((
+            update,
+            Mapping {
+                base: self.base,
+                slots: self.slots,
+            },
+        ))
+    }
+}
+
+/// Validated by restore. The mirror can reuse already formatted display
+/// rows when the last painted frame really is the base of this update.
+pub(super) struct Mapping {
+    base: String,
+    slots: Vec<u8>,
+}
+
+impl Mapping {
+    pub(super) fn previous_row(&self, revision: &str, row: usize) -> Option<usize> {
+        let slot = *self.slots.get(row)?;
+        (self.base == revision && slot != FRESH).then_some(slot as usize)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Poller {
+    legacy: bool,
+    pub mapping: Option<Mapping>,
+}
+
+impl Poller {
+    pub(super) fn poll(
+        &mut self,
+        client: &mut Client,
+        state: &mut State,
+    ) -> RemoteResult<Response> {
+        let rev = &state
+            .frame
+            .as_ref()
+            .ok_or("missing session frame")?
+            .revision;
+        let known = match client {
+            _ if self.legacy => rev.clone(),
+            Client::Local(_) => format!("{LOCAL}{rev}"),
+            Client::Guest(_) => format!("{GUEST}{rev}"),
+        };
+        self.mapping = None;
+        match client.exchange(Request::Poll { known })? {
+            Response::Update(update) if !self.legacy => {
+                let (next, mapping) = update.restore(state)?;
+                self.mapping = Some(mapping);
+                Ok(Response::State(next))
+            }
+            // A legacy broker treats the marker as a cache miss. Don't pay
+            // for a full screen on every idle poll for this connection.
+            Response::State(mut next) => {
+                // A capability probe alone must not emit a duplicate watch
+                // event or hide a permission change on a static screen.
+                if !self.legacy
+                    && let (Some(a), Some(b)) = (&state.frame, &next.frame)
+                    && a.revision == b.revision
+                    && a.generation == b.generation
+                    && a.alternate == b.alternate
+                    && a.writable == b.writable
+                {
+                    next.frame = None;
+                }
+                self.legacy = true;
+                Ok(Response::State(next))
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use wire::Run;
+
+    fn state() -> State {
+        let row = |s: &str| vec![Run(s.to_owned(), 0x1123456, -1, 1)];
+        State {
+            id: "c".repeat(32),
+            title: "借用画面".into(),
+            role: Role::View,
+            turn: 8,
+            members: vec!["Ember".into()],
+            focus: None,
+            proposals: vec![Proposal {
+                id: 2,
+                turn: 7,
+                text: "方案".into(),
+                author: "Ember".into(),
+            }],
+            frame: Some(wire::Frame {
+                rows: vec![
+                    row("终端"),
+                    row("same"),
+                    row("same"),
+                    row("cursor"),
+                    row("styled"),
+                ],
+                cols: 80,
+                history: 1,
+                generation: 1,
+                alternate: false,
+                writable: false,
+                revision: "a".repeat(16),
+                clipped: false,
+                history_cursor: "older".into(),
+                codex: None,
+            }),
+        }
+    }
+
+    fn patch(state: &State, mut frame: wire::Frame) -> Update {
+        let old = state.frame.as_ref().unwrap();
+        frame.revision = "b".repeat(16);
+        let (frame, slots) =
+            Index::new(&frame).encode(&frame, &old.revision, Some(&Index::new(old)));
+        Update {
+            id: state.id.clone(),
+            base: old.revision.clone(),
+            turn: state.turn,
+            members: state.members.clone(),
+            focus: None,
+            frame: Some(frame),
+            proposals: None,
+            slots,
+        }
+    }
+
+    #[test]
+    fn scrolling_moves_duplicates_once_and_keeps_style_cursor_and_proposals() {
+        let mut state = state();
+        let mut frame = state.frame.clone().unwrap();
+        frame.rows.rotate_left(1);
+        frame.rows[2][0].3 |= 16;
+        frame.rows[3][0].1 = 42;
+        frame.history_cursor = "oldest".into();
+        let update = patch(&state, frame.clone());
+        assert_eq!(update.slots, [1, 2, FRESH, FRESH, 0]);
+        assert_eq!(update.frame.as_ref().unwrap().rows.len(), 2);
+        let data = serde_json::to_vec(&Response::Update(update)).unwrap();
+        let Response::Update(update) = serde_json::from_slice(&data).unwrap() else {
+            panic!()
+        };
+        let (next, mapping) = update.restore(&mut state).unwrap();
+        frame.revision = "b".repeat(16);
+        assert_eq!(
+            serde_json::to_value(next.frame.unwrap()).unwrap(),
+            serde_json::to_value(frame).unwrap()
+        );
+        assert_eq!(next.proposals[0].text, "方案");
+        assert_eq!(mapping.previous_row(&"a".repeat(16), 0), Some(1));
+        assert_eq!(mapping.previous_row(&"a".repeat(16), 2), None);
+        assert_eq!(mapping.previous_row(&"b".repeat(16), 0), None);
+    }
+
+    #[test]
+    fn layout_changes_and_unknown_baselines_send_all_rows() {
+        let state = state();
+        let old = state.frame.as_ref().unwrap();
+        let index = Index::new(old);
+        {
+            let mut frame = old.clone();
+            frame.cols += 1;
+            assert!(patch(&state, frame.clone()).slots.is_empty());
+            frame.cols = old.cols;
+            frame.alternate = true;
+            frame.history = 0;
+            frame.history_cursor.clear();
+            assert!(patch(&state, frame).slots.is_empty());
+        }
+        assert!(index.encode(old, "another", Some(&index)).1.is_empty());
+        assert!(index.encode(old, &old.revision, None).1.is_empty());
+    }
+
+    #[test]
+    fn a_static_grid_can_change_input_grants_or_clear_the_board() {
+        let mut state = state();
+        state.role = Role::Edit;
+        let mut frame = state.frame.clone().unwrap();
+        frame.writable = true;
+        let mut update = patch(&state, frame);
+        let next = update.frame.as_mut().unwrap();
+        next.revision.clone_from(&update.base);
+        assert!(next.rows.is_empty());
+        let (mut state, _) = update.restore(&mut state).unwrap();
+        assert!(state.frame.as_ref().unwrap().writable);
+        let mut update = patch(&state, state.frame.clone().unwrap());
+        update.frame = None;
+        update.slots.clear();
+        update.proposals = Some(vec![]);
+        let (next, _) = update.restore(&mut state).unwrap();
+        assert!(next.proposals.is_empty() && next.frame.is_none());
+        assert_eq!(state.proposals.len(), 1);
+    }
+
+    #[test]
+    fn invalid_references_targets_permissions_and_reconstructed_frames_fail_closed() {
+        let reject = |change: fn(&mut Update)| {
+            let mut state = state();
+            let mut update = patch(&state, state.frame.clone().unwrap());
+            change(&mut update);
+            assert!(update.restore(&mut state).is_err());
+        };
+        reject(|p| p.slots[2] = 1);
+        reject(|p| p.slots[2] = 200);
+        reject(|p| p.slots[2] = FRESH);
+        reject(|p| p.slots.resize(wire::MAX_ROWS + 1, 0));
+        reject(|p| p.frame.as_mut().unwrap().rows.push(vec![]));
+        reject(|p| p.frame = None);
+        reject(|p| p.frame.as_mut().unwrap().cols += 1);
+        reject(|p| p.frame.as_mut().unwrap().generation += 1);
+        reject(|p| p.frame.as_mut().unwrap().alternate = true);
+        reject(|p| p.frame.as_mut().unwrap().writable = true);
+        reject(|p| p.frame.as_mut().unwrap().history = 7);
+        reject(|p| p.members.push("\x1b[2J".into()));
+        reject(|p| p.turn -= 1);
+        reject(|p| p.id = "d".repeat(32));
+        reject(|p| p.base = "f".repeat(16));
+    }
+
+    #[test]
+    fn only_a_stream_aware_invitation_host_translates_the_guest_marker() {
+        let rev = "0123456789abcdef";
+        let guest = format!("{GUEST}{rev}");
+        assert_eq!(local_base(&guest), None);
+        assert_eq!(local_base(&forwarded(guest)), Some(rev));
+        for known in [
+            rev,
+            "",
+            "jterm-sync-v1:x",
+            "jterm-sync-v1:0123456789abcdef0",
+            "invite-sync-v1:bad",
+        ] {
+            assert_eq!(forwarded(known.to_owned()), known);
+            assert_eq!(local_base(known), None);
+        }
+    }
+
+    #[test]
+    fn old_broker_cache_miss_downgrades_once_per_connection() {
+        let mut current = state();
+        let rev = current.frame.as_ref().unwrap().revision.clone();
+        let (reader, mut broker) = UnixStream::pair().unwrap();
+        let mut client = Client::Local(reader);
+        let mut poller = Poller::default();
+        for (reply, expected) in [
+            (Response::State(state()), format!("{LOCAL}{rev}")),
+            (Response::Unchanged, rev),
+        ] {
+            wire::send(&mut broker, &reply, wire::MAX_REPLY).unwrap();
+            let reply = poller.poll(&mut client, &mut current).unwrap();
+            assert!(matches!(
+                reply,
+                Response::State(State { frame: None, .. }) | Response::Unchanged
+            ));
+            let Request::Poll { known } = wire::receive(&mut broker, wire::MAX_REQUEST).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(known, expected);
+        }
+    }
+}

@@ -103,7 +103,13 @@ def exercise(h, lab):
 
     def invite(sid, role, name):
         path = h.path / (name + '.json')
-        proc = h.start(name, host, *cli, 'invite', sid, '--role', role,
+        # Only one participant uses the previous invitation proxy. Others
+        # on the very same broker can negotiate incremental replies.
+        binary = h.jwm
+        if name == 'thinker' and h.args.legacy_invite_binary:
+            binary = h.args.legacy_invite_binary.resolve()
+            print('testing Forge through a previous invitation host')
+        proc = h.start(name, host, binary, 'terminal', 'session', 'invite', sid, '--role', role,
                        '--relay', name + '@' + h.relay, '--relay-key-file', h.key,
                        '--output', path)
         log = h.path / (name + '.log')
@@ -361,6 +367,8 @@ def main():
     parser.add_argument('--core-dir', type=Path, default=Path(__file__).resolve().parents[2] / 'jterm_core')
     parser.add_argument('--jwm-remote', type=Path)
     parser.add_argument('--relay-binary', type=Path)
+    parser.add_argument('--legacy-invite-binary', type=Path,
+                        help='serve the Forge invitation with a previous jwm-remote')
     args = parser.parse_args()
     if not __debug__:
         parser.error('test assertions require Python without -O')
