@@ -27,6 +27,53 @@ struct BitrateInfo {
     bitrate: c_int,
 }
 
+/// Output-only monitor crop in `PhoneLayout` coordinates. Strictly resolved
+/// inside the already-authorized `CapturedFrame` without changing capture scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoCrop {
+    pub layout_width: u16,
+    pub layout_height: u16,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl VideoCrop {
+    /// Map layout coordinates strictly inside `source_width × source_height`.
+    pub fn resolve(
+        self,
+        source_width: u32,
+        source_height: u32,
+    ) -> RemoteResult<(u32, u32, u32, u32)> {
+        if source_width < 2
+            || source_height < 2
+            || self.layout_width < 2
+            || self.layout_height < 2
+            || self.width < 2
+            || self.height < 2
+            || u32::from(self.x) + u32::from(self.width) > u32::from(self.layout_width)
+            || u32::from(self.y) + u32::from(self.height) > u32::from(self.layout_height)
+        {
+            return Err("invalid video crop rectangle".into());
+        }
+        let lw = u64::from(self.layout_width);
+        let lh = u64::from(self.layout_height);
+        let sw = u64::from(source_width);
+        let sh = u64::from(source_height);
+        let x0 = ((u64::from(self.x) * sw) / lw).min(sw) as u32;
+        let y0 = ((u64::from(self.y) * sh) / lh).min(sh) as u32;
+        let x1 = (((u64::from(self.x) + u64::from(self.width)) * sw + lw / 2) / lw).min(sw) as u32;
+        let y1 = (((u64::from(self.y) + u64::from(self.height)) * sh + lh / 2) / lh).min(sh) as u32;
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w < 16 || h < 16 || x0 + w > source_width || y0 + h > source_height {
+            return Err("monitor crop too narrow for video".into());
+        }
+        Ok((x0, y0, w, h))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VideoPreset {
     Constrained,
@@ -36,6 +83,19 @@ pub enum VideoPreset {
 }
 
 impl VideoPreset {
+    /// Seed initial bitrate tier from known link conditions instead of blindly
+    /// starting at 3.8 Mbps on weak cellular or data-saver sessions.
+    pub fn initial(save_data: bool, rtt_ms: Option<u32>) -> Self {
+        if save_data {
+            return Self::Constrained;
+        }
+        match rtt_ms {
+            Some(ms) if ms >= 350 => Self::Constrained,
+            Some(ms) if ms >= 150 => Self::Reduced,
+            _ => Self::Normal,
+        }
+    }
+
     pub fn fps(self) -> u32 {
         match self {
             Self::Constrained => 12,
@@ -66,20 +126,20 @@ impl VideoPreset {
         self.max_dimensions() == other.max_dimensions()
     }
 
-    fn dimensions(self, source: &RgbImage) -> RemoteResult<(u32, u32)> {
+    fn dimensions_for(self, src_width: u32, src_height: u32) -> RemoteResult<(u32, u32)> {
         let (width, height) = self.max_dimensions();
-        let (w, h) = scaled_dimensions(
-            source.width().try_into()?,
-            source.height().try_into()?,
-            width,
-            height,
-        );
+        let (w, h) =
+            scaled_dimensions(src_width.try_into()?, src_height.try_into()?, width, height);
         // I420 requires even dimensions. Resample all pixels, including
         // the far edge. The browser continues to send normalized points.
         if w < 16 || h < 16 {
             return Err("display too narrow for video".into());
         }
         Ok((u32::from(w & !1), u32::from(h & !1)))
+    }
+
+    fn dimensions(self, source: &RgbImage) -> RemoteResult<(u32, u32)> {
+        self.dimensions_for(source.width(), source.height())
     }
 }
 
@@ -89,8 +149,10 @@ pub struct PhoneVideo {
     started: Instant,
     scaler: CpuScaler,
     scratch: Vec<u8>,
+    crop_scratch: Vec<u8>,
     yuv: Option<YUVBuffer>,
     size: (u32, u32),
+    last_crop: Option<VideoCrop>,
 }
 
 fn build_encoder(preset: VideoPreset) -> RemoteResult<Encoder> {
@@ -117,6 +179,21 @@ fn build_encoder(preset: VideoPreset) -> RemoteResult<Encoder> {
     )?)
 }
 
+fn extract_crop(source: &RgbImage, rect: (u32, u32, u32, u32), buf: &mut Vec<u8>) {
+    let (x0, y0, cw, ch) = rect;
+    let src_stride = source.width() as usize * 3;
+    let dst_stride = cw as usize * 3;
+    let x_offset = x0 as usize * 3;
+    buf.resize(dst_stride * ch as usize, 0);
+    let src = source.as_raw();
+    for row in 0..ch as usize {
+        let src_start = (y0 as usize + row) * src_stride + x_offset;
+        let dst_start = row * dst_stride;
+        buf[dst_start..dst_start + dst_stride]
+            .copy_from_slice(&src[src_start..src_start + dst_stride]);
+    }
+}
+
 impl PhoneVideo {
     pub fn new(preset: VideoPreset) -> RemoteResult<Self> {
         let encoder = build_encoder(preset)?;
@@ -126,8 +203,10 @@ impl PhoneVideo {
             started: Instant::now(),
             scaler: CpuScaler::default(),
             scratch: Vec::new(),
+            crop_scratch: Vec::new(),
             yuv: None,
             size: (0, 0),
+            last_crop: None,
         })
     }
 
@@ -183,16 +262,49 @@ impl PhoneVideo {
     }
 
     pub fn encode(&mut self, source: &RgbImage) -> RemoteResult<Option<(bool, Vec<u8>)>> {
+        self.encode_cropped(source, None)
+    }
+
+    pub fn encode_cropped(
+        &mut self,
+        source: &RgbImage,
+        crop: Option<VideoCrop>,
+    ) -> RemoteResult<Option<(bool, Vec<u8>)>> {
+        if let Some(crop_rect) = crop {
+            let rect = crop_rect.resolve(source.width(), source.height())?;
+            let (_, _, cw, ch) = rect;
+            let mut buf = std::mem::take(&mut self.crop_scratch);
+            extract_crop(source, rect, &mut buf);
+            let cropped = RgbImage::from_raw(cw, ch, buf).ok_or("invalid crop buffer")?;
+            let result = self.encode_surface(&cropped, crop);
+            self.crop_scratch = cropped.into_raw();
+            result
+        } else {
+            self.encode_surface(source, None)
+        }
+    }
+
+    fn encode_surface(
+        &mut self,
+        source: &RgbImage,
+        crop: Option<VideoCrop>,
+    ) -> RemoteResult<Option<(bool, Vec<u8>)>> {
         let (w, h) = self.preset.dimensions(source)?;
         let dims = (w as usize, h as usize);
-        if self.size != (w, h) {
+        let crop_changed = self.size != (0, 0) && self.last_crop != crop;
+        if self.size != (w, h) || crop_changed {
             if self.size != (0, 0) {
                 // Rebuild from `self.preset` rather than letting openh264's
                 // internal `reinit` revert to the initial preset's config.
                 self.encoder = build_encoder(self.preset)?;
                 self.size = (0, 0);
             }
-            self.yuv = Some(YUVBuffer::new(dims.0, dims.1));
+            if self.yuv.as_ref().is_none_or(|y| {
+                use openh264::formats::YUVSource;
+                y.dimensions() != dims
+            }) {
+                self.yuv = Some(YUVBuffer::new(dims.0, dims.1));
+            }
         }
         let yuv = self.yuv.as_mut().unwrap();
         if source.dimensions() == (w, h) {
@@ -210,6 +322,7 @@ impl PhoneVideo {
         // Commit `self.size` only after `encode_at` succeeds so `self.size != (0, 0)`
         // strictly implies an initialized OpenH264 encoder context.
         self.size = (w, h);
+        self.last_crop = crop;
         if unit.frame_type() == FrameType::Skip {
             return Ok(None);
         }
@@ -362,6 +475,173 @@ mod tests {
             VideoPreset::Normal
                 .dimensions(&RgbImage::new(8, 128))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn initial_preset_seeds_from_save_data_and_rtt() {
+        assert_eq!(VideoPreset::initial(true, None), VideoPreset::Constrained);
+        assert_eq!(
+            VideoPreset::initial(true, Some(10)),
+            VideoPreset::Constrained
+        );
+        assert_eq!(VideoPreset::initial(false, None), VideoPreset::Normal);
+        assert_eq!(VideoPreset::initial(false, Some(40)), VideoPreset::Normal);
+        assert_eq!(VideoPreset::initial(false, Some(149)), VideoPreset::Normal);
+        assert_eq!(VideoPreset::initial(false, Some(150)), VideoPreset::Reduced);
+        assert_eq!(VideoPreset::initial(false, Some(349)), VideoPreset::Reduced);
+        assert_eq!(
+            VideoPreset::initial(false, Some(350)),
+            VideoPreset::Constrained
+        );
+    }
+
+    #[test]
+    fn video_crop_resolves_strictly_inside_source_and_rejects_invalid_bounds() {
+        let left = VideoCrop {
+            layout_width: 3840,
+            layout_height: 1080,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let right = VideoCrop {
+            layout_width: 3840,
+            layout_height: 1080,
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(left.resolve(2560, 720).unwrap(), (0, 0, 1280, 720));
+        assert_eq!(right.resolve(2560, 720).unwrap(), (1280, 0, 1280, 720));
+
+        // Out-of-bounds crop must fail closed.
+        let oob = VideoCrop {
+            layout_width: 1920,
+            layout_height: 1080,
+            x: 1000,
+            y: 0,
+            width: 1000,
+            height: 1080,
+        };
+        assert!(oob.resolve(1920, 1080).is_err());
+
+        // Narrow crop below H.264 16px floor must fail closed.
+        let tiny = VideoCrop {
+            layout_width: 1920,
+            layout_height: 1080,
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 1080,
+        };
+        assert!(tiny.resolve(1920, 1080).is_err());
+    }
+
+    #[test]
+    fn monitor_crop_encodes_only_selected_subrectangle_and_rebuilds_on_switch() {
+        // Dual-monitor composite frame: left half red, right half blue.
+        let frame = RgbImage::from_fn(640, 180, |x, _| {
+            if x < 320 {
+                image::Rgb([220, 20, 20])
+            } else {
+                image::Rgb([20, 20, 220])
+            }
+        });
+        let left = VideoCrop {
+            layout_width: 3840,
+            layout_height: 1080,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let right = VideoCrop {
+            layout_width: 3840,
+            layout_height: 1080,
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+
+        let mut encoder = PhoneVideo::new(VideoPreset::Normal).unwrap();
+        let (idr, bytes) = encoder.encode_cropped(&frame, Some(left)).unwrap().unwrap();
+        assert!(idr);
+        let mut decoder = Decoder::new().unwrap();
+        let picture = decoder.decode(&bytes).unwrap().unwrap();
+        assert_eq!(picture.dimensions(), (320, 180));
+        let mut rgb = vec![0u8; 320 * 180 * 3];
+        picture.write_rgb8(&mut rgb);
+        // Center pixel must be red (left monitor), not blue.
+        let center = (90 * 320 + 160) * 3;
+        assert!(rgb[center] > 180 && rgb[center + 2] < 60);
+
+        // In-place switch to Smooth on same crop stays delta.
+        assert!(encoder.set_preset(VideoPreset::Smooth));
+        encoder.started = Instant::now() - std::time::Duration::from_millis(40);
+        let mut frame2 = frame.clone();
+        for x in 10..40 {
+            for y in 10..40 {
+                frame2.put_pixel(x, y, image::Rgb([240, 220, 40]));
+            }
+        }
+        let (idr_delta, _) = encoder
+            .encode_cropped(&frame2, Some(left))
+            .unwrap()
+            .unwrap();
+        assert!(!idr_delta);
+
+        // Switching to the right monitor (same 320x180 size, different crop!)
+        // must rebuild cleanly with IDR while preserving Smooth bitrate/fps.
+        encoder.started = Instant::now() - std::time::Duration::from_millis(80);
+        let (idr_right, right_bytes) = encoder
+            .encode_cropped(&frame2, Some(right))
+            .unwrap()
+            .unwrap();
+        assert!(idr_right, "monitor switch must emit a fresh IDR");
+        let mut decoder2 = Decoder::new().unwrap();
+        let picture2 = decoder2.decode(&right_bytes).unwrap().unwrap();
+        assert_eq!(picture2.dimensions(), (320, 180));
+        picture2.write_rgb8(&mut rgb);
+        assert!(rgb[center + 2] > 180 && rgb[center] < 60);
+
+        // Verify OpenH264 kept Smooth's exact bitrate and fps after rebuild.
+        let mut bitrate = BitrateInfo {
+            layer: SPATIAL_LAYER_ALL,
+            bitrate: 0,
+        };
+        let mut fps = 0.0f32;
+        unsafe {
+            let raw = encoder.encoder.raw_api();
+            assert_eq!(
+                raw.get_option(
+                    ENCODER_OPTION_BITRATE,
+                    std::ptr::addr_of_mut!(bitrate).cast()
+                ),
+                0
+            );
+            assert_eq!(
+                raw.get_option(
+                    ENCODER_OPTION_FRAME_RATE,
+                    std::ptr::addr_of_mut!(fps).cast()
+                ),
+                0
+            );
+        }
+        assert_eq!(bitrate.bitrate as u32, VideoPreset::Smooth.kbps() * 1000);
+        assert_eq!(fps as u32, VideoPreset::Smooth.fps());
+
+        // Switching back to full desktop (None) rebuilds with full dimensions.
+        encoder.started = Instant::now() - std::time::Duration::from_millis(120);
+        let (idr_full, full_bytes) = encoder.encode_cropped(&frame2, None).unwrap().unwrap();
+        assert!(idr_full);
+        let mut decoder3 = Decoder::new().unwrap();
+        assert_eq!(
+            decoder3.decode(&full_bytes).unwrap().unwrap().dimensions(),
+            (640, 180)
         );
     }
 }

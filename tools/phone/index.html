@@ -342,6 +342,7 @@
         <div id="line-meta" hidden>
           <span id="line-feedback" role="status"></span>
           <span id="line-count"></span>
+          <button type="button" id="line-paste" aria-label="从手机剪贴板粘贴到草稿" title="从手机剪贴板粘贴" hidden>粘贴</button>
           <button type="button" id="line-enter" aria-pressed="false" aria-label="发送时附加回车" title="发送时附加回车">附回车</button>
         </div>
         <textarea id="typing" rows="1" aria-label="使用手机输入法，选词后发送到电脑" tabindex="-1"
@@ -381,8 +382,20 @@
             </div>
             <div>
               <label for="trackpad" hidden>
-                <span>精细触控板<small id="trackpad-hint">滑动瞄准，轻点左键，长按右键</small></span>
+                <span>精细触控板<small id="trackpad-hint">滑动瞄准，轻点左键，双击或轻点按住拖动，长按右键</small></span>
                 <input type="checkbox" id="trackpad" aria-describedby="trackpad-hint" autocomplete="off" disabled>
+              </label>
+              <div id="pad-speed-row" class="session-setting" hidden>
+                <span id="pad-speed-label">触控板速度<small>调节触控板指针灵敏度</small></span>
+                <div id="pad-speed" class="segmented" role="group" aria-labelledby="pad-speed-label">
+                  <button type="button" data-speed="fine" aria-pressed="false">精细</button>
+                  <button type="button" data-speed="normal" aria-pressed="true">标准</button>
+                  <button type="button" data-speed="fast" aria-pressed="false">快速</button>
+                </div>
+              </div>
+              <label for="natural-scroll" hidden>
+                <span>自然滚动<small id="scroll-dir-hint">当前：自然滚动（内容随手指移动）</small></span>
+                <input type="checkbox" id="natural-scroll" aria-describedby="scroll-dir-hint" autocomplete="off" checked>
               </label>
               <label for="live" hidden>
                 <span>流畅视频<small>自动调节至最高 60 帧，放大时优先保留文字细节</small></span>
@@ -402,7 +415,7 @@
                 <p id="view-help">点“阅读”或四角图标全屏阅读，轻点画面调出工具，点“退出”返回。双指捏合缩放，单指拖动平移，点倍率还原。仅查看时，触摸不会操作电脑。</p>
                 <p id="reading-help">点“阅读”进入全屏。单指或双指滑动滚动内容，留白处也能滑。轻点画面收放工具，点“退出”返回。阅读时不会点击、拖选或切换工作区。需要点击时，可用四角图标全屏操作。</p>
                 <p id="control-help">轻点左键，长按右键。单指或双指下滑看终端历史，上滑看新内容<span id="horizontal-help" hidden>，左右滑动可横向滚动</span>。在画面下方的滚屏区单指滑动，可滚动对应列，轻点和长按不会点击电脑。捏合放大后，松手再滑仍可滚动。点“平移”移动视窗，也可拖动右下角定位图。再点“平移中”退出。点“拖动”可对准放大镜中的准星拖选一次，抬手松开。点倍率还原。</p>
-                <p id="trackpad-help" hidden>短划微调准星，长划快速移动。低倍率下移动时会显示放大镜。轻点左键，长按右键，双指滑动滚屏。捏合可围绕准星缩放，靠近边缘可平移。点“拖动”后单指滑动，抬手松开。横屏时点“快捷键”显示鼠标按键。再点“触控板”切回直触。</p>
+                <p id="trackpad-help" hidden>短划微调准星，长划快速移动。低倍率下移动时会显示放大镜。轻点左键，双击左键，轻点后按住拖动，双指轻点或长按右键，三指轻点中键，双指滑动滚屏。捏合可围绕准星缩放，靠近边缘可平移。也可点“拖动”后单指滑动，抬手松开。横屏时点“快捷键”显示鼠标按键。再点“触控板”切回直触。</p>
                 <p id="swipe-help" hidden></p>
                 <p id="jwm-help" hidden>点 JWM 可启动应用、切换窗口、工作区或调整布局。“分屏”操作电脑上的窗口和屏幕焦点。只想换个屏幕看，请用切屏按钮。</p>
                 <p id="typing-help" hidden>点“键盘”，用手机中文输入法选字即可发送。“中/英”只切换电脑输入法。点“快捷键”（输入时点“更多”）使用 Shift 和终端快捷键，复制粘贴使用电脑剪贴板。长按方向键或退格可连发。点“整行”先编辑再发送，不会自动回车。收起键盘后，点“草稿”继续编辑，点“取消”丢弃。草稿只保留到本次连接结束。</p>

@@ -4,7 +4,7 @@ use super::{
     http::{self, Request},
     media::{Subscription, Video, segments},
     services::Services,
-    session::{Reply, Session},
+    session::{FeedbackRegistry, Reply, Session},
     shared::Frontend,
 };
 use jwm::remote::{RemoteResult, audio, relay::PhoneRelay};
@@ -145,6 +145,13 @@ pub(super) enum Handler {
 }
 
 impl Handler {
+    fn feedback_registry(&self) -> Option<Arc<FeedbackRegistry>> {
+        match self {
+            Self::Desktop(session) => Some(session.feedback_registry()),
+            Self::Locked(_) | Self::LockedTerminals(_) | Self::Terminals(_) => None,
+        }
+    }
+
     fn active(&mut self, shared: Option<&Frontend>) -> RemoteResult<bool> {
         if let Some(frontend) = shared {
             frontend.poll();
@@ -238,6 +245,7 @@ fn serve_owner(
         }
         Handler::Desktop(_) | Handler::Locked(_) => None,
     };
+    let feedback = session.feedback_registry();
     let terminal = matches!(session, Handler::Terminals(_));
     let desktop = !matches!(session, Handler::LockedTerminals(_));
     if let Incoming::Local(listener) = &incoming {
@@ -267,6 +275,7 @@ fn serve_owner(
                 pool: Some(&reusable),
                 media: &media,
                 shared_workers: &shared_workers,
+                feedback: feedback.as_deref(),
             };
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -499,6 +508,7 @@ struct Worker<'a> {
     pool: Option<&'a AtomicUsize>,
     media: &'a AtomicUsize,
     shared_workers: &'a SharedWorkers,
+    feedback: Option<&'a FeedbackRegistry>,
 }
 
 fn exchange(
@@ -706,11 +716,36 @@ fn exchange(
             };
             // A slow remote PTY must not block desktop lock monitoring,
             // revocation, release of held buttons or video processing.
+            // Video /feedback receipts bypass the owner mpsc queue whenever
+            // the bearer matches an active, non-blocked subscription.
             let response = match bridge {
                 Some(frontend) => frontend.forward(authority, &request, stop),
+                None if !terminal
+                    && request.path == "/feedback"
+                    && !stop.load(Ordering::Acquire) =>
+                {
+                    if let Some(code) = worker
+                        .feedback
+                        .and_then(|reg| reg.handle_http(request.bearer.as_deref(), &request.body))
+                    {
+                        Reply::Status(code)
+                    } else {
+                        dispatch_one(send, Action::Api(request))?
+                    }
+                }
                 None => dispatch_one(send, Action::Api(request))?,
             };
             reply = match response {
+                Reply::EncodeJpeg(job) => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let encoded = job.finish()?;
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    encoded
+                }
                 Reply::Service(services, path, body) => services.handle(&path, &body),
                 Reply::Claim(socket) => {
                     let invite = super::join::collect(socket)?;
@@ -744,7 +779,7 @@ fn exchange(
                     stream.conn.send_close_notify();
                     stream.flush()?;
                     drop(stream);
-                    return path.run(subscription.clone(), stop, |action| {
+                    return path.run(subscription.clone(), worker.feedback, stop, |action| {
                         dispatch_one(send, action)
                     });
                 }
@@ -755,6 +790,7 @@ fn exchange(
                 }
                 Reply::Pixels(..)
                 | Reply::VideoDeferred(_)
+                | Reply::EncodeJpeg(..)
                 | Reply::Service(..)
                 | Reply::Claim(..) => {
                     return Err("unexpected phone reply".into());
@@ -1059,6 +1095,7 @@ mod tests {
             (head, body)
         };
 
+        let fb_registry = FeedbackRegistry::new();
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<Exchange>();
             let responder = scope.spawn(move || {
@@ -1078,6 +1115,7 @@ mod tests {
                 pool: Some(&pool),
                 media: &media,
                 shared_workers: &shared_workers,
+                feedback: None,
             };
             let listener = &listener;
             let auth_ref = &authority;
@@ -1133,6 +1171,7 @@ mod tests {
                 pool: Some(&pool),
                 media: &media,
                 shared_workers: &shared_workers,
+                feedback: None,
             };
             let cfg_ref2 = server_cfg.clone();
             let server_api = scope.spawn(move || {
@@ -1140,8 +1179,11 @@ mod tests {
                 exchange(sock, cfg_ref2, auth_ref, &tx2, &worker2, stop_ref).unwrap();
             });
             let mut api_client = StreamOwned::new(
-                ClientConnection::new(client_cfg, ServerName::try_from("127.0.0.1").unwrap())
-                    .unwrap(),
+                ClientConnection::new(
+                    client_cfg.clone(),
+                    ServerName::try_from("127.0.0.1").unwrap(),
+                )
+                .unwrap(),
                 TcpStream::connect(addr).unwrap(),
             );
             for i in 0..3 {
@@ -1160,6 +1202,58 @@ mod tests {
             drop(api_client);
             server_api.join().unwrap();
             assert_eq!(pool.load(Ordering::Relaxed), 0);
+
+            // 3. Direct /feedback fast-path succeeds without touching the owner mpsc channel.
+            let (stalled_tx, _stalled_rx) = mpsc::channel::<Exchange>();
+            let sub = Subscription::new(false);
+            let mut video = Video::new(sub.clone());
+            let frame = Arc::new(image::RgbImage::from_pixel(64, 64, image::Rgb([1, 2, 3])));
+            let pkt = video
+                .poll(|_, _| Ok(Reply::Pixels(1, frame.clone())))
+                .unwrap()
+                .unwrap();
+            let stream_id = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+            fb_registry.register_test("fast-token", &sub);
+            let worker3 = Worker {
+                terminal: false,
+                desktop: true,
+                shared: None,
+                relay: None,
+                forwarded: &forwarded,
+                pool: Some(&pool),
+                media: &media,
+                shared_workers: &shared_workers,
+                feedback: Some(fb_registry.as_ref()),
+            };
+            let cfg_ref3 = server_cfg.clone();
+            let server_fb = scope.spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                exchange(sock, cfg_ref3, auth_ref, &stalled_tx, &worker3, stop_ref).unwrap();
+            });
+            let mut fb_client = StreamOwned::new(
+                ClientConnection::new(client_cfg, ServerName::try_from("127.0.0.1").unwrap())
+                    .unwrap(),
+                TcpStream::connect(addr).unwrap(),
+            );
+            let fb_body = format!(
+                r#"{{"stream":{stream_id},"sequence":1,"delay":10,"queue":0,"rate":3800}}"#
+            );
+            write!(
+                fb_client,
+                "POST /feedback HTTP/1.1\r\nHost: {authority}\r\nOrigin: https://{authority}\r\n\
+                 Authorization: Bearer fast-token\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{fb_body}",
+                fb_body.len()
+            )
+            .unwrap();
+            fb_client.flush().unwrap();
+            let (head, _) = read_response(&mut fb_client);
+            assert!(
+                head.starts_with("HTTP/1.1 204 No Content\r\n"),
+                "expected fast-path 204 even with stalled owner queue: {head}"
+            );
+            drop(fb_client);
+            server_fb.join().unwrap();
 
             drop(tx);
             responder.join().unwrap();

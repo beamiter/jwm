@@ -1,27 +1,58 @@
 // An optional upgrade of an already authorized video stream. Offer only
 // the application channel. No camera, microphone, TURN or external ICE.
-export async function connect(owner, signal) {
+export async function connect(owner, signal, onClose) {
   const pc = new RTCPeerConnection({ iceServers: [] });
   const channel = pc.createDataChannel("jwm-remote-v1", { ordered: true });
   channel.binaryType = "arraybuffer";
   const request = new AbortController();
   const waiting = new Map();
-  let stream, closed = false, number = 0, opened, refused;
-  const reader = new ReadableStream({
-    start(controller) { stream = controller; },
-    cancel() { close(); },
-  }, { highWaterMark: 5 * 1024 * 1024, size: chunk => chunk.byteLength }).getReader();
+  let videoController = null, acceptVideo = false, closed = false, number = 0, opened, refused;
+  const detachVideo = () => {
+    acceptVideo = false;
+    const current = videoController;
+    videoController = null;
+    if (current) {
+      try { current.close(); } catch {}
+    }
+  };
+  const openVideo = () => {
+    detachVideo();
+    let current;
+    const readable = new ReadableStream({
+      start(controller) { current = controller; },
+      cancel() {
+        if (videoController === current) {
+          videoController = null;
+          acceptVideo = false;
+        }
+      },
+    }, { highWaterMark: 5 * 1024 * 1024, size: chunk => chunk.byteLength });
+    videoController = current;
+    acceptVideo = true;
+    return {
+      reader: readable.getReader(),
+      detach() {
+        if (videoController === current) detachVideo();
+      },
+    };
+  };
   const close = () => {
     if (closed) return;
     closed = true;
+    acceptVideo = false;
     signal.removeEventListener("abort", close);
     request.abort();
     clearTimeout(deadline);
     for (const end of waiting.values()) end(0);
     refused?.(new Error("local path unavailable"));
-    stream.error(new Error("local path closed"));
+    const current = videoController;
+    videoController = null;
+    if (current) {
+      try { current.error(new Error("local path closed")); } catch {}
+    }
     channel.close();
     pc.close();
+    onClose?.();
   };
   const deadline = setTimeout(close, 2800);
   channel.onclose = channel.onerror = close;
@@ -31,8 +62,10 @@ export async function connect(owner, signal) {
   channel.onmessage = event => {
     if (closed) return;
     if (event.data instanceof ArrayBuffer) {
-      if (event.data.byteLength > 16384 || stream.desiredSize <= 0) return close();
-      stream.enqueue(new Uint8Array(event.data));
+      if (event.data.byteLength > 16384) return close();
+      if (!acceptVideo || !videoController) return;
+      if (videoController.desiredSize <= 0) return close();
+      videoController.enqueue(new Uint8Array(event.data));
       return;
     }
     try {
@@ -45,7 +78,7 @@ export async function connect(owner, signal) {
   // Never resend an unconfirmed operation via a different transport.
   function call(op, data) {
     return new Promise(resolve => {
-      if (closed || channel.readyState !== "open" || waiting.size >= 4) {
+      if (closed || channel.readyState !== "open" || waiting.size >= 8) {
         close();
         return resolve({ code: 0 });
       }
@@ -82,7 +115,7 @@ export async function connect(owner, signal) {
     }
     if (closed) throw new Error("local path unavailable");
     clearTimeout(deadline);
-    return { reader, call, close };
+    return { openVideo, detachVideo, call, close, isOpen: () => !closed && channel.readyState === "open" };
   } catch (error) {
     close();
     throw error;

@@ -4,11 +4,14 @@
 use super::session::Reply;
 use jwm::remote::{
     RemoteResult,
-    phone_desktop::{PhoneVideo, VideoPreset},
+    phone_desktop::{PhoneVideo, VideoCrop, VideoPreset},
 };
 use serde::Deserialize;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 const HEARTBEAT: Duration = Duration::from_millis(450);
@@ -56,16 +59,32 @@ struct Budget {
 }
 
 impl Budget {
+    #[cfg(test)]
     fn new(now: Instant) -> Self {
+        Self::with_preset(now, VideoPreset::Normal)
+    }
+
+    fn with_preset(now: Instant, preset: VideoPreset) -> Self {
         Self {
             pending: VecDeque::new(),
             last_receipt: now,
-            preset: VideoPreset::Normal,
+            preset,
             changed: now,
             recovery: None,
             promoted: false,
             retry: None,
         }
+    }
+
+    #[cfg(any(feature = "remote-direct", test))]
+    fn reset(&mut self, now: Instant, preset: VideoPreset) {
+        self.pending.clear();
+        self.last_receipt = now;
+        self.preset = preset;
+        self.changed = now;
+        self.recovery = None;
+        self.promoted = false;
+        self.retry = None;
     }
 
     fn has_credit(&self) -> bool {
@@ -174,25 +193,106 @@ impl Budget {
     }
 }
 
+fn next_stream_id(previous: u32) -> u32 {
+    let candidate = rand::random::<u32>().max(1);
+    if candidate == previous {
+        previous.wrapping_add(1).max(1)
+    } else {
+        candidate
+    }
+}
+
 // One Arc per subscriber. Only the worker holds a strong reference. A
 // replacement, disconnect or revocation invalidates it on the owner thread.
 pub(super) struct Subscription {
-    pub(super) check_layout: bool,
-    id: u32,
+    check_layout: AtomicBool,
+    id: AtomicU32,
+    generation: AtomicU64,
+    paused: AtomicBool,
+    revoked: AtomicBool,
+    crop: Mutex<Option<VideoCrop>>,
     budget: Mutex<Budget>,
 }
 
 impl Subscription {
+    #[cfg(any(feature = "remote-direct", test))]
     pub(super) fn new(check_layout: bool) -> Arc<Self> {
+        Self::with_options(check_layout, None, VideoPreset::Normal)
+    }
+
+    pub(super) fn with_options(
+        check_layout: bool,
+        crop: Option<VideoCrop>,
+        preset: VideoPreset,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            check_layout,
-            id: rand::random::<u32>().max(1),
-            budget: Mutex::new(Budget::new(Instant::now())),
+            check_layout: AtomicBool::new(check_layout || crop.is_some()),
+            id: AtomicU32::new(next_stream_id(0)),
+            generation: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+            crop: Mutex::new(crop),
+            budget: Mutex::new(Budget::with_preset(Instant::now(), preset)),
         })
     }
 
+    pub(super) fn check_layout(&self) -> bool {
+        self.check_layout.load(Ordering::Acquire)
+    }
+
+    pub(super) fn crop(&self) -> Option<VideoCrop> {
+        *self.crop.lock().unwrap()
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    pub(super) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    /// Pause video frame delivery on a WebRTC direct path while keeping the
+    /// DataChannel alive for low-latency input during zoomed Detail JPEG viewing.
+    #[cfg(any(feature = "remote-direct", test))]
+    pub(super) fn pause(&self) {
+        let mut budget = self.budget.lock().unwrap();
+        self.paused.store(true, Ordering::Release);
+        let old = self.id.load(Ordering::Acquire);
+        self.id.store(next_stream_id(old), Ordering::Release);
+        budget.pending.clear();
+    }
+
+    /// Resume or switch monitor on an active WebRTC direct path: bumps stream
+    /// ID & generation so the next packet starts cleanly at sequence 1 with IDR.
+    #[cfg(any(feature = "remote-direct", test))]
+    pub(super) fn reconfigure(
+        &self,
+        crop: Option<VideoCrop>,
+        preset: VideoPreset,
+        check_layout: bool,
+    ) {
+        let mut budget = self.budget.lock().unwrap();
+        *self.crop.lock().unwrap() = crop;
+        self.check_layout
+            .store(check_layout || crop.is_some(), Ordering::Release);
+        self.paused.store(false, Ordering::Release);
+        let old = self.id.load(Ordering::Acquire);
+        self.id.store(next_stream_id(old), Ordering::Release);
+        budget.reset(Instant::now(), preset);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn feedback(&self, receipt: Receipt) -> bool {
-        self.id == receipt.stream && self.budget.lock().unwrap().confirm(receipt, Instant::now())
+        let mut budget = self.budget.lock().unwrap();
+        if self.revoked.load(Ordering::Acquire) || self.paused.load(Ordering::Acquire) {
+            return false;
+        }
+        self.id.load(Ordering::Acquire) == receipt.stream && budget.confirm(receipt, Instant::now())
     }
 }
 
@@ -218,6 +318,7 @@ pub(super) struct Video {
     pub(super) subscription: Arc<Subscription>,
     encoder: Option<PhoneVideo>,
     preset: VideoPreset,
+    generation: u64,
     sequence: u32,
     revision: u64,
     start: Instant,
@@ -230,10 +331,13 @@ pub(super) struct Video {
 impl Video {
     pub(super) fn new(subscription: Arc<Subscription>) -> Self {
         let start = Instant::now();
+        let preset = subscription.budget.lock().unwrap().preset;
+        let generation = subscription.generation.load(Ordering::Acquire);
         Self {
             subscription,
             encoder: None,
-            preset: VideoPreset::Normal,
+            preset,
+            generation,
             sequence: 0,
             revision: 0,
             start,
@@ -259,7 +363,17 @@ impl Video {
         if self.finished || now < self.next {
             return Ok(None);
         }
-        let preset = {
+        let current_gen = self.subscription.generation.load(Ordering::Acquire);
+        if current_gen != self.generation {
+            self.generation = current_gen;
+            self.encoder = None;
+            self.sequence = 0;
+            self.revision = 0;
+            self.last_packet = None;
+            self.retry_capture = false;
+            self.start = now;
+        }
+        let (preset, stream_id) = {
             let mut budget = self.subscription.budget.lock().unwrap();
             let elapsed = now.duration_since(budget.last_receipt);
             if elapsed >= RECEIPT_LIMIT {
@@ -272,8 +386,9 @@ impl Video {
                 self.next = now + Duration::from_millis(12);
                 return Ok(None);
             }
-            budget.preset
+            (budget.preset, self.subscription.id.load(Ordering::Acquire))
         };
+        let crop = self.subscription.crop();
         self.next = now + Duration::from_secs_f64(1.0 / f64::from(preset.fps()));
         let retrying = std::mem::take(&mut self.retry_capture);
         let mut kind = 0u16;
@@ -295,7 +410,7 @@ impl Video {
                 let encoder = self.encoder.as_mut().unwrap();
                 // If rate control skipped the frame, keep requesting the
                 // latest snapshot. Never lose the final change on idle.
-                if let Some((key, bytes)) = encoder.encode(&image)? {
+                if let Some((key, bytes)) = encoder.encode_cropped(&image, crop)? {
                     if bytes.is_empty() || bytes.len() > MAX_UNIT {
                         return Err("invalid video unit".into());
                     }
@@ -331,7 +446,7 @@ impl Video {
         self.sequence += 1;
         let mut packet = Vec::with_capacity(HEADER + data.len());
         packet.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        packet.extend_from_slice(&self.subscription.id.to_be_bytes());
+        packet.extend_from_slice(&stream_id.to_be_bytes());
         packet.extend_from_slice(&self.sequence.to_be_bytes());
         packet
             .extend_from_slice(&(now.duration_since(self.start).as_millis() as u32).to_be_bytes());
@@ -625,5 +740,103 @@ mod tests {
             }
         }
         assert_eq!(poll_frame(&mut video, now, 4, &image), (1, 24, 1400));
+    }
+
+    #[test]
+    fn seeded_preset_starts_at_requested_tier_instead_of_normal() {
+        let sub = Subscription::with_options(false, None, VideoPreset::Reduced);
+        let mut video = Video::new(sub);
+        let image = Arc::new(image::RgbImage::from_pixel(
+            320,
+            180,
+            image::Rgb([20, 40, 60]),
+        ));
+        let packet = video
+            .poll_at(video.start, |_, _| Ok(Reply::Pixels(1, image.clone())))
+            .unwrap()
+            .unwrap();
+        let kind = u16::from_be_bytes([packet[16], packet[17]]);
+        let fps = u16::from_be_bytes([packet[18], packet[19]]);
+        let kbps = u32::from_be_bytes([packet[20], packet[21], packet[22], packet[23]]);
+        assert_eq!((kind, fps, kbps), (1, 24, 1400));
+    }
+
+    #[test]
+    fn pause_and_reconfigure_bump_stream_id_reset_sequence_and_fail_closed_on_stale_feedback() {
+        let left = VideoCrop {
+            layout_width: 640,
+            layout_height: 180,
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 180,
+        };
+        let right = VideoCrop {
+            layout_width: 640,
+            layout_height: 180,
+            x: 320,
+            y: 0,
+            width: 320,
+            height: 180,
+        };
+        let sub = Subscription::with_options(true, Some(left), VideoPreset::Normal);
+        let mut video = Video::new(sub.clone());
+        let image = Arc::new(image::RgbImage::from_pixel(
+            640,
+            180,
+            image::Rgb([30, 50, 70]),
+        ));
+        let first = video
+            .poll_at(video.start, |_, _| Ok(Reply::Pixels(1, image.clone())))
+            .unwrap()
+            .unwrap();
+        let first_stream = u32::from_be_bytes([first[4], first[5], first[6], first[7]]);
+        let first_seq = u32::from_be_bytes([first[8], first[9], first[10], first[11]]);
+        assert_eq!(first_seq, 1);
+
+        // Pausing invalidates late receipts from the pre-pause stream.
+        sub.pause();
+        assert!(sub.is_paused());
+        assert!(!sub.feedback(Receipt {
+            stream: first_stream,
+            sequence: 1,
+            delay: 0,
+            queue: 0,
+            rate: 0,
+        }));
+
+        // Reconfiguring resumes on a new monitor crop with a fresh stream ID,
+        // sequence 1, and an IDR frame.
+        sub.reconfigure(Some(right), VideoPreset::Constrained, true);
+        assert!(!sub.is_paused());
+        assert_eq!(sub.crop(), Some(right));
+        let resumed_at = video.next + Duration::from_millis(50);
+        let resumed = video
+            .poll_at(resumed_at, |_, _| Ok(Reply::Pixels(1, image.clone())))
+            .unwrap()
+            .unwrap();
+        let resumed_stream = u32::from_be_bytes([resumed[4], resumed[5], resumed[6], resumed[7]]);
+        let resumed_seq = u32::from_be_bytes([resumed[8], resumed[9], resumed[10], resumed[11]]);
+        let resumed_kind = u16::from_be_bytes([resumed[16], resumed[17]]);
+        let resumed_kbps = u32::from_be_bytes([resumed[20], resumed[21], resumed[22], resumed[23]]);
+        assert_ne!(resumed_stream, first_stream);
+        assert_eq!((resumed_seq, resumed_kind, resumed_kbps), (1, 1, 480));
+
+        // Valid feedback on the resumed stream succeeds, then revocation rejects it.
+        assert!(sub.feedback(Receipt {
+            stream: resumed_stream,
+            sequence: 1,
+            delay: 10,
+            queue: 0,
+            rate: 0,
+        }));
+        sub.revoke();
+        assert!(!sub.feedback(Receipt {
+            stream: resumed_stream,
+            sequence: 1,
+            delay: 10,
+            queue: 0,
+            rate: 0,
+        }));
     }
 }

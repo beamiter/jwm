@@ -255,6 +255,11 @@ export function mount(request, imageSize, hooks) {
 
   return {
     isBusy: () => !!task && taskKind === "file",
+    focusCompose(hint) {
+      if (!clipboardOpen()) return;
+      if (hint) message(hint);
+      text.focus({ preventScroll: true });
+    },
     hide() {
       clearPreview();
       if (task && taskKind === "clipboard") task.abort();

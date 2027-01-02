@@ -45,8 +45,57 @@
   const linkMessage = byId("link-message");
   const linkAddress = byId("link-address");
   const saveData = byId("save-data");
+  const naturalScroll = byId("natural-scroll");
+  const scrollDirHint = byId("scroll-dir-hint");
+  const padSpeedRow = byId("pad-speed-row");
+  const padSpeedGroup = byId("pad-speed");
+  const linePaste = byId("line-paste");
   const recovery = byId("recovery");
   const retry = byId("retry");
+  const utf8 = new TextEncoder();
+  const byteLength = text => utf8.encode(text).length;
+  const prefsKey = "jwm-remote-prefs-v1";
+  const padSpeedScales = { fine: .65, normal: 1, fast: 1.55 };
+  let naturalScrollEnabled = true;
+  let padSpeed = "normal";
+  let padSpeedScale = 1;
+  function syncInputPrefs() {
+    naturalScroll.checked = naturalScrollEnabled;
+    scrollDirHint.textContent = naturalScrollEnabled
+      ? "当前：自然滚动（内容随手指移动）" : "当前：传统滚动（内容与手指反向）";
+    padSpeedScale = padSpeedScales[padSpeed] || 1;
+    for (const button of padSpeedGroup.querySelectorAll("[data-speed]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.speed === padSpeed));
+    }
+  }
+  function saveInputPrefs() {
+    try {
+      if (naturalScrollEnabled && padSpeed === "normal") localStorage.removeItem(prefsKey);
+      else localStorage.setItem(prefsKey, JSON.stringify({ naturalScroll: naturalScrollEnabled, padSpeed }));
+    } catch {}
+  }
+  try {
+    const stored = JSON.parse(localStorage.getItem(prefsKey) || "null");
+    if (stored && typeof stored === "object") {
+      if (typeof stored.naturalScroll === "boolean") naturalScrollEnabled = stored.naturalScroll;
+      if (typeof stored.padSpeed === "string" && Object.hasOwn(padSpeedScales, stored.padSpeed)) {
+        padSpeed = stored.padSpeed;
+      }
+    }
+  } catch {}
+  syncInputPrefs();
+  naturalScroll.addEventListener("change", () => {
+    naturalScrollEnabled = naturalScroll.checked;
+    syncInputPrefs();
+    saveInputPrefs();
+  });
+  padSpeedGroup.addEventListener("click", event => {
+    const speed = event.target.closest("[data-speed]")?.dataset.speed;
+    if (!speed || !Object.hasOwn(padSpeedScales, speed)) return;
+    padSpeed = speed;
+    syncInputPrefs();
+    saveInputPrefs();
+  });
   let session = null;
   let pageVersion = 0;
   let wakeSentinel = null, wakeRequesting = false;
@@ -102,8 +151,28 @@
   });
   window.addEventListener("appinstalled", () => { byId("home-install").hidden = true; });
 
+  function closeDirect(owner) {
+    if (!owner) return;
+    owner.keepDirectOnAbort = false;
+    owner.directAbort?.abort();
+    owner.directAbort = null;
+    owner.direct?.close();
+    owner.direct = null;
+    owner.directInput = null;
+    owner.directPause = null;
+    if (session === owner) byId("route").textContent = owner.baseRoute;
+  }
+  function cancelQuickPaste(owner) {
+    if (!owner?.quickPasteAbort) return;
+    owner.quickPasteAbort.abort();
+    owner.quickPasteAbort = null;
+  }
+
   function wantsDetail(owner) {
-    return owner.zoomDetail && !saveData.checked && (requestedZoom() > 1 || !!owner.monitor)
+    const monitorHasVideo = owner.monitorVideo && owner.video && live.checked
+      && performance.now() >= owner.videoRetry;
+    return owner.zoomDetail && !saveData.checked
+      && (requestedZoom() > 1 || (!!owner.monitor && !monitorHasVideo))
       && performance.now() >= owner.detailRetry;
   }
 
@@ -188,6 +257,8 @@
     releaseWakeLock();
     stopInertia();
     stopSound(owner);
+    cancelQuickPaste(owner);
+    closeDirect(owner);
     setDraft(null);
     session = null;
     owner.frameRequest?.abort();
@@ -205,6 +276,7 @@
     stopRepeat();
     resetGesture();
     setTrackpad(false);
+    syncPadButtons();
     setZoom(1);
     updateDisplays();
     zoom.disabled = true;
@@ -238,10 +310,14 @@
     byId(allowed ? "session-bar" : "view-tools").append(focusMode);
     updateFocusLabel();
     trackpad.closest("label").hidden = !allowed;
+    padSpeedRow.hidden = !allowed;
+    naturalScroll.closest("label").hidden = !allowed;
     pointerMode.disabled = trackpad.disabled = !allowed || !session.ready;
+    syncPadButtons();
     setTrackpad(false);
     refreshZoomButtons();
     byId("controls").hidden = !allowed;
+    linePaste.hidden = !(allowed && session.services.clipboard);
     byId("typing-help").hidden = !allowed;
     byId("horizontal-help").hidden = !session.horizontalScroll;
     setupShortcuts(allowed ? session.shortcuts : null);
@@ -256,6 +332,7 @@
     }
     updateDisplayHint();
     if (!allowed) {
+      cancelQuickPaste(session);
       setDraft(null);
       typing.blur();
     }
@@ -369,7 +446,7 @@
       clearTimeout(timer);
     }
   });
-  async function selectTab(selected) {
+  async function selectTab(selected, onTransferReady) {
     const version = ++tabVersion;
     for (const button of tabs) {
       const active = selected === button;
@@ -389,13 +466,18 @@
     hint.textContent = files && clipboard ? "" : owner.browserId && owner.control
       ? "在电脑按 Alt+R → Ctrl+D → " + owner.browserId + " → Permissions 开通所需功能，保存后重连。"
       : "传输需要电脑端先为可控制的浏览器授权。";
-    if ((!files && !clipboard) || transferTool) return;
+    if (!files && !clipboard) return;
+    if (transferTool) {
+      onTransferReady?.(transferTool);
+      return;
+    }
     try {
       const { mount } = await import("/transfer.js");
       if (version !== tabVersion || session !== owner || !info.open || !owner.ready) return;
       transferTool = mount((path, data, signal) => post(path, owner, data, false, signal), imageSize, {
         onBusy: active => byId("transfer-tab").toggleAttribute("data-busy", active),
       });
+      onTransferReady?.(transferTool);
     } catch {
       if (version === tabVersion) hint.textContent = "加载失败，请检查网络再打开传输。";
     }
@@ -870,7 +952,7 @@
         ? (data.can_unlock ? "。已开启自动连接，锁屏后可重新连接解锁。" : "。已开启自动连接，电脑锁屏时暂停。")
         : "。收藏此页，下次直接打开即可连接。");
     }
-    session = {
+    const owner = session = {
       remembered: data.remembered, automatic: data.automatic, token: data.token, queue: [], failures: 0, generation: 0,
       imageBytes: 0, unchanged: 0, showBookmark,
       layout: monitorLayout(data.layout), monitor: null, shortcuts: data.jwm_shortcuts,
@@ -878,11 +960,17 @@
       swipes: swipeBindings(data.jwm_shortcuts, data.jwm_swipes),
       textLimit: data.text_limit === 128 ? 128 : 32,
       unicode: data.unicode_input === true,
+      inputBatch: data.input_batch === true,
+      middleClick: data.middle_click === true,
+      monitorVideo: data.monitor_video === true,
+      directVideoPause: data.direct_video_pause === true,
+      videoCropped: false,
       zoomDetail: data.zoom_detail === true, detailRetry: 0,
       cursorlessReading: data.cursorless_reading === true, readingFrame: false,
       video: data.video === "avc1.42C02A" && typeof VideoDecoder !== "undefined" &&
         typeof EncodedVideoChunk !== "undefined" && typeof ReadableStream !== "undefined" && data.video,
       onVideoFrame: refreshPreviews,
+      onDirectClose: () => { if (session === owner) byId("route").textContent = owner.baseRoute; },
       videoRetry: 0, videoFailures: 0, directRetry: 0, baseRoute: data.relayed ? "公网中继" : "直连",
       services: data.allow_input ? data.services || {} : {}, browserId: data.browser_id,
       idleSeconds: Number(data.idle_seconds) || 90, failedSince: 0,
@@ -1023,6 +1111,7 @@
     if (!owner.ready || document.hidden) return;
     if (owner.streaming && !wantsVideo(owner)) {
       owner.streaming = false;
+      owner.keepDirectOnAbort = owner.directVideoPause && !!owner.direct?.isOpen();
       owner.frameRequest?.abort();
     }
     owner.unchanged = 0;
@@ -1037,7 +1126,7 @@
     // resumes. Keep the last frame on screen throughout the transition.
     return owner.video && owner.ready && !owner.detail && !wantsDetail(owner)
       && owner.readingFrame === (owner.cursorlessReading && !!reading)
-      && !owner.monitor && requestedZoom() === 1 && live.checked && !saveData.checked
+      && (!owner.monitor || owner.monitorVideo) && requestedZoom() === 1 && live.checked && !saveData.checked
       && performance.now() >= owner.videoRetry;
   }
 
@@ -1057,6 +1146,7 @@
     const controller = new AbortController();
     owner.frameRequest = controller;
     owner.streaming = true;
+    owner.keepDirectOnAbort = false;
     owner.directFailed = false;
     owner.frameId = null;
     try {
@@ -1068,6 +1158,11 @@
         owner.video = false;
         live.checked = false;
         live.closest("label").hidden = byId("video-stats").hidden = byId("video-bandwidth").hidden = true;
+        return;
+      }
+      if (code === 400 && owner.monitor) {
+        owner.monitorVideo = false;
+        owner.detailRetry = 0;
         return;
       }
       if (code === 401) return expired();
@@ -1091,9 +1186,11 @@
       }
     } finally {
       owner.streaming = false;
+      owner.keepDirectOnAbort = false;
+      owner.videoCropped = false;
       delete video.dataset.target;
       delete video.dataset.fps;
-      if (session === owner) byId("route").textContent = owner.baseRoute;
+      if (session === owner && !owner.directInput) byId("route").textContent = owner.baseRoute;
       owner.stats = owner.frameRequest = null;
     }
   }
@@ -1204,6 +1301,8 @@
   const cost = action => action.type === "text" ? textLength(action.text) : 1;
 
   const maxScroll = 5; // Host limit per input batch.
+  const maxBatchEvents = 16;
+  const maxBatchBytes = 960; // Safe margin below 1024-byte MAX_BODY.
   // Coalesce adjacent motion, wheel ticks or text behind an in-flight
   // request. Never delay the first input or merge across a shortcut.
   function send(action) {
@@ -1214,7 +1313,7 @@
     // Keep a confirmed IME candidate ahead of the next key or pointer action.
     finishComposition();
     const queue = session.queue;
-    const clickTarget = ["tap", "double", "right"].includes(action.type) ? action : null;
+    const clickTarget = ["tap", "double", "right", "middle"].includes(action.type) ? action : null;
     if (session.monitor && action.x != null) {
       // The host continues to receive normalized points on the same
       // authorized root. Include both edges of the selected monitor.
@@ -1274,11 +1373,26 @@
   async function drain(owner) {
     if (owner.sending) return;
     owner.sending = true;
+    const canBatch = item => item && item.type !== "text" && item.type !== "jwm"
+      && item.type !== "batch" && item.type !== "release"
+      && item !== pendingLine && item !== owner.draft?.pending;
     while (session === owner && owner.queue.length) {
       const action = owner.queue.shift();
       const generation = owner.generation;
-      if (action.type === "down") owner.held = true;
-      if (action.type === "release") {
+      const events = [action];
+      if (owner.inputBatch && canBatch(action) && owner.queue.length && canBatch(owner.queue[0])) {
+        let bytes = 27 + byteLength(JSON.stringify(action));
+        while (events.length < maxBatchEvents && owner.queue.length && canBatch(owner.queue[0])) {
+          const next = owner.queue[0];
+          const nextBytes = 1 + byteLength(JSON.stringify(next));
+          if (bytes + nextBytes > maxBatchBytes) break;
+          events.push(owner.queue.shift());
+          bytes += nextBytes;
+        }
+      }
+      const payload = events.length > 1 ? { type: "batch", events } : action;
+      if (events.some(item => item.type === "down")) owner.held = true;
+      if (payload.type === "release") {
         // Blur, visibility loss and pointer cancellation can arrive in the
         // same turn. Keep a pending release but never queue a second one
         // behind a release that is already on the wire.
@@ -1289,28 +1403,33 @@
       // Never display the contents of the queue, even for text.
       let delay;
       if (!inputWait.hidden) showInputWait(owner);
-      else if (action.type !== "move" && action.type !== "release") {
+      else if (payload.type !== "move" && payload.type !== "release") {
         delay = setTimeout(() => {
           if (owner === session && owner.generation === generation && owner.ready) showInputWait(owner);
         }, 450);
       }
       const local = owner.directInput;
-      const request = local ? local(action) : post("/input", owner, action);
+      const request = local ? local(payload) : post("/input", owner, payload);
       const { code } = await request.catch(() => ({ code: 0 }));
       clearTimeout(delay);
       if (session !== owner) return;
       if (code === 401) return expired();
       // Only a matching request can resolve a line interrupted by a pause.
       // The user may already have reopened it while the reply was in flight.
-      if (action === pendingLine) finishLine(action, code);
-      else if (action === owner.draft?.pending) {
-        if (code === 204 && owner.draft.text === action.text) setDraft(null);
+      if (payload === pendingLine) finishLine(payload, code);
+      else if (payload === owner.draft?.pending) {
+        if (code === 204 && owner.draft.text === payload.text) setDraft(null);
         else {
           owner.draft.pending = null;
           owner.draft.uncertain = !code || code >= 500;
         }
       }
-      if (code === 204 && action.type === "up") owner.held = false;
+      if (code === 204) {
+        for (const item of events) {
+          if (item.type === "down") owner.held = true;
+          else if (item.type === "up" || item.type === "release") owner.held = false;
+        }
+      }
       if (code === 403) {
         interrupt();
         permissions(false);
@@ -1324,15 +1443,17 @@
       } else if (code === 409 && owner.layout) {
         switchDisplay(null, true);
       } else if (code === 204) {
-        if (action.type !== "release") wake(owner);
+        if (payload.type !== "release") wake(owner);
       } else if (!code || code === 410 || code >= 500) {
         if (local) owner.directRetry = performance.now() + 60000;
         recover();
       } else {
+        if (payload.type === "batch" && code === 400) owner.inputBatch = false;
         interrupt();
         if (!controls.hasAttribute("data-line")) {
-          notice(action.type === "jwm" ? "JWM 当前无法执行此操作"
-            : action.type === "text" && code === 422 ? "请核对电脑输入，松开修饰键或分段输入"
+          const isJwm = events.some(item => item.type === "jwm");
+          notice(isJwm ? "JWM 当前无法执行此操作"
+            : payload.type === "text" && code === 422 ? "请核对电脑输入，松开修饰键或分段输入"
             : code === 422 ? "暂不支持此操作" : "输入未送达");
         }
       }
@@ -1344,6 +1465,7 @@
   const fingers = new Map();
   const swipePreview = byId("swipe-preview");
   let gesture;
+  let padTap = null;
   let inertia = null;
   function stopInertia() {
     clearTimeout(inertia?.timer);
@@ -1384,6 +1506,7 @@
   }
 
   function interrupt() {
+    padTap = null;
     stopInertia();
     stopRepeat();
     resetGesture();
@@ -1416,6 +1539,8 @@
     releaseWakeLock();
     stopInertia();
     stopSound(session);
+    cancelQuickPaste(session);
+    closeDirect(session);
     if (info.open) info.close();
     if (session.sending) session.uncertain = true;
     ready(false);
@@ -1693,6 +1818,7 @@
     }
     const changed = next !== factor;
     factor = next;
+    if (changed) padTap = null;
     if (!refit) {
       // Remember the user's choice, not a center temporarily clamped by a
       // narrow keyboard, a shortcut palette or an intermediate rotation.
@@ -1709,7 +1835,10 @@
     }
     if (cursor) moveAim();
     if (panMode && session?.ready) updateOverview();
-    if (wasFit !== (requestedZoom() === 1) && session?.zoomDetail && !session.monitor) wake(session);
+    if (wasFit !== (requestedZoom() === 1) && session && (!session.monitor || session.monitorVideo)
+        && (session.zoomDetail || session.streaming || (session.video && live.checked))) {
+      wake(session);
+    }
   }
 
   // Keep the focus in monitor coordinates when a rotation or the keyboard
@@ -1804,7 +1933,7 @@
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const { monitor, layout } = session;
-    const crop = monitor ? [
+    const crop = monitor && !(source === video && session.videoCropped) ? [
       sw * monitor.x / layout.width, sh * monitor.y / layout.height,
       sw * monitor.width / layout.width, sh * monitor.height / layout.height,
     ] : [0, 0, sw, sh];
@@ -2142,7 +2271,31 @@
     fitScrollArea();
   }
 
+  function syncPadButtons() {
+    const bar = byId("pad-buttons");
+    const allowMiddle = Boolean(session?.control && session.middleClick);
+    const existing = bar.querySelector('[data-pointer="middle"]');
+    if (allowMiddle && !existing) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.pointer = "middle";
+      button.textContent = "中键";
+      button.disabled = !session?.ready || !session.control;
+      bar.querySelector('[data-pointer="right"]')?.after(button);
+    } else if (!allowMiddle && existing) {
+      existing.remove();
+    }
+    bar.toggleAttribute("data-has-middle", allowMiddle);
+    const hint = byId("pad-area").querySelector("span");
+    if (hint) {
+      hint.textContent = allowMiddle
+        ? "轻点左键 · 长按右键 · 双指滚动 · 三指中键"
+        : "轻点左键 · 长按右键 · 双指滚动";
+    }
+  }
+
   function setTrackpad(enabled, at = null) {
+    padTap = null;
     cursor = at;
     if (enabled) moveAim();
     armDrag(false);
@@ -2218,15 +2371,16 @@
     typing.blur();
     armDrag(!dragArmed);
   });
-  for (const button of byId("pad-buttons").querySelectorAll("button")) {
-    button.addEventListener("click", () => {
-      if (!cursor || gesture) return;
-      armDrag(false);
-      const action = { type: button.dataset.pointer, ...cursor };
-      if (action.type === "scroll") action.dy = Number(button.dataset.dy);
-      send(action);
-    });
-  }
+  byId("pad-buttons").addEventListener("click", event => {
+    const button = event.target.closest("button[data-pointer]");
+    if (!button || !cursor || gesture) return;
+    padTap = null;
+    armDrag(false);
+    const action = { type: button.dataset.pointer, ...cursor };
+    if (action.type === "scroll") action.dy = Number(button.dataset.dy);
+    if (action.type === "middle") haptic(16);
+    send(action);
+  });
 
   function pair() {
     const [a, b] = fingers.values();
@@ -2251,7 +2405,8 @@
     const samples = g.samples ??= [];
     samples.push({ t: performance.now(), pos });
     if (samples.length > 4) samples.shift();
-    const travel = g.axis === "dx" ? g.x - x : g.y - y;
+    const dir = naturalScrollEnabled ? 1 : -1;
+    const travel = dir * (g.axis === "dx" ? g.x - x : g.y - y);
     if (!g.sign || (g.peak - travel) * g.sign >= firstStep) {
       g.sign = Math.sign(travel - g.peak);
       g.next = g.peak + g.sign * firstStep;
@@ -2274,11 +2429,12 @@
     const last = g.samples.at(-1), prev = g.samples.at(-2);
     const now = performance.now(), dt = last.t - prev.t;
     if (now - last.t > 60 || dt < 4 || dt > 100) return;
-    const velocity = (prev.pos - last.pos) / dt;
+    const dir = naturalScrollEnabled ? 1 : -1;
+    const velocity = dir * (prev.pos - last.pos) / dt;
     if (Math.sign(velocity) !== g.sign || Math.abs(velocity) < .75) return;
     if (g.samples.length >= 3) {
       const earlier = g.samples.at(-3);
-      if ((earlier.pos - prev.pos) * g.sign < 0) return;
+      if (dir * (earlier.pos - prev.pos) * g.sign < 0) return;
     }
     stopInertia();
     const glide = inertia = { axis: g.axis, target: g.target, v: velocity, carry: 0, steps: 0 };
@@ -2387,11 +2543,16 @@
 
   function beginSwipe() {
     const g = gesture;
-    if (reading || !canControl() || !session.swipes || fingers.size > 5 ||
+    const allowMiddle = Boolean(cursor && session.middleClick && fingers.size === 3);
+    const allowSwipe = Boolean(session.swipes) && fingers.size <= 5;
+    if (reading || !canControl() || (!allowSwipe && !allowMiddle) ||
         !(g.mode === "pair" && g.target || g.mode === "swipe") || g.moved ||
         (!cursor && !Array.from(fingers.values()).every(p => point(p)))) return resetGesture();
     if (g.frame != null) cancelAnimationFrame(g.frame);
-    gesture = { mode: "swipe", starts: new Map(fingers) };
+    const tapUntil = g.mode === "swipe" ? g.tapUntil : performance.now() + 300;
+    const maxFingers = g.mode === "swipe" ? Math.max(g.maxFingers, fingers.size) : fingers.size;
+    const tripleMoved = Boolean(g.tripleMoved || g.pairMoved);
+    gesture = { mode: "swipe", starts: new Map(fingers), tapUntil, maxFingers, tripleMoved };
   }
 
   surface.addEventListener("contextmenu", event => event.preventDefault());
@@ -2418,26 +2579,41 @@
       if (scrollOnly && start) {
         // Enter the wheel path directly. Lifting, holding or crossing onto
         // the picture can never turn this contact into a mouse press.
+        padTap = null;
         gesture = { mode: "scroll", target: start, x: event.clientX, y: event.clientY, peak: 0 };
         return;
       }
       const pan = !session.control || panMode;
-      const tapUntil = performance.now() + 550;
+      const now = performance.now();
+      const tapUntil = now + 550;
       if (pan || !start) {
+        padTap = null;
         gesture = {
           mode: pan ? "pan" : "wait", last: event, tapUntil,
           x: event.clientX - panX, y: event.clientY - panY,
         };
         return;
       }
-      gesture = { start, last: event, mode: dragArmed ? "pending" : "tap", tapUntil, settleUntil: performance.now() + 45 };
+      // Require dt >= 1 ms: real double-taps are 40-320 ms apart, while
+      // frozen-clock sequences emit unrelated back-to-back gestures at dt === 0.
+      const dt = padTap ? now - padTap.time : -1;
+      const secondTap = Boolean(cursor && !reading && !dragArmed && padTap
+        && dt >= 1 && dt <= 320
+        && padTap.x === cursor.x && padTap.y === cursor.y
+        && Math.hypot(event.clientX - padTap.px, event.clientY - padTap.py) <= 48);
+      padTap = null;
+      gesture = {
+        start, last: event, mode: dragArmed ? "pending" : "tap",
+        tapUntil: secondTap ? now + 350 : tapUntil,
+        settleUntil: now + 45, padSecondTap: secondTap,
+      };
       if (cursor && event.pointerType === "touch") gesture.origin = event;
       if (dragArmed) {
         byId("notice").hidden = true;
         if (!cursor && event.pointerType === "touch") showLoupe(start);
         return;
       }
-      if (reading) return;
+      if (reading || secondTap) return;
       showHoldRing(start);
       gesture.hold = setTimeout(() => {
         hideHoldRing();
@@ -2446,6 +2622,7 @@
         send({ type: "right", ...start });
       }, 550);
     } else if (fingers.size === 2) {
+      padTap = null;
       readingTools(false);
       hideLoupe();
       hideHoldRing();
@@ -2485,7 +2662,10 @@
     fingers.set(event.pointerId, event);
     if (gesture.mode === "swipe") {
       const start = gesture.starts.get(event.pointerId);
-      if (Math.hypot(start.clientX - event.clientX, start.clientY - event.clientY) >= firstStep) gesture.moved = true;
+      const dist = Math.hypot(start.clientX - event.clientX, start.clientY - event.clientY);
+      if (dist >= 10) gesture.tripleMoved = true;
+      if (dist >= firstStep) gesture.moved = true;
+      if (!session.swipes) return;
       const choice = swipeChoice();
       if (gesture.choice === choice) return;
       gesture.choice = choice;
@@ -2536,7 +2716,7 @@
       // The first finger can travel a little before the second lands.
       // Buffer only that small initial movement, never a click or armed drag.
       const remaining = gesture.settleUntil - performance.now();
-      if (!settled && event.pointerType === "touch" && gesture.mode === "tap" && distance < 16 && remaining > 0) {
+      if (!settled && !gesture.padSecondTap && event.pointerType === "touch" && gesture.mode === "tap" && distance < 16 && remaining > 0) {
         const g = gesture;
         g.pendingMove = event;
         g.settle ??= setTimeout(() => {
@@ -2546,7 +2726,7 @@
       }
       clearTimeout(gesture.settle);
       gesture.pendingMove = null;
-      if (dragArmed || (!reading && !cursor && event.pointerType !== "touch")) {
+      if (dragArmed || gesture.padSecondTap || (!reading && !cursor && event.pointerType !== "touch")) {
         gesture.mode = "drag";
         if (event.pointerType === "touch") haptic(14);
         send({ type: "down", ...gesture.start });
@@ -2585,6 +2765,8 @@
           }
         }
       }
+      dx *= padSpeedScale;
+      dy *= padSpeedScale;
       gesture.lastMoveAt = now;
       moveAim(dx, dy);
       if (event.pointerType === "touch" && factor < 2.5) showLoupe(cursor);
@@ -2599,11 +2781,17 @@
   surface.addEventListener("pointerup", event => {
     if (!fingers.has(event.pointerId)) return;
     if (gesture.mode === "swipe") {
-      const choice = swipeChoice();
+      const choice = session.swipes ? swipeChoice() : null;
+      const padMiddleTap = !choice && cursor && !reading && session.middleClick
+        && gesture.maxFingers === 3 && !gesture.moved && !gesture.tripleMoved
+        && performance.now() <= gesture.tapUntil;
       resetGesture();
       if (choice) {
         haptic(18);
         runShortcut(choice.action);
+      } else if (padMiddleTap) {
+        haptic(18);
+        send({ type: "middle", ...cursor });
       }
       return;
     }
@@ -2615,6 +2803,8 @@
     if (!gesture) return;
     const padRightTap = cursor && !reading && gesture.mode === "pair" &&
       !gesture.moved && !gesture.pairMoved && performance.now() <= gesture.pairTapUntil;
+    const padSecondTap = Boolean(gesture.padSecondTap);
+    const tapOk = performance.now() <= gesture.tapUntil;
     const action = gesture.moved && gesture.mode === "tap" ? "wait" : gesture.mode;
     const start = gesture.start;
     const scrollGesture = action === "scroll" ? gesture : null;
@@ -2629,7 +2819,17 @@
       send({ type: "right", ...cursor });
       return;
     }
-    if (action === "tap" && (cursor || point(event))) send({ type: "tap", ...start });
+    if (action === "tap" && (cursor || point(event))) {
+      if (padSecondTap) {
+        if (tapOk) {
+          haptic(12);
+          send({ type: "double", ...start });
+        }
+      } else {
+        if (cursor) padTap = { time: performance.now(), x: start.x, y: start.y, px: event.clientX, py: event.clientY };
+        send({ type: "tap", ...start });
+      }
+    }
     if (action === "drag") send({ type: "up", ...(cursor || point(event, true)) });
     if (scrollGesture) startInertia(scrollGesture);
   });
@@ -2738,6 +2938,88 @@
     digits: Array.from("1234567890", key => [key, key]),
     symbols: Array.from("/-_.:~|\\=@", key => [key, key]),
   };
+  async function openTransferForPaste(hint) {
+    const owner = session;
+    if (!owner?.ready || !owner.services.clipboard) return;
+    interrupt();
+    typing.blur();
+    info.showModal();
+    await selectTab(byId("transfer-tab"), tool => tool?.focusCompose(hint));
+    countdown();
+  }
+  async function quickPaste(intoLine = false) {
+    const owner = session;
+    if (!canControl() || !owner?.services.clipboard || owner.quickPasteAbort) return;
+    if (composing) return notice("请先在手机上选词或取消拼音");
+    const generation = owner.generation;
+    const controller = owner.quickPasteAbort = new AbortController();
+    const alive = () => session === owner && owner.generation === generation
+      && !controller.signal.aborted && canControl();
+    let text;
+    try {
+      if (typeof navigator.clipboard?.readText !== "function") throw new Error("unavailable");
+      text = await navigator.clipboard.readText();
+    } catch {
+      if (owner.quickPasteAbort === controller) owner.quickPasteAbort = null;
+      if (!controller.signal.aborted && session === owner && owner.generation === generation && canControl()) {
+        await openTransferForPaste("浏览器未授予剪贴板读取权限，请在此粘贴后发到电脑");
+      }
+      return;
+    }
+    if (!alive()) {
+      if (owner.quickPasteAbort === controller) owner.quickPasteAbort = null;
+      return;
+    }
+    if (typeof text !== "string" || !text) {
+      if (owner.quickPasteAbort === controller) owner.quickPasteAbort = null;
+      return intoLine && controls.hasAttribute("data-line")
+        ? updateLine("手机剪贴板为空") : notice("手机剪贴板为空");
+    }
+    if (intoLine && controls.hasAttribute("data-line")) {
+      if (owner.quickPasteAbort === controller) owner.quickPasteAbort = null;
+      const invalid = invalidText(text);
+      if (invalid) return updateLine(invalid);
+      const start = typing.selectionStart ?? typing.value.length;
+      const end = typing.selectionEnd ?? typing.value.length;
+      const next = typing.value.slice(0, start) + text + typing.value.slice(end);
+      const nextInvalid = invalidText(next);
+      if (nextInvalid) return updateLine(nextInvalid);
+      typing.value = next;
+      const caret = start + text.length;
+      typing.setSelectionRange(caret, caret);
+      updateLine();
+      haptic(10);
+      return;
+    }
+    if (text.includes("\0") || byteLength(text) > 32 * 1024) {
+      if (owner.quickPasteAbort === controller) owner.quickPasteAbort = null;
+      return notice("剪贴板文字超过 32 KiB 或包含不支持的字符");
+    }
+    try {
+      const { code } = await post("/clipboard", owner, { op: "write", text }, false, controller.signal);
+      if (!alive()) return;
+      if (code === 200 || code === 204) {
+        haptic(12);
+        send({ type: "key", key: "Ctrl+V" });
+        notice("已粘贴到电脑");
+      } else {
+        if (code === 401) return expired();
+        const errors = {
+          403: "这台电脑未授予剪贴板权限",
+          413: "剪贴板文字超过 32 KiB",
+          422: "剪贴板文字格式无效",
+          423: "正在配对，请稍后重试",
+          429: "上次剪贴板操作仍在进行，请稍候",
+          503: "电脑暂时无法访问剪贴板",
+        };
+        notice(errors[code] || "剪贴板发送未送达");
+      }
+    } catch {
+      if (alive()) notice("剪贴板发送中断，请重试");
+    } finally {
+      if (owner.quickPasteAbort === controller) owner.quickPasteAbort = null;
+    }
+  }
   function showBank(name) {
     stopRepeat();
     bankKeys.dataset.bank = name;
@@ -2750,6 +3032,21 @@
     basicKeys.hidden = name !== "basic";
     bankKeys.hidden = name === "basic";
     if (bankKeys.hidden) return;
+    if ((name === "edit" || name === "common") && session?.services.clipboard) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.id = "quick-paste";
+      button.className = "quick-paste";
+      button.disabled = !session?.ready || !session.control;
+      button.setAttribute("aria-label", "手机剪贴板一键粘贴到电脑");
+      const title = document.createElement("span");
+      title.textContent = "手机粘贴";
+      const small = document.createElement("small");
+      small.textContent = "发+Ctrl+V";
+      button.append(title, small);
+      button.addEventListener("click", () => quickPaste(false));
+      bankKeys.append(button);
+    }
     for (const [value, label, hint = value] of banks[name]) {
       const button = document.createElement("button");
       button.type = "button";
@@ -3120,6 +3417,7 @@
       : invalid || error || (lineAppendEnter ? "发送文字并按回车" : "只发送文字，不按回车");
     lineEnter.setAttribute("aria-pressed", String(lineAppendEnter));
     lineEnter.disabled = busy;
+    linePaste.disabled = busy || composing;
     lineMeta.toggleAttribute("data-error", !busy && !!(invalid || error));
     typing.setAttribute("aria-invalid", String(!!invalid));
     sendLine.disabled = busy || composing || !text || !!invalid;
@@ -3158,6 +3456,10 @@
     typing.focus({ preventScroll: true });
     lineMode(true);
   }
+  linePaste.addEventListener("click", () => {
+    if (pendingLine || !controls.hasAttribute("data-line")) return;
+    quickPaste(true);
+  });
   lineEnter.addEventListener("click", () => {
     if (pendingLine || !controls.hasAttribute("data-line")) return;
     lineAppendEnter = !lineAppendEnter;

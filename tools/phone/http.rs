@@ -331,7 +331,7 @@ fn parse_request(
     };
     let save_data = match header("X-JWM-Data-Saver") {
         None => false,
-        Some(b"1") if path == "/frame" => true,
+        Some(b"1") if path == "/frame" || (path == "/stream" && !terminal) => true,
         _ => return Err(400),
     };
     let detail = match header("X-JWM-Detail") {
@@ -374,7 +374,12 @@ fn parse_request(
             | "/wake"
             | "/direct"
     ) || (terminal && matches!(path, "/frame" | "/history" | "/open"));
-    if (length > 0) != body_required {
+    let body_optional = !terminal && path == "/stream";
+    if body_required {
+        if length == 0 {
+            return Err(400);
+        }
+    } else if !body_optional && length > 0 {
         return Err(400);
     }
     let mut body = vec![0; length];
@@ -1075,5 +1080,27 @@ mod tests {
         assert!(!output.contains("X-JTerm-Idle"));
         assert!(!output.contains("Content-Length"));
         assert!(output.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn stream_accepts_optional_bounded_json_body_and_data_saver_header() {
+        let empty = parse(&post("/stream", "", "")).unwrap();
+        assert!(empty.body.is_empty());
+        assert!(!empty.save_data);
+
+        let body = r#"{"monitor":1,"rtt_ms":220}"#;
+        let headers = format!(
+            "X-JWM-Layout: 1\r\nX-JWM-Data-Saver: 1\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        let with_opts = parse(&post("/stream", &headers, body)).unwrap();
+        assert_eq!(with_opts.body, body.as_bytes());
+        assert!(with_opts.check_layout);
+        assert!(with_opts.save_data);
+
+        assert_eq!(
+            parse(&post("/stream", "Content-Length: 1025\r\n", "")).err(),
+            Some(413)
+        );
     }
 }

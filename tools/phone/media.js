@@ -41,11 +41,26 @@ export async function* records(reader) {
   }
 }
 
+function streamParams(owner) {
+  if (!owner.monitorVideo) return undefined;
+  const params = {};
+  if (owner.monitor && owner.layout) {
+    const idx = owner.layout.monitors.indexOf(owner.monitor);
+    if (idx >= 0) params.monitor = idx;
+  }
+  if (Number.isInteger(owner.requestMs) && owner.requestMs >= 0) {
+    params.rtt_ms = owner.requestMs;
+  }
+  return Object.keys(params).length ? params : undefined;
+}
+
 async function* receive(owner, signal) {
   const headers = { Authorization: "Bearer " + owner.token, "Content-Type": "application/json" };
   if (owner.layout) headers["X-JWM-Layout"] = "1";
+  const params = streamParams(owner);
   const response = await fetch("/stream", {
-    method: "POST", headers, mode: "same-origin", credentials: "omit", redirect: "error",
+    method: "POST", headers, body: params && JSON.stringify(params),
+    mode: "same-origin", credentials: "omit", redirect: "error",
     cache: "no-store", referrerPolicy: "same-origin", signal,
   });
   if (response.status !== 200) {
@@ -61,15 +76,33 @@ export async function play(owner, canvas, controller, current, feedback) {
   if (!supported.supported) return 415;
   const active = () => current() && !controller.signal.aborted;
   const relay = new AbortController();
-  let local = null, timer;
-  const cancel = () => {
+  let local = null, sink = null, timer, keptDirect = false;
+  const pauseOrClose = () => {
     clearTimeout(timer);
     relay.abort();
-    local?.close();
-    owner.directInput = null;
+    sink?.detach();
+    sink = null;
+    if (local && owner.keepDirectOnAbort && owner.directVideoPause && local.isOpen() && current()
+        && !owner.directAbort?.signal.aborted) {
+      keptDirect = true;
+      const target = local;
+      if (!owner.directPause) {
+        const pending = target.call("video", { paused: true })
+          .then(({ code }) => { if (code !== 204 && owner.direct === target) target.close(); })
+          .catch(() => { if (owner.direct === target) target.close(); })
+          .finally(() => { if (owner.directPause === pending) owner.directPause = null; });
+        owner.directPause = pending;
+      }
+    } else if (local) {
+      const target = local;
+      local = null;
+      target.close();
+      if (owner.direct === target) owner.direct = null;
+      owner.directInput = null;
+    }
   };
   if (!active()) return;
-  controller.signal.addEventListener("abort", cancel, { once: true });
+  controller.signal.addEventListener("abort", pauseOrClose, { once: true });
 
   // Keep the first route playing while testing a second one. A blocked UDP
   // path, unsupported WebRTC or a full host must never stall initial video.
@@ -78,7 +111,18 @@ export async function play(owner, canvas, controller, current, feedback) {
     try {
       const { connect } = await import("/direct.js");
       if (!active() || relay.signal.aborted) return;
-      const path = await connect(owner, controller.signal);
+      const directSignal = owner.directVideoPause
+        ? (owner.directAbort ??= new AbortController()).signal
+        : controller.signal;
+      let path;
+      path = await connect(owner, directSignal, () => {
+        if (owner.direct === path) {
+          owner.direct = null;
+          owner.directInput = null;
+          owner.directPause = null;
+          owner.onDirectClose?.();
+        }
+      });
       if (!active() || relay.signal.aborted) return path.close();
       local = path;
       relay.abort();
@@ -94,28 +138,69 @@ export async function play(owner, canvas, controller, current, feedback) {
     }
   }
   try {
+    // Reuse an already open WebRTC DataChannel that was paused during zoom.
+    if (owner.direct?.isOpen() && owner.directVideoPause) {
+      local = owner.direct;
+      if (owner.directPause) await owner.directPause;
+      if (!active()) return;
+      if (local.isOpen()) {
+        const params = streamParams(owner);
+        owner.videoCropped = params?.monitor != null;
+        sink = local.openVideo();
+        const { code } = await local.call("video", { paused: false, ...(params || {}) });
+        if (!active()) return;
+        if (code === 409) return 409;
+        if (code === 400 && owner.monitor) return 400;
+        if (code !== 204) throw new Error("resume rejected");
+        const resumed = () => {
+          owner.directInput = action => local.call("input", action);
+          document.getElementById("route").textContent = "局域网直连";
+        };
+        return await render(owner, canvas, controller, current, config,
+          data => local.call("feedback", data), resumed, sink.reader);
+      }
+      local = null;
+    }
+
+    owner.videoCropped = streamParams(owner)?.monitor != null;
     try {
       const code = await render(owner, canvas, relay, active, config, feedback, firstPaint);
       if (!local || !active()) return code;
     } catch (error) {
       if (!local || !active()) throw error;
     }
-    const { code } = await local.call("start");
+    const params = streamParams(owner);
+    owner.videoCropped = params?.monitor != null;
+    sink = local.openVideo();
+    const { code } = await local.call("start", params);
+    if (!active()) return;
+    if (code === 409) return 409;
+    if (code === 400 && owner.monitor) return 400;
     if (code !== 204) throw new Error("upgrade rejected");
+    owner.direct = local;
     const connected = () => {
       owner.directInput = action => local.call("input", action);
       document.getElementById("route").textContent = "局域网直连";
     };
     return await render(owner, canvas, controller, current, config,
-      data => local.call("feedback", data), connected, local.reader);
+      data => local.call("feedback", data), connected, sink.reader);
   } catch (error) {
-    if (local) {
+    if (local && !keptDirect) {
       owner.directFailed = true;
     }
     throw error;
   } finally {
-    controller.signal.removeEventListener("abort", cancel);
-    cancel();
+    controller.signal.removeEventListener("abort", pauseOrClose);
+    if (!keptDirect) {
+      clearTimeout(timer);
+      relay.abort();
+      sink?.detach();
+      if (local) {
+        local.close();
+        if (owner.direct === local) owner.direct = null;
+        owner.directInput = null;
+      }
+    }
   }
 }
 

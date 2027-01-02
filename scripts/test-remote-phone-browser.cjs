@@ -10,6 +10,7 @@ const { chromium, webkit } = require(process.env.PLAYWRIGHT_MODULE || 'playwrigh
 const origin = 'https://phone.invalid';
 const assets = new Map([['/', 'index.html'], ['/connect', 'index.html'],
   ['/connect/', 'index.html'], ['/phone.css', 'phone.css'], ['/phone.js', 'phone.js'], ['/media.js', 'media.js'],
+  ['/direct.js', 'direct.js'],
   ...['transfer.js', 'app.webmanifest', 'offline.js', 'icon-192.png', 'icon-512.png'].map(asset => ['/' + asset, asset])]);
 
 async function mockDesktop(page, control) {
@@ -58,7 +59,7 @@ async function mockDesktop(page, control) {
     }
     if (layout != null) {
       assert.equal(layout, '1');
-      assert(host.layout?.schema_version === 1 && ['/frame', '/input'].includes(url.pathname));
+      assert(host.layout?.schema_version === 1 && ['/frame', '/input', '/stream', '/direct'].includes(url.pathname));
     }
     if (url.pathname !== '/frame') {
       assert.equal(revision, undefined);
@@ -72,6 +73,8 @@ async function mockDesktop(page, control) {
         remembered: host.remembered, services: host.services, layout: host.layout, jwm_shortcuts: host.shortcuts,
         horizontal_scroll: host.horizontalScroll, jwm_swipes: host.swipes, cursorless_reading: host.cursorlessReading,
         text_limit: host.textLimit, unicode_input: host.unicode, zoom_detail: !!host.detailImage, video: host.video,
+        input_batch: host.inputBatch, middle_click: host.middleClick, monitor_video: host.monitorVideo,
+        direct_video_pause: host.directVideoPause,
       } });
     }
     assert.equal(auth, 'Bearer test-grant');
@@ -3250,6 +3253,565 @@ async function checkMobileUxUpgrades(browser) {
   console.log('Mobile UX upgrades passed overscroll, wake lock, haptics, hold ring, accel, inertia, popstate, line-enter, multi-file, quality HUD and shortcuts');
 }
 
+async function checkMonitorVideoAndDirectZoom(browser) {
+  const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  const host = await mockDesktop(page, true);
+  host.video = 'avc1.42C02A';
+  host.monitorVideo = true;
+  host.directVideoPause = true;
+  host.services = { direct: true };
+  host.layout = { schema_version: 1, width: 1280, height: 800, monitors: [
+    { name: 'Left', origin: [0, 0], size: [640, 800] },
+    { name: 'Right', origin: [640, 0], size: [640, 800] },
+  ] };
+  host.detailImage = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2560;
+    canvas.height = 1600;
+    return canvas.toDataURL('image/jpeg').split(',')[1];
+  });
+  await page.goto(origin);
+  await page.evaluate(() => {
+    window.streamRequests = [];
+    window.directOffers = 0;
+    window.directOps = [];
+    window.directClosed = 0;
+    window.rejectMonitorStream = false;
+    window.EncodedVideoChunk = class {
+      constructor({ timestamp }) { this.timestamp = timestamp; }
+    };
+    window.VideoDecoder = class {
+      static async isConfigSupported() { return { supported: true }; }
+      constructor({ output }) { this._output = output; }
+      configure() {}
+      decode({ timestamp }) {
+        const frame = document.createElement('canvas');
+        frame.width = 320;
+        frame.height = 400;
+        const ctx = frame.getContext('2d');
+        ctx.fillStyle = '#00bb66';
+        ctx.fillRect(0, 0, frame.width, frame.height);
+        this._output(Object.assign(frame, {
+          timestamp, displayWidth: 320, displayHeight: 400, close() {},
+        }));
+      }
+      close() { this.state = 'closed'; }
+    };
+    function makePacket(streamId, seq, kind) {
+      const data = new Uint8Array(kind ? 25 : 24);
+      const header = new DataView(data.buffer);
+      header.setUint32(0, data.length - 24);
+      header.setUint32(4, streamId);
+      header.setUint32(8, seq);
+      header.setUint32(12, performance.now());
+      header.setUint16(16, kind);
+      return data;
+    }
+    window.RTCPeerConnection = class {
+      constructor() { this.connectionState = 'new'; }
+      createDataChannel(label) {
+        const ch = {
+          label, readyState: 'connecting', binaryType: 'arraybuffer',
+          send(raw) {
+            const msg = JSON.parse(raw);
+            window.directOps.push(msg);
+            const reply = code => queueMicrotask(() => ch.onmessage?.({ data: JSON.stringify({ id: msg.id, code }) }));
+            if (msg.op === 'start') {
+              ch._streamId = (ch._streamId || 100) + 1;
+              reply(204);
+              queueMicrotask(() => ch.onmessage?.({ data: makePacket(ch._streamId, 1, 1).buffer }));
+            } else if (msg.op === 'video') {
+              if (msg.data?.paused) {
+                reply(204);
+              } else {
+                ch._streamId = (ch._streamId || 100) + 1;
+                reply(204);
+                queueMicrotask(() => ch.onmessage?.({ data: makePacket(ch._streamId, 1, 1).buffer }));
+              }
+            } else if (msg.op === 'input' || msg.op === 'feedback') {
+              reply(204);
+            }
+          },
+          close() {
+            if (this.readyState === 'closed') return;
+            this.readyState = 'closed';
+            window.directClosed++;
+          },
+        };
+        this._channel = ch;
+        return ch;
+      }
+      async createOffer() { return { type: 'offer', sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n' }; }
+      async setLocalDescription() {}
+      async setRemoteDescription() {
+        this.connectionState = 'connected';
+        this._channel.readyState = 'open';
+        queueMicrotask(() => this._channel.onopen?.());
+      }
+      close() { this._channel?.close(); }
+    };
+    const origFetch = window.fetch;
+    window.fetch = async (url, options) => {
+      if (url === '/feedback') return new Response(null, { status: 204 });
+      if (url === '/direct') {
+        window.directOffers++;
+        return new Response(JSON.stringify({ type: 'answer', sdp: 'v=0\r\n' }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/stream') {
+        const body = options.body ? JSON.parse(options.body) : null;
+        window.streamRequests.push({ body, layout: options.headers?.['X-JWM-Layout'] });
+        if (window.rejectMonitorStream && body?.monitor != null) {
+          return new Response(null, { status: 400 });
+        }
+        return new Response(new ReadableStream({
+          start(stream) {
+            options.signal.addEventListener('abort', () => { try { stream.error(new Error('aborted')); } catch {} });
+            stream.enqueue(makePacket(1, 1, 1));
+          },
+        }));
+      }
+      return origFetch(url, options);
+    };
+  });
+
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  await page.clock.runFor(120);
+  await page.locator('#video:visible').waitFor();
+  await page.clock.runFor(20);
+  await page.waitForFunction(() => document.getElementById('route').textContent === '局域网直连');
+
+  // Switch to monitor 1 (Right): single-monitor H.264 video must carry monitor: 1 and upgrade to WebRTC!
+  host.resendOnReset = true;
+  host.frame = 'image';
+  await page.selectOption('#display', '1');
+  await page.clock.runFor(20);
+  await page.locator('body[data-state=connected]').waitFor();
+  await page.clock.runFor(120);
+  await page.locator('#video:visible').waitFor();
+  await page.clock.runFor(20);
+  await page.waitForFunction(() => document.getElementById('route').textContent === '局域网直连');
+  const monStream = await page.evaluate(() => streamRequests.at(-1));
+  assert.equal(monStream.body?.monitor, 1, 'Single-monitor /stream must pass monitor index');
+  assert.equal(monStream.layout, '1');
+  const startOp = await page.evaluate(() => directOps.filter(m => m.op === 'start').at(-1));
+  assert.equal(startOp.data?.monitor, 1, 'WebRTC start must pass selected monitor');
+
+  // Zoom in (factor > 1): video must pause over WebRTC, Detail JPEG must load, and input MUST stay on WebRTC!
+  const offersBeforeZoom = await page.evaluate(() => directOffers);
+  const closedBeforeZoom = await page.evaluate(() => directClosed);
+  host.frame = 'image';
+  await page.tap('#zoom');
+  assert.equal(await page.innerText('#magnification'), '250%');
+  await page.waitForFunction(() => directOps.some(m => m.op === 'video' && m.data?.paused === true));
+  await page.clock.runFor(120);
+  await page.waitForFunction(() => document.getElementById('resolution').textContent === '2560 × 1600');
+  assert.equal(await page.evaluate(() => directClosed), closedBeforeZoom, 'Zoom must NOT close WebRTC DataChannel');
+  assert.equal(await page.textContent('#route'), '局域网直连');
+  // Send key while zoomed: must travel over DataChannel op="input", NOT HTTP /input!
+  const httpInputsBefore = host.inputs.length;
+  await page.tap('#more-keys');
+  await page.tap('#basic-keys [data-key="Enter"]');
+  await page.waitForFunction(() => directOps.some(m => m.op === 'input' && m.data?.key === 'Enter'));
+  assert.equal(host.inputs.length, httpInputsBefore, 'Input during zoom should use live WebRTC DataChannel');
+  await page.tap('#more-keys');
+
+  // Zoom back out to 100%: video must resume on the SAME WebRTC DataChannel without a new /direct offer!
+  host.frame = 'image';
+  await page.tap('#zoom');
+  await page.clock.runFor(120);
+  await page.waitForFunction(() => document.getElementById('resolution').textContent === '1280 × 800');
+  await page.clock.runFor(120);
+  await page.locator('#video:visible').waitFor();
+  assert.equal(await page.evaluate(() => directOffers), offersBeforeZoom, 'Resuming video after zoom must reuse WebRTC DataChannel');
+  assert(await page.evaluate(() => directOps.some(m => m.op === 'video' && m.data?.paused === false && m.data?.monitor === 1)));
+
+  // Fallback on 400 from /stream for monitor video: falls back cleanly to JPEG without error recovery!
+  await page.evaluate(() => { window.rejectMonitorStream = true; });
+  host.frame = 'image';
+  await page.selectOption('#display', '0');
+  await page.clock.runFor(20);
+  await page.locator('body[data-state=connected]').waitFor();
+  await page.clock.runFor(120);
+  await page.clock.runFor(120);
+  await page.waitForFunction(() => document.getElementById('resolution').textContent === '2560 × 1600');
+  assert.equal(await page.getAttribute('body', 'data-state'), 'connected');
+  assert.equal(await page.isVisible('#video'), false);
+  assert.deepEqual(errors, []);
+  await page.close();
+
+  // Fallback on older host without monitor_video: selecting monitor uses Detail JPEG, never /stream.
+  const oldPage = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  oldPage.setDefaultTimeout(5000);
+  await oldPage.clock.install({ time: start });
+  await oldPage.clock.pauseAt(start + 10000);
+  const oldHost = await mockDesktop(oldPage, true);
+  oldHost.video = 'avc1.42C02A';
+  oldHost.monitorVideo = false;
+  oldHost.layout = host.layout;
+  oldHost.detailImage = host.detailImage;
+  await oldPage.goto(origin);
+  await oldPage.evaluate(() => {
+    window.oldStreams = 0;
+    window.oldStreamBodies = [];
+    window.EncodedVideoChunk = class { constructor({ timestamp }) { this.timestamp = timestamp; } };
+    window.VideoDecoder = class {
+      static async isConfigSupported() { return { supported: true }; }
+      constructor({ output }) { this._output = output; }
+      configure() {}
+      decode({ timestamp }) {
+        const frame = document.createElement('canvas');
+        this._output(Object.assign(frame, { timestamp, displayWidth: 300, displayHeight: 150, close() {} }));
+      }
+      close() {}
+    };
+    const origFetch = window.fetch;
+    window.fetch = async (url, options) => {
+      if (url === '/feedback') return new Response(null, { status: 204 });
+      if (url === '/stream') {
+        window.oldStreams++;
+        window.oldStreamBodies.push(options.body ?? null);
+        return new Response(new ReadableStream({
+          start(stream) {
+            options.signal.addEventListener('abort', () => { try { stream.error(new Error('aborted')); } catch {} });
+            const data = new Uint8Array(25);
+            const h = new DataView(data.buffer);
+            h.setUint32(0, 1); h.setUint32(4, 1); h.setUint32(8, 1); h.setUint32(12, performance.now()); h.setUint16(16, 1);
+            stream.enqueue(data);
+          },
+        }));
+      }
+      return origFetch(url, options);
+    };
+  });
+  await oldPage.fill('#pin', '01234567');
+  await oldPage.tap('#connect');
+  await oldPage.locator('body[data-state=connected] #screen').waitFor();
+  oldHost.resendOnReset = true;
+  oldHost.frame = 'image';
+  await oldPage.selectOption('#display', '1');
+  await oldPage.clock.runFor(20);
+  await oldPage.locator('body[data-state=connected]').waitFor();
+  await oldPage.clock.runFor(250);
+  await oldPage.waitForFunction(() => document.getElementById('resolution').textContent === '2560 × 1600');
+  assert.equal(await oldPage.evaluate(() => oldStreams), 0, 'Older host without monitor_video must stay on JPEG for single monitor');
+  await oldPage.close();
+  console.log('Single-monitor H.264 video, WebRTC direct zoom survival and old-host fallback passed');
+}
+
+async function checkInputBatching(browser) {
+  for (const enabled of [true, false]) {
+    const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const host = await mockDesktop(page, true);
+    host.inputBatch = enabled;
+    host.unicode = true;
+    host.shortcuts = [{ title: '常用', items: [{ id: 'next_tag', label: '下一区' }] }];
+    await page.goto(origin);
+    await page.fill('#pin', '01234567');
+    await page.tap('#connect');
+    await page.locator('body[data-state=connected] #screen').waitFor();
+    await page.tap('#pointer-mode');
+    const pad = await page.locator('#pad-area').boundingBox();
+    const client = await page.context().newCDPSession(page);
+    const touch = (type, points = []) => client.send('Input.dispatchTouchEvent', {
+      type, touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+    });
+    const px = Math.round(pad.x + 80), py = Math.round(pad.y + pad.height / 2);
+
+    let release;
+    host.holdInput = new Promise(resolve => { release = resolve; });
+    await page.tap('#more-keys');
+    // First event goes in flight immediately (never delayed).
+    await Promise.all([page.waitForRequest('**/input'), page.tap('#basic-keys [data-key="Escape"]')]);
+    // Queue rapid trackpad moves (should coalesce to 1 move), keys, and a text event (must NEVER be inside batch).
+    await touch('touchStart', [[px, py]]);
+    await touch('touchMove', [[px + 20, py]]);
+    await touch('touchMove', [[px + 42, py]]);
+    await touch('touchEnd');
+    await page.tap('#basic-keys [data-key="ArrowLeft"]');
+    await page.tap('#basic-keys [data-key="ArrowRight"]');
+    await page.tap('#basic-keys [data-key="Backspace"]');
+    await page.tap('#keyboard');
+    await page.keyboard.insertText('keep-solo');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Tab');
+
+    const lastExpected = enabled
+      ? r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'batch'
+          && r.request().postDataJSON().events.some(e => e.key === 'Tab')
+      : r => r.url().endsWith('/input') && r.request().postDataJSON().key === 'Tab';
+    const done = page.waitForResponse(lastExpected);
+    release();
+    await done;
+    host.holdInput = null;
+
+    if (enabled) {
+      assert.equal(host.inputs[0].type, 'key');
+      assert.equal(host.inputs[0].key, 'Escape');
+      assert.equal(host.inputs[1].type, 'batch', 'Queued non-text inputs should flush in a single batch');
+      assert.deepEqual(host.inputs[1].events.map(e => e.key || e.type), ['move', 'ArrowLeft', 'ArrowRight', 'Backspace']);
+      assert.deepEqual(host.inputs[2], { type: 'text', text: 'keep-solo' }, 'Text must NEVER be batched');
+      assert.equal(host.inputs[3].type, 'batch');
+      assert.deepEqual(host.inputs[3].events, [{ type: 'key', key: 'Enter' }, { type: 'key', key: 'Tab' }]);
+      assert(JSON.stringify(host.inputs[1]).length <= 1024);
+
+      // JWM shortcut actions must NEVER be batched with pointer/key events (NativeInput::Jwm is top-level).
+      await page.tap('#keyboard');
+      const beforeJwm = host.inputs.length;
+      host.holdInput = new Promise(resolve => { release = resolve; });
+      await Promise.all([page.waitForRequest('**/input'), page.tap('#pad-buttons [data-pointer="tap"]')]);
+      await page.tap('#pad-buttons [data-pointer="right"]');
+      await page.tap('#jwm-toggle');
+      await page.tap('[data-action="next_tag"]');
+      await page.tap('#pad-buttons [data-pointer="tap"]');
+      await page.tap('#pad-buttons [data-pointer="double"]');
+      const jwmDone = page.waitForResponse(r => r.url().endsWith('/input') &&
+        r.request().postDataJSON().type === 'batch' && r.request().postDataJSON().events.some(e => e.type === 'double'));
+      release();
+      await jwmDone;
+      host.holdInput = null;
+      const jwmSeq = host.inputs.slice(beforeJwm);
+      assert.equal(jwmSeq[0].type, 'tap');
+      assert.equal(jwmSeq[1].type, 'right');
+      assert.deepEqual(jwmSeq[2], { type: 'jwm', action: 'next_tag' }, 'JWM shortcut must be sent standalone');
+      assert.equal(jwmSeq[3].type, 'batch');
+      assert.deepEqual(jwmSeq[3].events.map(e => e.type), ['tap', 'double']);
+      await page.tap('#jwm-toggle');
+      await page.tap('#keyboard');
+
+      // Queue 20 keys while in flight: must split cleanly at <= 16 events per batch.
+      const beforeBurst = host.inputs.length;
+      host.holdInput = new Promise(resolve => { release = resolve; });
+      await Promise.all([page.waitForRequest('**/input'), page.keyboard.press('Enter')]);
+      for (let i = 0; i < 20; i++) await page.keyboard.press(i % 2 ? 'ArrowRight' : 'ArrowLeft');
+      const burstDone = page.waitForResponse(r => r.url().endsWith('/input') &&
+        r.request().postDataJSON().type === 'batch' && r.request().postDataJSON().events.length === 4);
+      release();
+      await burstDone;
+      host.holdInput = null;
+      const burst = host.inputs.slice(beforeBurst);
+      assert.equal(burst[0].key, 'Enter');
+      assert.equal(burst[1].type, 'batch');
+      assert.equal(burst[1].events.length, 16);
+      assert.equal(burst[2].type, 'batch');
+      assert.equal(burst[2].events.length, 4);
+    } else {
+      assert(host.inputs.every(item => item.type !== 'batch'), 'Old host without input_batch must never receive batch');
+      assert.deepEqual(host.inputs.map(e => e.key || e.text || e.type), [
+        'Escape', 'move', 'ArrowLeft', 'ArrowRight', 'Backspace', 'keep-solo', 'Enter', 'Tab',
+      ]);
+    }
+    assert.deepEqual(errors, []);
+    await client.detach();
+    await page.close();
+  }
+  console.log('Input batching, move coalescing, text/jwm isolation, 16-event cap and old-host fallback passed');
+}
+
+async function checkTrackpadProAndQuickPaste(browser) {
+  const page = await browser.newPage({
+    isMobile: true, hasTouch: true, locale: 'zh-CN', viewport: { width: 390, height: 844 }, serviceWorkers: 'block',
+  });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  await page.addInitScript(() => {
+    window.proTest = { clipMode: 'ok', clipText: 'quick-paste-hello', vibrates: [], clipReads: 0 };
+    navigator.vibrate = p => { window.proTest.vibrates.push(p); return true; };
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      get() {
+        return {
+          async readText() {
+            window.proTest.clipReads++;
+            if (window.proTest.clipMode === 'denied') throw new DOMException('Denied', 'NotAllowedError');
+            return window.proTest.clipText;
+          },
+          async writeText() {},
+        };
+      },
+    });
+  });
+  const host = await mockDesktop(page, true);
+  host.middleClick = true;
+  host.horizontalScroll = true;
+  host.unicode = true;
+  host.textLimit = 128;
+  host.services = { clipboard: true, files: true };
+  const clipWrites = [];
+  let holdClip;
+  await page.route('**/clipboard', async route => {
+    clipWrites.push(route.request().postDataJSON());
+    if (holdClip) await holdClip;
+    return route.fulfill({ status: 204 });
+  });
+
+  await page.goto(origin);
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, points = []) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+  });
+  const seen = pred => page.waitForResponse(r => r.url().endsWith('/input') && pred(r.request().postDataJSON()));
+
+  // 1. Trackpad double-tap = double click, double-tap-hold = drag, 3-finger tap = middle click.
+  await page.tap('#pointer-mode');
+  const pad = await page.locator('#pad-area').boundingBox();
+  const px = Math.round(pad.x + pad.width / 2), py = Math.round(pad.y + pad.height / 2);
+  // Single tap emits tap immediately; second tap within 320ms emits double.
+  await Promise.all([seen(a => a.type === 'tap'), page.touchscreen.tap(px, py)]);
+  await page.clock.runFor(80);
+  await Promise.all([seen(a => a.type === 'double'), page.touchscreen.tap(px, py)]);
+  assert.equal(await page.getAttribute('#touch-mark', 'data-kind'), 'double');
+
+  // Double-tap-hold drag: tap -> 80ms -> touchStart + touchMove + touchEnd => down, move, up!
+  await page.clock.runFor(400);
+  const dragStart = host.inputs.length;
+  await Promise.all([seen(a => a.type === 'tap'), page.touchscreen.tap(px, py)]);
+  await page.clock.runFor(80);
+  await touch('touchStart', [[px, py]]);
+  await Promise.all([seen(a => a.type === 'move'), touch('touchMove', [[px + 28, py + 12]])]);
+  await Promise.all([seen(a => a.type === 'up'), touch('touchEnd')]);
+  assert.deepEqual(host.inputs.slice(dragStart).map(a => a.type), ['tap', 'down', 'move', 'up']);
+
+  // 3-finger tap = middle click (with haptic + touch-mark data-kind="middle").
+  const vibBefore = await page.evaluate(() => proTest.vibrates.length);
+  await touch('touchStart', [[px - 45, py], [px, py], [px + 45, py]]);
+  await page.clock.runFor(35);
+  await Promise.all([seen(a => a.type === 'middle'), touch('touchEnd')]);
+  assert.equal(await page.getAttribute('#touch-mark', 'data-kind'), 'middle');
+  assert((await page.evaluate(() => proTest.vibrates.length)) > vibBefore);
+
+  // Middle-click button in #pad-buttons + zero-overflow >= 44px layout across 280px..1366px!
+  assert.equal(await page.isVisible('#pad-buttons [data-pointer="middle"]'), true);
+  await Promise.all([seen(a => a.type === 'middle'), page.tap('#pad-buttons [data-pointer="middle"]')]);
+  for (const [width, height] of [[280, 620], [320, 568], [390, 844], [568, 320], [720, 340], [844, 390], [1024, 1366]]) {
+    await page.setViewportSize({ width, height });
+    await checkLayout(page);
+    await page.tap('#more-keys');
+    await checkLayout(page);
+    await page.tap('#more-keys');
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  // 2. Scroll direction (natural vs traditional) & trackpad speed (fine vs fast) + unavailable localStorage safety.
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => { throw new Error('storage blocked'); };
+  });
+  await page.tap('#details');
+  assert.equal(await page.isChecked('#natural-scroll'), true);
+  assert.equal(await page.getAttribute('#pad-speed [data-speed="normal"]', 'aria-pressed'), 'true');
+  // Toggle to traditional scroll & fine speed.
+  await page.tap('label[for="natural-scroll"]');
+  assert.equal(await page.isChecked('#natural-scroll'), false);
+  await page.tap('#pad-speed [data-speed="fine"]');
+  assert.equal(await page.getAttribute('#pad-speed [data-speed="fine"]', 'aria-pressed'), 'true');
+  await page.tap('#close-info');
+
+  // Measure fine movement delta on 24px swipe.
+  await touch('touchStart', [[px, py]]);
+  const fineMove = (await Promise.all([seen(a => a.type === 'move'), touch('touchMove', [[px + 24, py]])]))[0].request().postDataJSON();
+  await touch('touchEnd');
+  const fineStartX = fineMove.x;
+  await page.tap('#details');
+  await page.tap('#pad-speed [data-speed="fast"]');
+  await page.tap('#close-info');
+  await touch('touchStart', [[px, py]]);
+  const fastMove = (await Promise.all([seen(a => a.type === 'move'), touch('touchMove', [[px - 24, py]])]))[0].request().postDataJSON();
+  await touch('touchEnd');
+  // Reset back to normal speed & verify fast moved > 2x fine for the same 24px stroke.
+  const fineDelta = Math.abs(fineMove.x - host.inputs[host.inputs.length - 3].x);
+  const fastDelta = Math.abs(fastMove.x - fineStartX);
+  assert(fastDelta > fineDelta * 2, `Expected fast (${fastDelta}) > 2 * fine (${fineDelta})`);
+
+  // Verify traditional scroll inverts dy sign (swiping up sends dy < 0 instead of dy > 0).
+  await page.tap('#pointer-mode');
+  const pic = await page.locator('#picture').boundingBox();
+  const cx = Math.round(pic.x + pic.width / 2), cy = Math.round(pic.y + pic.height / 2);
+  await touch('touchStart', [[cx, cy + 30]]);
+  await touch('touchMove', [[cx, cy - 30]]);
+  const revScroll = (await Promise.all([seen(a => a.type === 'scroll'), touch('touchEnd')]))[0].request().postDataJSON();
+  assert(revScroll.dy < 0, 'Traditional scroll should invert swipe-up to negative dy');
+
+  // 3. 1-Tap Quick Paste (granted readText -> /clipboard write + Ctrl+V, line editor insert, and denied fallback).
+  await page.tap('#more-keys');
+  await page.tap('#typing-edit [data-bank="edit"]');
+  await page.locator('#quick-paste').waitFor();
+  for (const [width, height] of [[280, 568], [320, 568], [390, 844], [568, 320], [844, 390]]) {
+    await page.setViewportSize({ width, height });
+    await checkLayout(page);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  const pastedKey = seen(a => a.type === 'key' && a.key === 'Ctrl+V');
+  await page.tap('#quick-paste');
+  await pastedKey;
+  assert.deepEqual(clipWrites, [{ op: 'write', text: 'quick-paste-hello' }]);
+  assert.match(await page.innerText('#notice'), /已粘贴到电脑/);
+
+  // Line editor #line-paste inserts directly into draft.
+  await page.tap('#more-keys');
+  await page.tap('#edit-line');
+  assert.equal(await page.isVisible('#line-paste'), true);
+  for (const [width, height] of [[280, 568], [390, 844], [480, 142]]) {
+    await page.setViewportSize({ width, height });
+    await checkLayout(page);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.tap('#line-paste');
+  assert.equal(await page.inputValue('#typing'), 'quick-paste-hello');
+  await page.tap('#cancel-line');
+  await page.tap('#keyboard');
+
+  // Denied readText falls back cleanly by opening #session-info Transfer tab without sending /clipboard or Ctrl+V.
+  await page.evaluate(() => { window.proTest.clipMode = 'denied'; });
+  const inputsBeforeDenied = host.inputs.length;
+  await page.tap('#more-keys');
+  await page.tap('#typing-edit [data-bank="edit"]');
+  await page.tap('#quick-paste');
+  await page.locator('#session-info[open] #transfer-panel:not([hidden])').waitFor();
+  assert.equal(await page.getAttribute('#transfer-tab', 'aria-pressed'), 'true');
+  assert.match(await page.innerText('#transfer-message'), /剪贴板/);
+  assert.equal(clipWrites.length, 1);
+  assert.equal(host.inputs.length, inputsBeforeDenied);
+  await page.tap('#close-info');
+
+  // Pause cancels in-flight quick paste cleanly so no late Ctrl+V leaks.
+  await page.evaluate(() => { window.proTest.clipMode = 'ok'; });
+  let releaseClip;
+  holdClip = new Promise(resolve => { releaseClip = resolve; });
+  await page.tap('#quick-paste');
+  await page.waitForFunction(() => proTest.clipReads >= 4);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  releaseClip();
+  holdClip = null;
+  await page.clock.runFor(50);
+  assert.equal(host.inputs.length, inputsBeforeDenied, 'Cancelled quick paste must not send Ctrl+V after pause');
+  assert.deepEqual(errors, []);
+  await client.detach();
+  await page.close();
+  console.log('Trackpad double-tap/drag/3-finger-middle, scroll dir, pad speed, storage safety and 1-tap quick paste passed');
+}
+
 (async () => {
   const onWebKit = process.argv.includes('--webkit');
   const browser = onWebKit ? await webkit.launch() : await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
@@ -3274,6 +3836,9 @@ async function checkMobileUxUpgrades(browser) {
     await checkDisplays(browser);
     await checkNativeKeys(browser);
     await checkMobileUxUpgrades(browser);
+    await checkMonitorVideoAndDirectZoom(browser);
+    await checkInputBatching(browser);
+    await checkTrackpadProAndQuickPaste(browser);
   } finally {
     await browser.close();
   }

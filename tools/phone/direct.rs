@@ -4,7 +4,7 @@
 use super::{
     http::MAX_BODY,
     media::{Subscription, Video, segments},
-    session::Reply,
+    session::{FeedbackRegistry, Reply, StreamOptions},
     transport::Action,
 };
 use jwm::remote::{RemoteResult, lan::Network};
@@ -49,8 +49,21 @@ impl Offer {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct VideoControl {
+    pub(super) paused: bool,
+    #[serde(default)]
+    pub(super) monitor: Option<usize>,
+    #[serde(default)]
+    pub(super) rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub(super) save_data: bool,
+}
+
 pub(super) enum Operation {
-    Start,
+    Start(StreamOptions),
+    Video(VideoControl),
     Input(Vec<u8>),
     Feedback(Vec<u8>),
 }
@@ -80,7 +93,9 @@ impl Message {
         Ok((
             id,
             match (last, op.as_str()) {
-                (0, "start") if data == b"null" => Operation::Start,
+                (0, "start") if data == b"null" => Operation::Start(StreamOptions::default()),
+                (0, "start") => Operation::Start(serde_json::from_slice(&data)?),
+                (1.., "video") => Operation::Video(serde_json::from_slice(&data)?),
                 (1.., "input") => Operation::Input(data),
                 (1.., "feedback") => Operation::Feedback(data),
                 _ => return Err("Unsupported control message".into()),
@@ -123,6 +138,7 @@ impl Path {
     pub(super) fn run(
         mut self,
         sub: Arc<Subscription>,
+        feedback: Option<&FeedbackRegistry>,
         stop: &AtomicBool,
         mut dispatch: impl FnMut(Action) -> RemoteResult<Reply>,
     ) -> RemoteResult<()> {
@@ -133,7 +149,7 @@ impl Path {
         let mut video = Video::new(sub.clone());
         let mut bytes = [0; 4096];
         let mut check_network = Instant::now() + Duration::from_secs(2);
-        while self.rtc.is_alive() && !stop.load(Ordering::Acquire) {
+        while self.rtc.is_alive() && !stop.load(Ordering::Acquire) && !sub.is_revoked() {
             let now = Instant::now();
             if last == 0 && now >= deadline {
                 break;
@@ -170,12 +186,40 @@ impl Path {
                                 break;
                             }
                             let (id, op) = Message::parse(&message.data, last)?;
-                            let Reply::Status(code) = dispatch(Action::Channel(sub.clone(), op))?
-                            else {
-                                break;
+                            let resume_now = matches!(
+                                &op,
+                                Operation::Start(_)
+                                    | Operation::Video(VideoControl { paused: false, .. })
+                            );
+                            let code = match op {
+                                Operation::Feedback(ref data) => {
+                                    if let Some(code) =
+                                        feedback.and_then(|reg| reg.handle_direct(&sub, data))
+                                    {
+                                        code
+                                    } else {
+                                        let Reply::Status(code) =
+                                            dispatch(Action::Channel(sub.clone(), op))?
+                                        else {
+                                            break;
+                                        };
+                                        code
+                                    }
+                                }
+                                op => {
+                                    let Reply::Status(code) =
+                                        dispatch(Action::Channel(sub.clone(), op))?
+                                    else {
+                                        break;
+                                    };
+                                    code
+                                }
                             };
                             if last == 0 && code != 204 {
                                 break;
+                            }
+                            if resume_now && code == 204 {
+                                video.next = Instant::now();
                             }
                             let reply =
                                 serde_json::to_vec(&serde_json::json!({"id": id, "code": code}))?;
@@ -198,22 +242,27 @@ impl Path {
                 if video.finished {
                     break;
                 }
-                if let Some(record) =
-                    video.poll(|sub, revision| dispatch(Action::Capture(sub.clone(), revision)))?
-                {
-                    let Some(mut out) = self.rtc.channel(channel.ok_or("Missing channel")?) else {
-                        break;
-                    };
-                    // A partial coded picture cannot be silently discarded.
-                    // On backpressure discard this path and start a fresh IDR via HTTPS.
-                    for block in segments(&record).flat_map(|part| part.chunks(BLOCK)) {
-                        if !out.write(true, block)? {
-                            return Err("Direct video is backlogged".into());
+                if sub.is_paused() {
+                    now + Duration::from_millis(100)
+                } else {
+                    if let Some(record) = video
+                        .poll(|sub, revision| dispatch(Action::Capture(sub.clone(), revision)))?
+                    {
+                        let Some(mut out) = self.rtc.channel(channel.ok_or("Missing channel")?)
+                        else {
+                            break;
+                        };
+                        // A partial coded picture cannot be silently discarded.
+                        // On backpressure discard this path and start a fresh IDR via HTTPS.
+                        for block in segments(&record).flat_map(|part| part.chunks(BLOCK)) {
+                            if !out.write(true, block)? {
+                                return Err("Direct video is backlogged".into());
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    video.next
                 }
-                video.next
             } else {
                 deadline.min(now + Duration::from_millis(100))
             };
@@ -254,6 +303,7 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn only_ordered_control_after_explicit_start() {
         assert!(Message::parse(br#"{"id":1,"op":"start"}"#, 0).is_ok());
@@ -263,5 +313,67 @@ mod tests {
         assert!(Message::parse(input, 2).is_err());
         assert!(Message::parse(br#"{"id":2,"op":"files"}"#, 1).is_err());
         assert!(Message::parse(br#"{"id":2,"op":"input","token":"x"}"#, 1).is_err());
+    }
+
+    #[test]
+    fn start_and_video_control_accept_bounded_options_and_reject_unknown_fields() {
+        let (id, op) = Message::parse(
+            br#"{"id":1,"op":"start","data":{"monitor":1,"rtt_ms":180,"save_data":true}}"#,
+            0,
+        )
+        .unwrap();
+        assert_eq!(id, 1);
+        let Operation::Start(opts) = op else {
+            panic!("expected Start");
+        };
+        assert_eq!(
+            (opts.monitor, opts.rtt_ms, opts.save_data),
+            (Some(1), Some(180), true)
+        );
+
+        assert!(
+            Message::parse(
+                br#"{"id":1,"op":"start","data":{"monitor":0,"extra":1}}"#,
+                0
+            )
+            .is_err()
+        );
+
+        // `video` pause/resume requires an already started channel.
+        assert!(Message::parse(br#"{"id":1,"op":"video","data":{"paused":true}}"#, 0).is_err());
+
+        let (_, op) =
+            Message::parse(br#"{"id":2,"op":"video","data":{"paused":true}}"#, 1).unwrap();
+        assert!(matches!(
+            op,
+            Operation::Video(VideoControl {
+                paused: true,
+                monitor: None,
+                ..
+            })
+        ));
+
+        let (_, op) = Message::parse(
+            br#"{"id":3,"op":"video","data":{"paused":false,"monitor":0,"rtt_ms":90}}"#,
+            2,
+        )
+        .unwrap();
+        assert!(matches!(
+            op,
+            Operation::Video(VideoControl {
+                paused: false,
+                monitor: Some(0),
+                rtt_ms: Some(90),
+                save_data: false,
+            })
+        ));
+
+        assert!(
+            Message::parse(
+                br#"{"id":4,"op":"video","data":{"paused":false,"unknown":true}}"#,
+                3
+            )
+            .is_err()
+        );
     }
 }

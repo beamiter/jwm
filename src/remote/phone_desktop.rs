@@ -27,7 +27,7 @@ mod clipboard;
 mod unicode;
 mod video;
 pub use clipboard::PhoneClipboard;
-pub use video::{PhoneVideo, VideoPreset};
+pub use video::{PhoneVideo, VideoCrop, VideoPreset};
 
 const MAX_WIDTH: u16 = 1280;
 const MAX_HEIGHT: u16 = 960;
@@ -106,10 +106,12 @@ pub struct PhoneFrames {
 
 /// Limit in Unicode scalar values. Even four-byte characters fit the HTTP body.
 pub const MAX_PHONE_TEXT_CHARS: usize = 128;
+/// Bounded maximum events per batched `/input` request.
+pub const MAX_PHONE_BATCH_EVENTS: usize = 16;
 
-/// Optional local crops of a whole-desktop JPEG. This is output only.
-/// The browser can never select an X11 source or replace the input area.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+/// Optional local crops of a whole-desktop JPEG or H.264 stream. This is output
+/// only. The browser can never select an X11 source or replace the input area.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PhoneLayout {
     schema_version: u8,
     width: u16,
@@ -149,9 +151,36 @@ impl PhoneLayout {
             monitors,
         })
     }
+
+    /// Resolve a 0-based monitor index into an output-only `VideoCrop` strictly
+    /// within the layout dimensions. Returns `None` if out of bounds.
+    pub fn monitor_crop(&self, index: usize) -> Option<VideoCrop> {
+        let monitor = self.monitors.get(index)?;
+        let x = u16::try_from(monitor.origin.0).ok()?;
+        let y = u16::try_from(monitor.origin.1).ok()?;
+        let width = monitor.size.0;
+        let height = monitor.size.1;
+        if width < 2 || height < 2 || self.width < 2 || self.height < 2 {
+            return None;
+        }
+        if u32::from(x) + u32::from(width) > u32::from(self.width)
+            || u32::from(y) + u32::from(height) > u32::from(self.height)
+        {
+            return None;
+        }
+        Some(VideoCrop {
+            layout_width: self.width,
+            layout_height: self.height,
+            x,
+            y,
+            width,
+            height,
+        })
+    }
 }
 
-/// A single gesture, keystroke or short run of text. Only a drag can span requests.
+/// A single gesture, keystroke, short run of text, or bounded non-text batch.
+/// Only a drag can span requests.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum PhoneInput {
@@ -164,6 +193,10 @@ pub enum PhoneInput {
         y: f64,
     },
     Right {
+        x: f64,
+        y: f64,
+    },
+    Middle {
         x: f64,
         y: f64,
     },
@@ -194,6 +227,23 @@ pub enum PhoneInput {
         text: String,
     },
     Release {},
+    Batch {
+        events: Vec<PhoneInput>,
+    },
+}
+
+impl PhoneInput {
+    /// Enforce closed-grammar batch constraints fail-closed: 1..=16 items,
+    /// no nested batches, and no text commits inside a batch.
+    pub fn validate_batch(&self) -> bool {
+        let Self::Batch { events } = self else {
+            return true;
+        };
+        (1..=MAX_PHONE_BATCH_EVENTS).contains(&events.len())
+            && events
+                .iter()
+                .all(|item| !matches!(item, Self::Batch { .. } | Self::Text { .. }))
+    }
 }
 
 /// Owned by the foreground sharing session. View-only sessions never open
@@ -202,6 +252,9 @@ pub struct PhoneDesktop {
     capture: HostCapture,
     control: Option<PhoneControl>,
     source: Option<(u16, u16)>,
+    last_geometry_epoch: Option<u64>,
+    source_generation: u64,
+    captured_detail: bool,
     previous: Option<CapturedFrame>,
     views: PhoneViews,
     jpeg_dirty: bool,
@@ -315,6 +368,9 @@ impl PhoneDesktop {
             capture,
             control,
             source: None,
+            last_geometry_epoch: None,
+            source_generation: 0,
+            captured_detail: false,
             previous: None,
             views: PhoneViews::Overview { save_data: false },
             jpeg_dirty: false,
@@ -322,6 +378,17 @@ impl PhoneDesktop {
             video: None,
             scaler: CpuScaler::default(),
         }
+    }
+
+    /// Monotonically incremented whenever the captured desktop dimensions or
+    /// geometry epoch change after initial capture.
+    pub fn source_generation(&self) -> u64 {
+        self.source_generation
+    }
+
+    /// Whether the latest cached RGB snapshot was captured at Detail bounds.
+    pub fn captured_detail(&self) -> bool {
+        self.captured_detail
     }
 
     /// Keep local revocation responsive while a QR code is displayed and no
@@ -400,26 +467,48 @@ impl PhoneDesktop {
         } else {
             (MAX_WIDTH, MAX_HEIGHT)
         };
-        self.capture.set_encoded_bounds(bounds.0, bounds.1);
+        let bounds_changed = self.capture.set_encoded_bounds(bounds.0, bounds.1);
+        if bounds_changed && self.last_geometry_epoch.is_some() {
+            // WaylandDesktop::set_encoded_bounds bumps geometry_epoch to
+            // recycle its buffer pool. Absorb that bounds-only bump so zooming
+            // Overview <-> Detail is not mistaken for a desktop resize/re-layout.
+            self.last_geometry_epoch = Some(self.capture.geometry_epoch());
+        }
         let CaptureOutcome::Frame(frame) = self.capture.frame()? else {
+            if !bounds_changed && (self.previous.is_some() || self.video.is_some()) {
+                self.captured_detail = views.has_detail();
+            }
             return Ok(None);
         };
         let size = (frame.source_width, frame.source_height);
-        // Never reinterpret in-flight gestures on a replacement desktop.
-        if self.source.is_some_and(|previous| previous != size) {
+        let epoch = frame.geometry_epoch;
+        if transition_source_geometry(
+            &mut self.source,
+            &mut self.last_geometry_epoch,
+            &mut self.source_generation,
+            size,
+            epoch,
+        ) {
+            // Release held buttons and clear cached baselines so in-flight
+            // gestures or stale frames never cross a desktop resize/re-layout.
             self.release()?;
-            return Err("desktop size changed, restart phone sharing".into());
+            if let Some(old) = self.previous.take() {
+                self.capture.image_recycler().recycle_image(old.image);
+            }
+            self.video = None;
+            self.jpeg_dirty = true;
+            self.captured_detail = false;
         }
-        self.source = Some(size);
+        self.captured_detail = views.has_detail();
         Ok(Some(frame))
     }
 
-    /// Hand off a bounded RGB snapshot to the client's encoder thread. Never
-    /// leave an X11 handle or capture allocation owned by a slow connection.
-    pub fn video_frame(
+    /// Capture (if `sample` is true) and return the latest immutable RGB
+    /// snapshot and revision so JPEG or H.264 compression runs off the session
+    /// owner thread without stalling input, lock checks, or feedback.
+    pub fn snapshot(
         &mut self,
         views: PhoneViews,
-        since: u64,
         sample: bool,
     ) -> RemoteResult<Option<(u64, Arc<image::RgbImage>)>> {
         if sample && let Some(frame) = self.capture(views)? {
@@ -434,15 +523,24 @@ impl PhoneDesktop {
                 self.revision += 1;
             }
         }
-        if since == self.revision {
-            return Ok(None);
-        }
         if self.video.is_none()
             && let Some(previous) = &self.previous
         {
             self.video = Some(Arc::new(previous.image.clone()));
         }
         Ok(self.video.clone().map(|frame| (self.revision, frame)))
+    }
+
+    /// Hand off a bounded RGB snapshot to the client's encoder thread. Never
+    /// leave an X11 handle or capture allocation owned by a slow connection.
+    pub fn video_frame(
+        &mut self,
+        views: PhoneViews,
+        since: u64,
+        sample: bool,
+    ) -> RemoteResult<Option<(u64, Arc<image::RgbImage>)>> {
+        let latest = self.snapshot(views, sample)?;
+        Ok(latest.filter(|(rev, _)| *rev != since))
     }
 
     /// Changing bounds invalidates the XDamage gate even on a still desktop.
@@ -484,6 +582,10 @@ impl PhoneDesktop {
     /// Recheck the session before continuing a multi-batch text operation.
     pub fn input(&mut self, input: PhoneInput, recheck: impl FnMut() -> bool) -> RemoteResult<()> {
         let control = self.control.as_mut().ok_or("phone sharing is view-only")?;
+        if !input.validate_batch() {
+            self.release()?;
+            return Err("invalid phone input batch".into());
+        }
         if matches!(input, PhoneInput::Release {}) {
             return self.release();
         }
@@ -542,6 +644,23 @@ impl PhoneDesktop {
     }
 }
 
+fn transition_source_geometry(
+    source: &mut Option<(u16, u16)>,
+    last_epoch: &mut Option<u64>,
+    generation: &mut u64,
+    size: (u16, u16),
+    epoch: u64,
+) -> bool {
+    let changed =
+        source.is_some_and(|prev| prev != size) || last_epoch.is_some_and(|prev| prev != epoch);
+    if changed {
+        *generation = generation.wrapping_add(1);
+    }
+    *source = Some(size);
+    *last_epoch = Some(epoch);
+    changed
+}
+
 #[cfg(feature = "remote-wayland")]
 fn send_wayland(
     capture: &mut HostCapture,
@@ -557,6 +676,22 @@ fn send_wayland(
     if area.size != Some(size) {
         return Err("Wayland desktop size changed".into());
     }
+    let resolve_wayland_key =
+        |c: &mut super::wayland_desktop::Desktop, key: &str| -> RemoteResult<Vec<InputEvent>> {
+            let (map, caps) = c.keyboard()?;
+            if let Some(shortcut) = shortcut(key) {
+                shortcut_events(shortcut, 8, 4, &map.symbols, &map.modifiers)
+            } else {
+                key_events(
+                    keysym(key).ok_or("unsupported phone key")?,
+                    8,
+                    4,
+                    &map.symbols,
+                    caps,
+                )
+            }
+            .ok_or_else(|| "key unavailable in the host keyboard map".into())
+        };
     let events = match input {
         PhoneInput::Text { text } if !text.is_ascii() => {
             if !recheck() {
@@ -564,24 +699,15 @@ fn send_wayland(
             }
             return c.commit_text(&text);
         }
-        PhoneInput::Key { key } => {
-            let (map, caps) = c.keyboard()?;
-            if let Some(shortcut) = shortcut(&key) {
-                shortcut_events(shortcut, 8, 4, &map.symbols, &map.modifiers)
-            } else {
-                key_events(
-                    keysym(&key).ok_or("unsupported phone key")?,
-                    8,
-                    4,
-                    &map.symbols,
-                    caps,
-                )
-            }
-            .ok_or("key unavailable in the host keyboard map")?
-        }
+        PhoneInput::Key { key } => resolve_wayland_key(c, &key)?,
         PhoneInput::Text { text } => {
             let (map, caps) = c.keyboard()?;
             text_events(&text, 8, 4, &map.symbols, caps).ok_or("unsupported phone text")?
+        }
+        PhoneInput::Batch { events } => {
+            expand_batch_events(events, size, injector.has_pressed(), |key| {
+                resolve_wayland_key(c, key)
+            })?
         }
         other => pointer_events(other, size)?,
     };
@@ -599,6 +725,28 @@ fn update_video_snapshot(slot: &mut Option<Arc<image::RgbImage>>, image: &image:
         previous.clone_from(image);
     } else {
         *slot = Some(Arc::new(image.clone()));
+    }
+}
+
+/// Encode a single rendition from an immutable RGB snapshot. Safe to run on a
+/// worker thread off the session owner thread.
+pub fn encode_phone_jpeg(image: &image::RgbImage, profile: PhoneQuality) -> RemoteResult<Vec<u8>> {
+    if profile == PhoneQuality::Detail {
+        return encode_jpeg(image, PhoneQuality::Detail);
+    }
+    let (w, h) = scaled_dimensions(
+        image.width() as u16,
+        image.height() as u16,
+        MAX_WIDTH,
+        MAX_HEIGHT,
+    );
+    let (w, h) = (u32::from(w), u32::from(h));
+    if (w, h) == image.dimensions() {
+        encode_jpeg(image, profile)
+    } else {
+        let mut scaler = CpuScaler::default();
+        let small = scaler.scale_into(image, w, h, vec![0; (w * h * 3) as usize]);
+        encode_jpeg(&small, profile)
     }
 }
 
@@ -696,7 +844,10 @@ impl Control {
             self.keymap.invalidate();
         }
         let events = match input {
-            PhoneInput::Key { key } => self.keystroke(&key)?,
+            PhoneInput::Key { key } => {
+                let caps = self.check_modifiers()?;
+                self.keystroke_with_caps(&key, caps)?
+            }
             PhoneInput::Text { text } if !text.is_ascii() => {
                 // Temporary Unicode slots emit MappingNotify; drop the cache
                 // so the next keystroke re-reads the settled server mapping.
@@ -710,6 +861,20 @@ impl Control {
                 let (min, map) = self.cached_keyboard_mapping()?;
                 text_events(&text, *min, map.keysyms_per_keycode, &map.keysyms, caps)
                     .ok_or("unsupported phone text")?
+            }
+            PhoneInput::Batch { events } => {
+                let caps = if events
+                    .iter()
+                    .any(|item| matches!(item, PhoneInput::Key { .. }))
+                {
+                    Some(self.check_modifiers()?)
+                } else {
+                    None
+                };
+                let initially_dragging = self.injector.has_pressed();
+                expand_batch_events(events, size, initially_dragging, |key| {
+                    self.keystroke_with_caps(key, caps.unwrap_or(false))
+                })?
             }
             other => pointer_events(other, size)?,
         };
@@ -736,7 +901,7 @@ impl Control {
             height: geometry.height,
         });
         if (current.x, current.y) != area.origin || (current.width, current.height) != size {
-            return Err("shared display changed, restart phone sharing".into());
+            return Err("shared display changed, refresh desktop frame".into());
         }
         Ok(())
     }
@@ -778,9 +943,8 @@ impl Control {
         Ok(held.contains(KeyButMask::LOCK))
     }
 
-    fn keystroke(&mut self, key: &str) -> RemoteResult<Vec<InputEvent>> {
+    fn keystroke_with_caps(&mut self, key: &str, caps: bool) -> RemoteResult<Vec<InputEvent>> {
         let shortcut = shortcut(key);
-        let caps = self.check_modifiers()?;
         let metadata = &self.metadata;
         self.keymap.keyboard_or_try_init(|| {
             let setup = metadata.setup();
@@ -817,6 +981,59 @@ impl Control {
     }
 }
 
+/// Expand and fully validate a bounded non-text batch before injecting any item.
+/// Never leaves a drag held across a non-drag event or repeated Down inside or
+/// across requests.
+fn expand_batch_events<F>(
+    events: Vec<PhoneInput>,
+    size: (u16, u16),
+    initially_dragging: bool,
+    mut resolve_key: F,
+) -> RemoteResult<Vec<InputEvent>>
+where
+    F: FnMut(&str) -> RemoteResult<Vec<InputEvent>>,
+{
+    if !(1..=MAX_PHONE_BATCH_EVENTS).contains(&events.len()) {
+        return Err("invalid phone input batch".into());
+    }
+    let mut out = Vec::with_capacity(events.len() * 4);
+    let mut dragging = initially_dragging;
+    for item in events {
+        match item {
+            PhoneInput::Batch { .. } | PhoneInput::Text { .. } => {
+                return Err("invalid phone input batch".into());
+            }
+            PhoneInput::Release {} => {
+                out.push(InputEvent::ReleaseAll);
+                dragging = false;
+            }
+            PhoneInput::Key { key } => {
+                if dragging {
+                    out.push(InputEvent::ReleaseAll);
+                    dragging = false;
+                }
+                out.extend(resolve_key(&key)?);
+            }
+            other => {
+                let is_down = matches!(other, PhoneInput::Down { .. });
+                let is_move = matches!(other, PhoneInput::Move { .. });
+                let is_up = matches!(other, PhoneInput::Up { .. });
+                if dragging && !is_move && !is_up {
+                    out.push(InputEvent::ReleaseAll);
+                    dragging = false;
+                }
+                out.extend(pointer_events(other, size)?);
+                if is_down {
+                    dragging = true;
+                } else if is_up {
+                    dragging = false;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 // Resolve the complete run against one map before sending any events. Each
 // character needs at most four events, including a balanced Shift chord.
 fn text_events(
@@ -851,6 +1068,7 @@ fn pointer_events(input: PhoneInput, (width, height): (u16, u16)) -> RemoteResul
         Tap { x, y }
         | Double { x, y }
         | Right { x, y }
+        | Middle { x, y }
         | Down { x, y }
         | Up { x, y }
         | Move { x, y }
@@ -869,6 +1087,7 @@ fn pointer_events(input: PhoneInput, (width, height): (u16, u16)) -> RemoteResul
             events.extend(click(1));
             events.extend(click(1));
         }
+        Middle { .. } => events.extend(click(2)),
         Right { .. } => events.extend(click(3)),
         Down { .. } => events.push(InputEvent::Button {
             button: 1,
@@ -1792,5 +2011,339 @@ mod tests {
             assert_eq!(events(sym, true), events(sym, false));
         }
         assert!(key_events(KEY_a, 24, 2, &[KEY_a, KEY_A], true).is_none());
+    }
+
+    #[test]
+    fn middle_click_emits_balanced_button_two_press_and_release() {
+        let input: PhoneInput =
+            serde_json::from_str(r#"{"type":"middle","x":0.5,"y":0.25}"#).unwrap();
+        assert_eq!(
+            pointer_events(input, (1000, 400)).unwrap(),
+            [
+                Pointer { x: 500, y: 100 },
+                Button {
+                    button: 2,
+                    pressed: true
+                },
+                Button {
+                    button: 2,
+                    pressed: false
+                },
+            ]
+        );
+        assert!(
+            serde_json::from_str::<PhoneInput>(r#"{"type":"middle","x":0.5,"y":0.5,"button":2}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_input_validates_bounds_rejects_nested_or_text_and_unwinds_drag() {
+        let empty: PhoneInput = serde_json::from_str(r#"{"type":"batch","events":[]}"#).unwrap();
+        assert!(!empty.validate_batch());
+
+        let nested: PhoneInput = serde_json::from_str(
+            r#"{"type":"batch","events":[{"type":"batch","events":[{"type":"release"}]}]}"#,
+        )
+        .unwrap();
+        assert!(!nested.validate_batch());
+
+        let with_text: PhoneInput =
+            serde_json::from_str(r#"{"type":"batch","events":[{"type":"text","text":"hi"}]}"#)
+                .unwrap();
+        assert!(!with_text.validate_batch());
+
+        let too_many = PhoneInput::Batch {
+            events: (0..=MAX_PHONE_BATCH_EVENTS)
+                .map(|_| PhoneInput::Release {})
+                .collect(),
+        };
+        assert!(!too_many.validate_batch());
+        assert!(
+            expand_batch_events(
+                (0..=MAX_PHONE_BATCH_EVENTS)
+                    .map(|_| PhoneInput::Release {})
+                    .collect(),
+                (100, 100),
+                false,
+                |_| Ok(vec![]),
+            )
+            .is_err()
+        );
+
+        // Atomic validation: an invalid item at the end rejects the entire batch.
+        assert!(
+            expand_batch_events(
+                vec![
+                    PhoneInput::Move { x: 0.1, y: 0.1 },
+                    PhoneInput::Tap { x: 2.0, y: 0.1 },
+                ],
+                (100, 100),
+                false,
+                |_| Ok(vec![]),
+            )
+            .is_err()
+        );
+
+        // Valid mixed batch: Down -> Move -> Key unwinds drag before Key, then Middle.
+        let batch = vec![
+            PhoneInput::Down { x: 0.0, y: 0.0 },
+            PhoneInput::Move { x: 0.5, y: 0.5 },
+            PhoneInput::Key {
+                key: "Enter".into(),
+            },
+            PhoneInput::Middle { x: 1.0, y: 1.0 },
+        ];
+        let expanded = expand_batch_events(batch, (101, 101), false, |key| {
+            assert_eq!(key, "Enter");
+            Ok(vec![
+                Key {
+                    keycode: 36,
+                    pressed: true,
+                },
+                Key {
+                    keycode: 36,
+                    pressed: false,
+                },
+            ])
+        })
+        .unwrap();
+        assert_eq!(
+            expanded,
+            [
+                Pointer { x: 0, y: 0 },
+                Button {
+                    button: 1,
+                    pressed: true
+                },
+                Pointer { x: 50, y: 50 },
+                ReleaseAll,
+                Key {
+                    keycode: 36,
+                    pressed: true
+                },
+                Key {
+                    keycode: 36,
+                    pressed: false
+                },
+                Pointer { x: 100, y: 100 },
+                Button {
+                    button: 2,
+                    pressed: true
+                },
+                Button {
+                    button: 2,
+                    pressed: false
+                },
+            ]
+        );
+
+        // Cross-request active drag (`initially_dragging = true`): [Move, Key]
+        // and [Move, Middle] must emit ReleaseAll before Key/Middle so button 1
+        // is never left stuck held across requests.
+        let cross_key = expand_batch_events(
+            vec![
+                PhoneInput::Move { x: 0.5, y: 0.5 },
+                PhoneInput::Key {
+                    key: "Enter".into(),
+                },
+            ],
+            (101, 101),
+            true,
+            |_| {
+                Ok(vec![
+                    Key {
+                        keycode: 36,
+                        pressed: true,
+                    },
+                    Key {
+                        keycode: 36,
+                        pressed: false,
+                    },
+                ])
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cross_key,
+            [
+                Pointer { x: 50, y: 50 },
+                ReleaseAll,
+                Key {
+                    keycode: 36,
+                    pressed: true
+                },
+                Key {
+                    keycode: 36,
+                    pressed: false
+                },
+            ]
+        );
+
+        let cross_middle = expand_batch_events(
+            vec![
+                PhoneInput::Move { x: 0.5, y: 0.5 },
+                PhoneInput::Middle { x: 1.0, y: 1.0 },
+            ],
+            (101, 101),
+            true,
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert_eq!(
+            cross_middle,
+            [
+                Pointer { x: 50, y: 50 },
+                ReleaseAll,
+                Pointer { x: 100, y: 100 },
+                Button {
+                    button: 2,
+                    pressed: true
+                },
+                Button {
+                    button: 2,
+                    pressed: false
+                },
+            ]
+        );
+
+        // Repeated Down inside a batch releases the previous drag before pressing again.
+        let double_down = expand_batch_events(
+            vec![
+                PhoneInput::Down { x: 0.0, y: 0.0 },
+                PhoneInput::Move { x: 0.5, y: 0.5 },
+                PhoneInput::Down { x: 1.0, y: 1.0 },
+            ],
+            (101, 101),
+            false,
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert_eq!(
+            double_down,
+            [
+                Pointer { x: 0, y: 0 },
+                Button {
+                    button: 1,
+                    pressed: true
+                },
+                Pointer { x: 50, y: 50 },
+                ReleaseAll,
+                Pointer { x: 100, y: 100 },
+                Button {
+                    button: 1,
+                    pressed: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn phone_layout_monitor_crop_resolves_valid_indices_and_rejects_oob() {
+        let layout = PhoneLayout::new(
+            3840,
+            1080,
+            vec![
+                ActiveMonitor {
+                    name: "DP-1".into(),
+                    origin: (0, 0),
+                    size: (1920, 1080),
+                    primary: true,
+                },
+                ActiveMonitor {
+                    name: "HDMI-1".into(),
+                    origin: (1920, 0),
+                    size: (1920, 1080),
+                    primary: false,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            layout.monitor_crop(0),
+            Some(VideoCrop {
+                layout_width: 3840,
+                layout_height: 1080,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        assert_eq!(
+            layout.monitor_crop(1),
+            Some(VideoCrop {
+                layout_width: 3840,
+                layout_height: 1080,
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+        assert_eq!(layout.monitor_crop(2), None);
+    }
+
+    #[test]
+    fn off_thread_jpeg_helper_downscales_overview_and_preserves_detail() {
+        let high = image::RgbImage::from_fn(1920, 1080, |x, y| {
+            image::Rgb([(x & 0xff) as u8, (y & 0xff) as u8, ((x + y) & 0xff) as u8])
+        });
+        let detail = encode_phone_jpeg(&high, PhoneQuality::Detail).unwrap();
+        let overview = encode_phone_jpeg(&high, PhoneQuality::Standard).unwrap();
+        let saver = encode_phone_jpeg(&high, PhoneQuality::DataSaver).unwrap();
+        let d = image::load_from_memory(&detail).unwrap();
+        assert_eq!((d.width(), d.height()), (1920, 1080));
+        let o = image::load_from_memory(&overview).unwrap();
+        assert_eq!((o.width(), o.height()), (1280, 720));
+        let s = image::load_from_memory(&saver).unwrap();
+        assert_eq!((s.width(), s.height()), (1280, 720));
+        assert!(saver.len() < overview.len());
+    }
+
+    #[test]
+    fn source_geometry_transition_tracks_resizes_and_topology_epochs_without_aborting() {
+        let mut source = None;
+        let mut epoch = None;
+        let mut generation = 0;
+        // Initial capture establishes geometry without counting as a change.
+        assert!(!transition_source_geometry(
+            &mut source,
+            &mut epoch,
+            &mut generation,
+            (1920, 1080),
+            1,
+        ));
+        assert_eq!(
+            (source, epoch, generation),
+            (Some((1920, 1080)), Some(1), 0)
+        );
+        // Repeated same geometry is a no-op.
+        assert!(!transition_source_geometry(
+            &mut source,
+            &mut epoch,
+            &mut generation,
+            (1920, 1080),
+            1,
+        ));
+        assert_eq!(generation, 0);
+        // Resolution change bumps generation and updates stored size cleanly.
+        assert!(transition_source_geometry(
+            &mut source,
+            &mut epoch,
+            &mut generation,
+            (2560, 1440),
+            1,
+        ));
+        assert_eq!((source, generation), (Some((2560, 1440)), 1));
+        // Same total size with a new RandR geometry epoch still triggers refresh.
+        assert!(transition_source_geometry(
+            &mut source,
+            &mut epoch,
+            &mut generation,
+            (2560, 1440),
+            2,
+        ));
+        assert_eq!((epoch, generation), (Some(2), 2));
     }
 }

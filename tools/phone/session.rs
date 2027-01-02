@@ -10,16 +10,21 @@ use super::{
     services::Services,
     shortcuts::{self, NativeInput},
 };
+#[cfg(test)]
+use jwm::remote::phone_desktop::PhoneFrames;
 use jwm::remote::{
     RemoteResult,
     key::generate_session_key,
     phone_desktop::{
-        MAX_PHONE_TEXT_CHARS, PhoneDesktop, PhoneFrames, PhoneInput, PhoneLayout, PhoneQuality,
-        PhoneViews,
+        MAX_PHONE_TEXT_CHARS, PhoneDesktop, PhoneInput, PhoneLayout, PhoneQuality, PhoneViews,
+        VideoCrop, VideoPreset, encode_phone_jpeg,
     },
 };
 use serde::Deserialize;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Mutex, RwLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -30,10 +35,46 @@ pub(super) const IDLE: Duration = Duration::from_secs(90);
 const INPUT_LEASE: Duration = Duration::from_secs(4);
 const LOCK_POLL: Duration = Duration::from_millis(250);
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StreamOptions {
+    #[serde(default)]
+    pub(super) monitor: Option<usize>,
+    #[serde(default)]
+    pub(super) rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub(super) save_data: bool,
+}
+
+/// Off-thread JPEG compression task executed on a transport worker thread so
+/// 2560×1920 Q92 encoding never stalls the session owner thread.
+pub(super) struct JpegJob {
+    image: Arc<image::RgbImage>,
+    source_revision: u64,
+    quality: PhoneQuality,
+    confirmed: Option<u32>,
+    now: Instant,
+    cache: Arc<Mutex<FrameCache>>,
+}
+
+impl JpegJob {
+    pub(super) fn finish(self) -> RemoteResult<Reply> {
+        let bytes = encode_phone_jpeg(&self.image, self.quality)?;
+        Ok(self.cache.lock().unwrap().commit_encoded(
+            self.now,
+            self.source_revision,
+            self.quality,
+            bytes,
+            self.confirmed,
+        ))
+    }
+}
+
 pub(super) enum Reply {
     Status(u16),
     Json(Vec<u8>),
     Jpeg(u32, Arc<Vec<u8>>),
+    EncodeJpeg(JpegJob),
     Stream(Arc<Subscription>),
     #[cfg(feature = "remote-direct")]
     Direct(Arc<Subscription>, std::net::Ipv4Addr, Vec<u8>),
@@ -53,47 +94,35 @@ struct FrameCache {
 
 struct CachedJpeg {
     id: u32,
+    source_revision: u64,
+    quality: PhoneQuality,
     last_sent: Option<Instant>,
     jpeg: Arc<Vec<u8>>,
 }
 
+fn quality_satisfies(cached: PhoneQuality, requested: PhoneQuality) -> bool {
+    matches!(
+        (cached, requested),
+        (PhoneQuality::Detail, PhoneQuality::Detail)
+            | (
+                PhoneQuality::Standard,
+                PhoneQuality::Standard | PhoneQuality::DataSaver
+            )
+            | (PhoneQuality::DataSaver, PhoneQuality::DataSaver)
+    )
+}
+
 impl FrameCache {
-    fn update(slot: &mut Option<CachedJpeg>, revision: &mut u32, image: Option<Vec<u8>>) {
-        let Some(image) = image else {
-            // The desktop changed while nobody was watching this rendition.
-            *slot = None;
-            return;
-        };
-        if slot.as_ref().is_some_and(|old| *old.jpeg == image) {
-            return;
+    fn with_revision(revision: u32) -> Self {
+        Self {
+            revision,
+            overview: None,
+            detail: None,
         }
-        // Both views share one sequence. An overview confirmation must never
-        // suppress a sharper JPEG, even on a completely static desktop.
-        *revision = revision.wrapping_add(1).max(1);
-        *slot = Some(CachedJpeg {
-            id: *revision,
-            last_sent: None,
-            jpeg: Arc::new(image),
-        });
     }
 
-    fn reply(
-        &mut self,
-        now: Instant,
-        frames: PhoneFrames,
-        detail: bool,
-        confirmed: Option<u32>,
-    ) -> Reply {
-        if frames.overview.is_some() || frames.detail.is_some() {
-            Self::update(&mut self.overview, &mut self.revision, frames.overview);
-            Self::update(&mut self.detail, &mut self.revision, frames.detail);
-        }
-        let current = if detail {
-            &mut self.detail
-        } else {
-            &mut self.overview
-        };
-        let Some(current) = current else {
+    fn serve_slot(slot: &mut Option<CachedJpeg>, now: Instant, confirmed: Option<u32>) -> Reply {
+        let Some(current) = slot else {
             return Reply::Status(204);
         };
         // New phones acknowledge only a decoded image. Keep the periodic
@@ -109,6 +138,286 @@ impl FrameCache {
         }
         current.last_sent = Some(now);
         Reply::Jpeg(current.id, current.jpeg.clone())
+    }
+
+    /// Return a cached JPEG (or 204 if unchanged) without encoding when the
+    /// requested `(source_revision, quality)` is already available.
+    fn lookup_cached(
+        &mut self,
+        now: Instant,
+        source_revision: u64,
+        quality: PhoneQuality,
+        confirmed: Option<u32>,
+    ) -> Option<Reply> {
+        let slot = if quality == PhoneQuality::Detail {
+            &mut self.detail
+        } else {
+            &mut self.overview
+        };
+        let ready = slot.as_ref().is_some_and(|cached| {
+            cached.source_revision == source_revision && quality_satisfies(cached.quality, quality)
+        });
+        ready.then(|| Self::serve_slot(slot, now, confirmed))
+    }
+
+    /// Commit an off-thread encoded JPEG, preserving monotonic frame IDs and
+    /// never overwriting a newer source revision with an older worker's output.
+    fn commit_encoded(
+        &mut self,
+        now: Instant,
+        source_revision: u64,
+        quality: PhoneQuality,
+        image: Vec<u8>,
+        confirmed: Option<u32>,
+    ) -> Reply {
+        let slot = if quality == PhoneQuality::Detail {
+            &mut self.detail
+        } else {
+            &mut self.overview
+        };
+        if let Some(existing) = slot.as_mut() {
+            if existing.source_revision > source_revision {
+                return Self::serve_slot(slot, now, confirmed);
+            }
+            if existing.source_revision == source_revision
+                && quality_satisfies(existing.quality, quality)
+            {
+                return Self::serve_slot(slot, now, confirmed);
+            }
+            if *existing.jpeg == image {
+                existing.source_revision = source_revision;
+                existing.quality = quality;
+                return Self::serve_slot(slot, now, confirmed);
+            }
+        }
+        self.revision = self.revision.wrapping_add(1).max(1);
+        *slot = Some(CachedJpeg {
+            id: self.revision,
+            source_revision,
+            quality,
+            last_sent: None,
+            jpeg: Arc::new(image),
+        });
+        Self::serve_slot(slot, now, confirmed)
+    }
+
+    #[cfg(test)]
+    fn update(
+        slot: &mut Option<CachedJpeg>,
+        revision: &mut u32,
+        quality: PhoneQuality,
+        image: Option<Vec<u8>>,
+    ) {
+        let Some(image) = image else {
+            // The desktop changed while nobody was watching this rendition.
+            *slot = None;
+            return;
+        };
+        if slot.as_ref().is_some_and(|old| *old.jpeg == image) {
+            return;
+        }
+        // Both views share one sequence. An overview confirmation must never
+        // suppress a sharper JPEG, even on a completely static desktop.
+        *revision = revision.wrapping_add(1).max(1);
+        *slot = Some(CachedJpeg {
+            id: *revision,
+            source_revision: u64::from(*revision),
+            quality,
+            last_sent: None,
+            jpeg: Arc::new(image),
+        });
+    }
+
+    #[cfg(test)]
+    fn reply(
+        &mut self,
+        now: Instant,
+        frames: PhoneFrames,
+        detail: bool,
+        confirmed: Option<u32>,
+    ) -> Reply {
+        if frames.overview.is_some() || frames.detail.is_some() {
+            Self::update(
+                &mut self.overview,
+                &mut self.revision,
+                PhoneQuality::Standard,
+                frames.overview,
+            );
+            Self::update(
+                &mut self.detail,
+                &mut self.revision,
+                PhoneQuality::Detail,
+                frames.detail,
+            );
+        }
+        let slot = if detail {
+            &mut self.detail
+        } else {
+            &mut self.overview
+        };
+        Self::serve_slot(slot, now, confirmed)
+    }
+}
+
+/// Lightweight shared registry routing video `/feedback` receipts directly to
+/// active subscriptions off the owner `mpsc` queue. Fails closed to the owner
+/// thread whenever a session is blocked, expired, revoked, or unauthenticated.
+pub(super) struct FeedbackRegistry {
+    blocked: AtomicBool,
+    entries: RwLock<Vec<FeedbackEntry>>,
+}
+
+struct FeedbackEntry {
+    token: Zeroizing<String>,
+    epoch: Instant,
+    last_ms: Arc<AtomicU64>,
+    until: Instant,
+    subscription: Weak<Subscription>,
+    #[cfg(feature = "remote-direct")]
+    direct_allowed: bool,
+}
+
+impl FeedbackEntry {
+    fn is_expired(&self, now: Instant) -> bool {
+        if now >= self.until {
+            return true;
+        }
+        let last = self.epoch + Duration::from_millis(self.last_ms.load(Ordering::Acquire));
+        now.saturating_duration_since(last) >= IDLE
+    }
+
+    fn touch(&self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.epoch)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.last_ms.fetch_max(elapsed, Ordering::AcqRel);
+    }
+}
+
+impl FeedbackRegistry {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            blocked: AtomicBool::new(false),
+            entries: RwLock::new(Vec::new()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_test(&self, token: &str, sub: &Arc<Subscription>) {
+        let now = Instant::now();
+        self.entries.write().unwrap().push(FeedbackEntry {
+            token: Zeroizing::new(token.to_owned()),
+            epoch: now,
+            last_ms: Arc::new(AtomicU64::new(0)),
+            until: now + SESSION_LIMIT,
+            subscription: Arc::downgrade(sub),
+            #[cfg(feature = "remote-direct")]
+            direct_allowed: true,
+        });
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire)
+    }
+
+    fn sync(&self, blocked: bool, clients: &[Client]) {
+        self.blocked.store(blocked, Ordering::Release);
+        let mut list = Vec::with_capacity(clients.len());
+        for client in clients {
+            if client.video.upgrade().is_none() {
+                continue;
+            }
+            if let Grant::Paired {
+                token,
+                epoch,
+                last_ms,
+                until,
+                ..
+            } = &client.grant
+            {
+                list.push(FeedbackEntry {
+                    token: token.clone(),
+                    epoch: *epoch,
+                    last_ms: last_ms.clone(),
+                    until: *until,
+                    subscription: client.video.clone(),
+                    #[cfg(feature = "remote-direct")]
+                    direct_allowed: client.control
+                        && client.received_frame
+                        && client.permissions.direct.is_some(),
+                });
+            }
+        }
+        *self.entries.write().unwrap() = list;
+    }
+
+    fn close(&self) {
+        self.blocked.store(true, Ordering::Release);
+        let mut entries = self.entries.write().unwrap();
+        for entry in entries.drain(..) {
+            if let Some(sub) = entry.subscription.upgrade() {
+                sub.revoke();
+            }
+        }
+    }
+
+    /// Fast-path for HTTP `POST /feedback`. Returns `Some(status)` only when
+    /// the bearer matches an active, non-expired, non-blocked video subscriber;
+    /// otherwise returns `None` so the caller falls back to the owner thread.
+    pub(super) fn handle_http(&self, bearer: Option<&str>, body: &[u8]) -> Option<u16> {
+        if self.blocked.load(Ordering::Acquire) {
+            return None;
+        }
+        let supplied = bearer?;
+        let now = Instant::now();
+        let entries = self.entries.read().unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| bool::from(e.token.as_bytes().ct_eq(supplied.as_bytes())))?;
+        if entry.is_expired(now) {
+            return None;
+        }
+        let sub = entry.subscription.upgrade()?;
+        if sub.is_revoked() {
+            return None;
+        }
+        let Ok(receipt) = serde_json::from_slice::<Receipt>(body) else {
+            return Some(400);
+        };
+        if sub.feedback(receipt) {
+            entry.touch(now);
+            Some(204)
+        } else {
+            Some(409)
+        }
+    }
+
+    /// Fast-path for WebRTC DataChannel `op: "feedback"`. Returns `None` if
+    /// blocked, revoked, or expired so the caller falls back to the owner thread.
+    #[cfg(feature = "remote-direct")]
+    pub(super) fn handle_direct(&self, sub: &Arc<Subscription>, body: &[u8]) -> Option<u16> {
+        if self.blocked.load(Ordering::Acquire) || sub.is_revoked() {
+            return None;
+        }
+        let now = Instant::now();
+        let target = Arc::downgrade(sub);
+        let entries = self.entries.read().unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.direct_allowed && e.subscription.ptr_eq(&target))?;
+        if entry.is_expired(now) {
+            return None;
+        }
+        let Ok(receipt) = serde_json::from_slice::<Receipt>(body) else {
+            return Some(400);
+        };
+        if sub.feedback(receipt) {
+            entry.touch(now);
+            Some(204)
+        } else {
+            Some(409)
+        }
     }
 }
 
@@ -130,6 +439,8 @@ pub(super) enum Grant {
     Paired {
         token: Zeroizing<String>,
         last: Instant,
+        epoch: Instant,
+        last_ms: Arc<AtomicU64>,
         until: Instant,
     },
     Closed,
@@ -147,7 +458,17 @@ impl Grant {
     pub(super) fn expired(&self, now: Instant) -> bool {
         match self {
             Self::Waiting { until, .. } => now >= *until,
-            Self::Paired { last, until, .. } => now >= *until || now.duration_since(*last) >= IDLE,
+            Self::Paired {
+                last,
+                epoch,
+                last_ms,
+                until,
+                ..
+            } => {
+                let effective_last =
+                    (*last).max(*epoch + Duration::from_millis(last_ms.load(Ordering::Acquire)));
+                now >= *until || now.saturating_duration_since(effective_last) >= IDLE
+            }
             Self::Standby => false,
             Self::Closed => true,
         }
@@ -194,6 +515,8 @@ impl Grant {
         *self = Self::Paired {
             token: Zeroizing::new(generate_session_key().1),
             last: now,
+            epoch: now,
+            last_ms: Arc::new(AtomicU64::new(0)),
             until: now + SESSION_LIMIT,
         };
         let Self::Paired { token, .. } = self else {
@@ -206,13 +529,45 @@ impl Grant {
         if self.expired(now) {
             return false;
         }
-        if let Self::Paired { token, last, .. } = self
+        if let Self::Paired {
+            token,
+            last,
+            epoch,
+            last_ms,
+            ..
+        } = self
             && supplied.is_some_and(|s| bool::from(token.as_bytes().ct_eq(s.as_bytes())))
         {
             *last = now;
+            let elapsed = now
+                .saturating_duration_since(*epoch)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            last_ms.fetch_max(elapsed, Ordering::AcqRel);
             return true;
         }
         false
+    }
+
+    #[cfg(feature = "remote-direct")]
+    fn touch(&mut self, now: Instant) -> bool {
+        if let Self::Paired {
+            last,
+            epoch,
+            last_ms,
+            ..
+        } = self
+        {
+            *last = now;
+            let elapsed = now
+                .saturating_duration_since(*epoch)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            last_ms.fetch_max(elapsed, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -234,6 +589,13 @@ struct Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        if let Some(sub) = self.video.upgrade() {
+            sub.revoke();
+        }
+        #[cfg(feature = "remote-direct")]
+        if let Some(sub) = self.probe.upgrade() {
+            sub.revoke();
+        }
         self.services.revoke();
     }
 }
@@ -329,7 +691,15 @@ pub(super) struct Session {
     last_capture: Option<Instant>,
     last_video: Option<Instant>,
     audio: Weak<()>,
-    cached: FrameCache,
+    cached: Arc<Mutex<FrameCache>>,
+    feedback: Arc<FeedbackRegistry>,
+    source_generation: u64,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.feedback.close();
+    }
 }
 
 impl Session {
@@ -364,13 +734,47 @@ impl Session {
             last_capture: None,
             last_video: None,
             audio: Weak::new(),
-            cached: FrameCache::default(),
+            cached: Arc::new(Mutex::new(FrameCache::default())),
+            feedback: FeedbackRegistry::new(),
+            source_generation: 0,
         }
+    }
+
+    pub(super) fn feedback_registry(&self) -> Arc<FeedbackRegistry> {
+        self.feedback.clone()
     }
 
     pub(super) fn temporary_permissions(mut self, permissions: Permissions) -> Self {
         self.temporary_permissions = permissions;
         self
+    }
+
+    fn join_occupied(&self) -> bool {
+        self.device
+            .as_ref()
+            .and_then(|d| d.join.as_ref())
+            .is_some_and(|g| g.occupied())
+    }
+
+    fn sync_feedback(&self) {
+        let blocked = self.invitation.is_some() || self.join_occupied();
+        self.feedback.sync(blocked, &self.clients);
+    }
+
+    fn clear_client_video(&mut self, index: usize) {
+        let client = &mut self.clients[index];
+        if let Some(sub) = client.video.upgrade() {
+            sub.revoke();
+        }
+        client.video = Weak::new();
+        #[cfg(feature = "remote-direct")]
+        {
+            if let Some(sub) = client.probe.upgrade() {
+                sub.revoke();
+            }
+            client.probe = Weak::new();
+        }
+        self.sync_feedback();
     }
 
     fn release(&mut self) -> RemoteResult<()> {
@@ -387,7 +791,8 @@ impl Session {
             && self.automatic().is_some()
             && self.desktop.current.take().is_some()
         {
-            self.cached = FrameCache::default();
+            self.cached = Arc::new(Mutex::new(FrameCache::default()));
+            self.source_generation = 0;
             self.last_capture = None;
             self.last_video = None;
         }
@@ -395,6 +800,9 @@ impl Session {
 
     fn remove_client(&mut self, index: usize) -> RemoteResult<()> {
         let client = self.clients.swap_remove(index);
+        drop(client.video.upgrade().inspect(|s| s.revoke()));
+        #[cfg(feature = "remote-direct")]
+        drop(client.probe.upgrade().inspect(|s| s.revoke()));
         if self
             .drag
             .as_ref()
@@ -402,6 +810,7 @@ impl Session {
         {
             self.release()?;
         }
+        self.sync_feedback();
         Ok(())
     }
 
@@ -424,6 +833,7 @@ impl Session {
         if let Some((mut window, _)) = self.invitation.take() {
             let dismissed = window.dismiss_invitation();
             self.device.as_mut().unwrap().cancel_invite();
+            self.sync_feedback();
             dismissed?;
         }
         Ok(())
@@ -473,6 +883,7 @@ impl Session {
                 )?;
                 let keep = window.poll(false, PAIR_WINDOW.as_secs(), device.attempts())?;
                 self.invitation = Some((window, now + PAIR_WINDOW));
+                self.sync_feedback();
                 if !keep {
                     self.close_invitation()?;
                 }
@@ -549,6 +960,10 @@ impl Session {
             self.invitations(now)?;
             self.standby();
         }
+        let blocked = self.invitation.is_some() || joining;
+        if self.feedback.is_blocked() != blocked {
+            self.sync_feedback();
+        }
         // All capture and XTEST requests go through this check on the same
         // thread. Closing the window takes precedence over queued requests.
         if let Some(window) = &mut self.window {
@@ -581,6 +996,42 @@ impl Session {
         Ok(())
     }
 
+    fn sync_source_generation(&mut self) -> RemoteResult<()> {
+        let Some(desktop) = &self.desktop.current else {
+            return Ok(());
+        };
+        let current = desktop.source_generation();
+        if current == self.source_generation {
+            return Ok(());
+        }
+        self.source_generation = current;
+        self.release()?;
+        let prev_revision = self.cached.lock().unwrap().revision;
+        self.cached = Arc::new(Mutex::new(FrameCache::with_revision(prev_revision)));
+        let fresh_layout = self.desktop.active()?.layout();
+        for client in &mut self.clients {
+            if client.layout != fresh_layout {
+                client.layout = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_monitor_crop(
+        &mut self,
+        index: usize,
+        now: Instant,
+        monitor: usize,
+    ) -> RemoteResult<Option<VideoCrop>> {
+        if !self.layout_valid(index, now, true)? {
+            return Ok(None);
+        }
+        Ok(self.clients[index]
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.monitor_crop(monitor)))
+    }
+
     pub(super) fn handle(
         &mut self,
         request: Request,
@@ -603,12 +1054,7 @@ impl Session {
             self.check_lock()?;
             return Ok(Reply::Claim(claim));
         }
-        if self
-            .device
-            .as_ref()
-            .and_then(|d| d.join.as_ref())
-            .is_some_and(|g| g.occupied())
-        {
+        if self.join_occupied() {
             return Ok(Reply::Status(423));
         }
         if request.path == "/challenge" {
@@ -703,6 +1149,10 @@ impl Session {
                 "horizontal_scroll": control,
                 "text_limit": MAX_PHONE_TEXT_CHARS,
                 "unicode_input": control,
+                "input_batch": control,
+                "middle_click": control,
+                "monitor_video": true,
+                "direct_video_pause": cfg!(feature = "remote-direct"),
                 "zoom_detail": true,
                 "cursorless_reading": self.desktop.active()?.cursorless_reading(),
                 "video": "avc1.42C02A",
@@ -774,7 +1224,7 @@ impl Session {
             return Ok(Reply::Status(423));
         }
         let current = Arc::downgrade(sub);
-        let start = matches!(op, Operation::Start);
+        let start = matches!(op, Operation::Start(_));
         let Some(index) = self.clients.iter().position(|c| {
             if start {
                 c.probe.ptr_eq(&current)
@@ -784,24 +1234,74 @@ impl Session {
         }) else {
             return Ok(Reply::Status(410));
         };
-        let client = &mut self.clients[index];
         let now = Instant::now();
-        if client.grant.expired(now)
-            || !client.control
-            || !client.received_frame
-            || client.permissions.direct.is_none()
         {
-            return Ok(Reply::Status(401));
+            let client = &mut self.clients[index];
+            if client.grant.expired(now)
+                || !client.control
+                || !client.received_frame
+                || client.permissions.direct.is_none()
+            {
+                return Ok(Reply::Status(401));
+            }
+            if !client.grant.touch(now) {
+                return Ok(Reply::Status(401));
+            }
         }
-        let Grant::Paired { last, .. } = &mut client.grant else {
-            return Ok(Reply::Status(401));
-        };
-        *last = now;
         let (path, body) = match op {
-            Operation::Start => {
+            Operation::Start(opts) => {
+                self.check_lock()?;
+                let crop = match opts.monitor {
+                    Some(mon) => {
+                        let Some(crop) = self.resolve_monitor_crop(index, now, mon)? else {
+                            return Ok(Reply::Status(409));
+                        };
+                        Some(crop)
+                    }
+                    None => None,
+                };
+                let preset = VideoPreset::initial(opts.save_data, opts.rtt_ms);
+                sub.reconfigure(crop, preset, sub.check_layout() || crop.is_some());
+                if let Some(old) = self.clients[index].video.upgrade()
+                    && !Arc::ptr_eq(&old, sub)
+                {
+                    old.revoke();
+                }
+                let client = &mut self.clients[index];
                 client.probe = Weak::new();
                 client.video = current;
-                client.quality = PhoneQuality::Standard;
+                client.quality = if crop.is_some() {
+                    PhoneQuality::Detail
+                } else {
+                    PhoneQuality::Standard
+                };
+                self.sync_feedback();
+                return Ok(Reply::Status(204));
+            }
+            Operation::Video(ctrl) => {
+                self.check_lock()?;
+                if ctrl.paused {
+                    sub.pause();
+                    return Ok(Reply::Status(204));
+                }
+                let crop = match ctrl.monitor {
+                    Some(mon) => {
+                        let Some(crop) = self.resolve_monitor_crop(index, now, mon)? else {
+                            return Ok(Reply::Status(409));
+                        };
+                        Some(crop)
+                    }
+                    None => None,
+                };
+                let preset = VideoPreset::initial(ctrl.save_data, ctrl.rtt_ms);
+                let check_layout = self.clients[index].layout.is_some() || crop.is_some();
+                sub.reconfigure(crop, preset, check_layout);
+                self.clients[index].quality = if crop.is_some() {
+                    PhoneQuality::Detail
+                } else {
+                    PhoneQuality::Standard
+                };
+                self.sync_feedback();
                 return Ok(Reply::Status(204));
             }
             Operation::Input(body) => ("/input", body),
@@ -818,7 +1318,7 @@ impl Session {
                 save_data: false,
                 detail: false,
                 reading: false,
-                check_layout: sub.check_layout,
+                check_layout: sub.check_layout(),
                 body,
                 keep_alive: false,
                 accept_gzip: false,
@@ -853,34 +1353,43 @@ impl Session {
         {
             return Ok(Reply::Status(409));
         }
-        let client = &mut self.clients[index];
         match request.path.as_str() {
             "/disconnect" => {
                 self.disconnect(index)?;
                 Ok(Reply::Status(204))
             }
             "/frame" => {
-                client.video = Weak::new();
-                client.reading = request.reading;
-                #[cfg(feature = "remote-direct")]
-                {
-                    client.probe = Weak::new();
+                let keep_direct = self.clients[index]
+                    .video
+                    .upgrade()
+                    .is_some_and(|sub| sub.is_paused());
+                if !keep_direct {
+                    self.clear_client_video(index);
                 }
-                client.quality = if request.detail {
+                let quality = if request.detail {
                     PhoneQuality::Detail
                 } else if request.save_data {
                     PhoneQuality::DataSaver
                 } else {
                     PhoneQuality::Standard
                 };
-                let reply = self.frame(now, request.frame_id, request.detail)?;
-                if matches!(reply, Reply::Jpeg(..)) {
+                {
+                    let client = &mut self.clients[index];
+                    client.reading = request.reading;
+                    client.quality = quality;
+                }
+                let reply = self.frame(now, request.frame_id, quality)?;
+                if request.check_layout && self.clients[index].layout.is_none() {
+                    return Ok(Reply::Status(409));
+                }
+                if matches!(reply, Reply::Jpeg(..) | Reply::EncodeJpeg(..)) {
                     self.clients[index].received_frame = true;
                 }
                 Ok(reply)
             }
             #[cfg(feature = "remote-direct")]
             "/direct" => {
+                let client = &mut self.clients[index];
                 let Some(ip) = client.permissions.direct else {
                     return Ok(Reply::Status(403));
                 };
@@ -895,26 +1404,56 @@ impl Session {
                 Ok(Reply::Direct(sub, ip, request.body))
             }
             "/stream" => {
-                if !client.received_frame {
+                if !self.clients[index].received_frame {
                     return Ok(Reply::Status(422));
                 }
-                let subscription = Subscription::new(request.check_layout);
-                #[cfg(feature = "remote-direct")]
-                {
-                    client.probe = Weak::new();
-                }
+                let opts = if request.body.is_empty() {
+                    StreamOptions::default()
+                } else {
+                    let Ok(opts) = serde_json::from_slice::<StreamOptions>(&request.body) else {
+                        return Ok(Reply::Status(400));
+                    };
+                    opts
+                };
+                let crop = match opts.monitor {
+                    Some(mon) => {
+                        let Some(crop) = self.resolve_monitor_crop(index, now, mon)? else {
+                            return Ok(Reply::Status(409));
+                        };
+                        Some(crop)
+                    }
+                    None => None,
+                };
+                let save_data = request.save_data || opts.save_data;
+                let preset = VideoPreset::initial(save_data, opts.rtt_ms);
+                self.clear_client_video(index);
+                let subscription = Subscription::with_options(
+                    request.check_layout || crop.is_some(),
+                    crop,
+                    preset,
+                );
+                let client = &mut self.clients[index];
                 client.video = Arc::downgrade(&subscription);
-                client.quality = PhoneQuality::Standard;
+                client.quality = if crop.is_some() {
+                    PhoneQuality::Detail
+                } else {
+                    PhoneQuality::Standard
+                };
+                self.sync_feedback();
                 Ok(Reply::Stream(subscription))
             }
             "/feedback" => {
                 let Ok(receipt) = serde_json::from_slice::<Receipt>(&request.body) else {
                     return Ok(Reply::Status(400));
                 };
-                let accepted = client.video.upgrade().is_some_and(|s| s.feedback(receipt));
+                let accepted = self.clients[index]
+                    .video
+                    .upgrade()
+                    .is_some_and(|s| s.feedback(receipt));
                 Ok(Reply::Status(if accepted { 204 } else { 409 }))
             }
             "/audio" => {
+                let client = &self.clients[index];
                 if !client.permissions.audio || !client.control || !client.received_frame {
                     return Ok(Reply::Status(403));
                 }
@@ -928,6 +1467,7 @@ impl Session {
                 Ok(Reply::Audio(services, slot))
             }
             "/clipboard" | "/files" | "/wake" => {
+                let client = &self.clients[index];
                 if !client.control || !client.received_frame {
                     return Ok(Reply::Status(403));
                 }
@@ -936,30 +1476,29 @@ impl Session {
                 Ok(Reply::Service(services, request.path, request.body))
             }
             "/input" => {
-                if !client.received_frame {
+                if !self.clients[index].received_frame {
                     return Ok(Reply::Status(422));
                 }
+                let browser = self.clients[index].browser.clone();
                 if self
                     .drag
                     .as_ref()
-                    .is_some_and(|(owner, _)| *owner != client.browser)
+                    .is_some_and(|(owner, _)| *owner != browser)
                 {
                     return Ok(Reply::Status(429));
                 }
                 let Ok(input) = serde_json::from_slice::<PhoneInput>(&request.body) else {
                     return self.native_input(&request.body);
                 };
-                match input {
-                    PhoneInput::Down { .. } => self.drag = Some((client.browser.clone(), now)),
-                    PhoneInput::Move { .. } => {
-                        if let Some((_, last)) = &mut self.drag {
-                            *last = now;
-                        }
-                    }
-                    PhoneInput::Up { .. } | PhoneInput::Release {} => self.drag = None,
-                    _ if self.drag.is_some() => self.release()?,
-                    _ => {}
+                if !input.validate_batch() {
+                    return Ok(Reply::Status(400));
                 }
+                let (release_before, next_drag) =
+                    next_drag_state(self.drag.clone(), &input, &browser, now);
+                if release_before {
+                    self.release()?;
+                }
+                self.drag = next_drag;
                 self.check_lock()?;
                 let mut unlocked = Ok(());
                 let result = self.desktop.active()?.input(input, || {
@@ -1025,7 +1564,7 @@ impl Session {
             return Ok(Reply::Status(423));
         }
         let now = Instant::now();
-        if subscription.check_layout && !self.layout_valid(index, now, false)? {
+        if subscription.check_layout() && !self.layout_valid(index, now, false)? {
             return Ok(Reply::Status(409));
         }
         let deferred_until = self
@@ -1038,12 +1577,15 @@ impl Session {
             self.last_video = Some(now);
         }
         let views = self.capture_views()?;
-        Ok(
-            match self.desktop.active()?.video_frame(views, since, sample)? {
-                Some((revision, image)) => Reply::Pixels(revision, image),
-                None => deferred_until.map_or(Reply::Status(204), Reply::VideoDeferred),
-            },
-        )
+        let frame = self.desktop.active()?.video_frame(views, since, sample)?;
+        self.sync_source_generation()?;
+        if subscription.check_layout() && self.clients[index].layout.is_none() {
+            return Ok(Reply::Status(409));
+        }
+        Ok(match frame {
+            Some((revision, image)) => Reply::Pixels(revision, image),
+            None => deferred_until.map_or(Reply::Status(204), Reply::VideoDeferred),
+        })
     }
 
     fn native_input(&mut self, body: &[u8]) -> RemoteResult<Reply> {
@@ -1055,7 +1597,7 @@ impl Session {
         };
         if !self.jwm_shortcuts
             || self.last_capture.is_none()
-            || self.cached.revision == 0
+            || self.cached.lock().unwrap().revision == 0
             || self.desktop.active()?.prepare_shortcut().is_err()
         {
             return Ok(Reply::Status(422));
@@ -1069,18 +1611,84 @@ impl Session {
         }))
     }
 
-    fn frame(&mut self, now: Instant, confirmed: Option<u32>, detail: bool) -> RemoteResult<Reply> {
-        let mut frames = PhoneFrames::default();
-        if self
-            .last_capture
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(75))
-        {
+    fn frame(
+        &mut self,
+        now: Instant,
+        confirmed: Option<u32>,
+        quality: PhoneQuality,
+    ) -> RemoteResult<Reply> {
+        let detail = quality == PhoneQuality::Detail;
+        let views = self.capture_views()?;
+        let need_detail = detail && !self.desktop.active()?.captured_detail();
+        let sample = need_detail
+            || self
+                .last_capture
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(75));
+        if sample {
             self.check_lock()?;
             self.last_capture = Some(now);
-            let views = self.capture_views()?;
-            frames = self.desktop.active()?.frames(views)?;
         }
-        Ok(self.cached.reply(now, frames, detail, confirmed))
+        let snapshot = self.desktop.active()?.snapshot(views, sample)?;
+        self.sync_source_generation()?;
+        let Some((source_revision, image)) = snapshot else {
+            return Ok(Reply::Status(204));
+        };
+        if let Some(cached) =
+            self.cached
+                .lock()
+                .unwrap()
+                .lookup_cached(now, source_revision, quality, confirmed)
+        {
+            return Ok(cached);
+        }
+        Ok(Reply::EncodeJpeg(JpegJob {
+            image,
+            source_revision,
+            quality,
+            confirmed,
+            now,
+            cache: self.cached.clone(),
+        }))
+    }
+}
+
+fn next_drag_state(
+    drag: Option<(Option<String>, Instant)>,
+    input: &PhoneInput,
+    browser: &Option<String>,
+    now: Instant,
+) -> (bool, Option<(Option<String>, Instant)>) {
+    match input {
+        PhoneInput::Down { .. } => (false, Some((browser.clone(), now))),
+        PhoneInput::Move { .. } => (false, drag.map(|(owner, _)| (owner, now))),
+        PhoneInput::Up { .. } | PhoneInput::Release {} => (false, None),
+        PhoneInput::Batch { events } => {
+            let release_before = drag.is_some()
+                && !matches!(
+                    events.first(),
+                    Some(
+                        PhoneInput::Down { .. }
+                            | PhoneInput::Move { .. }
+                            | PhoneInput::Up { .. }
+                            | PhoneInput::Release {}
+                    )
+                );
+            let mut current = if release_before { None } else { drag };
+            for item in events {
+                match item {
+                    PhoneInput::Down { .. } => current = Some((browser.clone(), now)),
+                    PhoneInput::Move { .. } => {
+                        if let Some((_, last)) = &mut current {
+                            *last = now;
+                        }
+                    }
+                    PhoneInput::Up { .. } | PhoneInput::Release {} => current = None,
+                    _ => current = None,
+                }
+            }
+            (release_before, current)
+        }
+        _ => (drag.is_some(), None),
     }
 }
 
@@ -1214,5 +1822,257 @@ mod tests {
             assert!(grant.authorize(Some(&token), now + Duration::from_secs(60 * minute)));
         }
         assert!(!grant.authorize(Some(&token), now + SESSION_LIMIT));
+    }
+
+    #[test]
+    fn off_thread_jpeg_job_encodes_caches_upgrades_and_ignores_stale_revisions() {
+        let now = Instant::now();
+        let cache = Arc::new(Mutex::new(FrameCache::default()));
+        let img1 = Arc::new(image::RgbImage::from_pixel(
+            320,
+            180,
+            image::Rgb([20, 40, 60]),
+        ));
+        let img2 = Arc::new(image::RgbImage::from_pixel(
+            320,
+            180,
+            image::Rgb([180, 120, 60]),
+        ));
+
+        // 1. Encode DataSaver off-thread and cache it.
+        let job = JpegJob {
+            image: img1.clone(),
+            source_revision: 1,
+            quality: PhoneQuality::DataSaver,
+            confirmed: Some(0),
+            now,
+            cache: cache.clone(),
+        };
+        let Reply::Jpeg(id1, saver_bytes) = job.finish().unwrap() else {
+            panic!("expected JPEG reply");
+        };
+        assert_eq!(id1, 1);
+        assert!(saver_bytes.starts_with(&[0xff, 0xd8]));
+
+        // 2. Cache hit for DataSaver on same source revision returns 204 when confirmed.
+        assert!(matches!(
+            cache
+                .lock()
+                .unwrap()
+                .lookup_cached(now, 1, PhoneQuality::DataSaver, Some(1)),
+            Some(Reply::Status(204))
+        ));
+
+        // 3. Switching DataSaver -> Standard on same revision is a cache miss (upgrades quality).
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .lookup_cached(now, 1, PhoneQuality::Standard, Some(1))
+                .is_none()
+        );
+        let Reply::Jpeg(id2, std_bytes) = (JpegJob {
+            image: img1.clone(),
+            source_revision: 1,
+            quality: PhoneQuality::Standard,
+            confirmed: Some(1),
+            now,
+            cache: cache.clone(),
+        })
+        .finish()
+        .unwrap() else {
+            panic!("expected upgraded Standard JPEG");
+        };
+        assert_eq!(id2, 2);
+
+        // 4. Standard satisfies DataSaver cache lookup without re-encoding.
+        let Some(Reply::Jpeg(id_reuse, reused)) =
+            cache
+                .lock()
+                .unwrap()
+                .lookup_cached(now, 1, PhoneQuality::DataSaver, Some(0))
+        else {
+            panic!("expected cached Standard JPEG reuse");
+        };
+        assert_eq!(id_reuse, 2);
+        assert!(Arc::ptr_eq(&std_bytes, &reused));
+
+        // 5. Commit revision 2, then ensure an out-of-order revision 1 job cannot overwrite it.
+        let Reply::Jpeg(id3, rev2_bytes) = (JpegJob {
+            image: img2,
+            source_revision: 2,
+            quality: PhoneQuality::Standard,
+            confirmed: Some(2),
+            now,
+            cache: cache.clone(),
+        })
+        .finish()
+        .unwrap() else {
+            panic!("expected revision 2 JPEG");
+        };
+        assert_eq!(id3, 3);
+        let Reply::Jpeg(id_still_latest, still_rev2) = (JpegJob {
+            image: img1,
+            source_revision: 1,
+            quality: PhoneQuality::Standard,
+            confirmed: Some(0),
+            now,
+            cache: cache.clone(),
+        })
+        .finish()
+        .unwrap() else {
+            panic!("expected latest JPEG");
+        };
+        assert_eq!(id_still_latest, 3);
+        assert!(Arc::ptr_eq(&rev2_bytes, &still_rev2));
+    }
+
+    #[test]
+    fn feedback_registry_routes_valid_receipts_and_fails_closed_when_blocked_or_revoked() {
+        // Start grant slightly in the past so any touch() is observable on last_ms.
+        let past = Instant::now() - Duration::from_secs(5);
+        let mut grant = Grant::Standby;
+        let token = grant.issue(past).to_owned();
+        let last_ms = match &grant {
+            Grant::Paired { last_ms, .. } => last_ms.clone(),
+            _ => unreachable!(),
+        };
+        let sub = Subscription::new(false);
+        let mut video = super::super::media::Video::new(sub.clone());
+        let img = Arc::new(image::RgbImage::from_pixel(
+            64,
+            64,
+            image::Rgb([10, 20, 30]),
+        ));
+        let packet = video
+            .poll(|_, _| Ok(Reply::Pixels(1, img.clone())))
+            .unwrap()
+            .unwrap();
+        let stream_id = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+
+        let registry = FeedbackRegistry::new();
+        let client = Client {
+            browser: Some("b1".into()),
+            grant,
+            control: true,
+            layout: None,
+            checked_layout: past,
+            received_frame: true,
+            quality: PhoneQuality::Standard,
+            reading: false,
+            video: Arc::downgrade(&sub),
+            #[cfg(feature = "remote-direct")]
+            probe: Weak::new(),
+            permissions: Permissions::default(),
+            services: Services::with_clipboard(
+                Permissions::default(),
+                jwm::remote::phone_desktop::PhoneClipboard::default(),
+            ),
+        };
+        let clients = [client];
+        registry.sync(false, &clients);
+
+        // Bad JSON (400) and wrong-stream/stale receipt (409) must NOT extend idle lease.
+        assert_eq!(registry.handle_http(Some(&token), b"{"), Some(400));
+        assert_eq!(last_ms.load(Ordering::Acquire), 0);
+        let wrong_stream = format!(
+            r#"{{"stream":{},"sequence":1,"delay":12,"queue":0,"rate":4000}}"#,
+            stream_id.wrapping_add(1).max(1)
+        );
+        assert_eq!(
+            registry.handle_http(Some(&token), wrong_stream.as_bytes()),
+            Some(409)
+        );
+        assert_eq!(last_ms.load(Ordering::Acquire), 0);
+        // Wrong bearer fails closed (None -> owner fallback -> 401).
+        assert_eq!(registry.handle_http(Some("wrong"), b"{}"), None);
+        assert_eq!(registry.handle_http(None, b"{}"), None);
+        // Valid receipt returns 204 immediately on fast path and refreshes idle lease.
+        let body =
+            format!(r#"{{"stream":{stream_id},"sequence":1,"delay":12,"queue":0,"rate":4000}}"#);
+        assert_eq!(
+            registry.handle_http(Some(&token), body.as_bytes()),
+            Some(204)
+        );
+        assert!(last_ms.load(Ordering::Acquire) >= 4000);
+        // Duplicate receipt returns 409.
+        assert_eq!(
+            registry.handle_http(Some(&token), body.as_bytes()),
+            Some(409)
+        );
+
+        // Blocking (invitation/join) fails closed to owner thread.
+        registry.blocked.store(true, Ordering::Release);
+        assert_eq!(registry.handle_http(Some(&token), body.as_bytes()), None);
+        registry.blocked.store(false, Ordering::Release);
+
+        // Dropping the client revokes its subscription and fails closed.
+        drop(clients);
+        assert!(sub.is_revoked());
+        assert_eq!(registry.handle_http(Some(&token), body.as_bytes()), None);
+    }
+
+    #[test]
+    fn frame_cache_resize_reset_preserves_monotonic_non_zero_revision() {
+        let now = Instant::now();
+        let mut before = FrameCache::default();
+        let Reply::Jpeg(id1, _) =
+            before.commit_encoded(now, 1, PhoneQuality::Standard, vec![1, 2], Some(0))
+        else {
+            panic!("expected pre-resize JPEG");
+        };
+        assert_eq!(id1, 1);
+
+        // Resize clears cached JPEGs while preserving monotonic revision so
+        // shortcuts remain enabled and post-resize IDs never alias id1 == 1.
+        let mut after = FrameCache::with_revision(before.revision);
+        assert_eq!(after.revision, 1);
+        assert!(
+            after
+                .lookup_cached(now, 1, PhoneQuality::Standard, Some(1))
+                .is_none()
+        );
+        let Reply::Jpeg(id2, _) =
+            after.commit_encoded(now, 2, PhoneQuality::Standard, vec![3, 4], Some(1))
+        else {
+            panic!("expected post-resize JPEG even when client confirmed pre-resize id 1");
+        };
+        assert_eq!(id2, 2);
+    }
+
+    #[test]
+    fn batch_drag_state_tracks_ownership_and_releases_before_non_drag_events() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(50);
+        let browser = Some("phone-1".to_owned());
+
+        let batch_drag = PhoneInput::Batch {
+            events: vec![
+                PhoneInput::Down { x: 0.1, y: 0.1 },
+                PhoneInput::Move { x: 0.2, y: 0.2 },
+            ],
+        };
+        let (rel, drag) = next_drag_state(None, &batch_drag, &browser, now);
+        assert!(!rel);
+        assert_eq!(drag, Some((browser.clone(), now)));
+
+        // Non-drag batch while drag is held releases existing drag before injection.
+        let tap_batch = PhoneInput::Batch {
+            events: vec![PhoneInput::Middle { x: 0.5, y: 0.5 }],
+        };
+        let (rel, drag_after) = next_drag_state(drag.clone(), &tap_batch, &browser, later);
+        assert!(rel);
+        assert!(drag_after.is_none());
+
+        // Move + Up clears drag cleanly without pre-release.
+        let finish_drag = PhoneInput::Batch {
+            events: vec![
+                PhoneInput::Move { x: 0.4, y: 0.4 },
+                PhoneInput::Up { x: 0.4, y: 0.4 },
+            ],
+        };
+        let (rel, drag_after) = next_drag_state(drag, &finish_drag, &browser, later);
+        assert!(!rel);
+        assert!(drag_after.is_none());
     }
 }
