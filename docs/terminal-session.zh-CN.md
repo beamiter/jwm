@@ -34,6 +34,59 @@ jterm-phone session mirror 01234567 # 指定会话 ID 或唯一前缀
 
 同一应用有多个共享时，`open` 需要会话 ID 或至少六位的唯一前缀，用 `jterm-phone session list` 查看。启动只在当前图形桌面执行。加 `--json` 可分别读取已启动的进程和失败原因，实际在线成员以共享会话中的列表为准。手机、中继和 agent 协议不能代为启动这些窗口。
 
+## 从当前标签打开其余四端
+
+以 Frost 正在运行的 Codex 为例。保留这个标签，在同一 Linux 账户的图形桌面用另一个 shell 操作。以下命令使用 Bash 和 `jq`。`jterm-phone session` 等同于 `jwm-remote terminal session`。已有五终端手机服务时可以复用它。没有服务时，先在独立终端运行 `jterm-phone session serve --allow-input` 并保持运行。
+
+### 1. 找到源窗格
+
+先运行 `jterm-phone session list`。在 JWM 下也可以用下面两条命令对照窗口和窗格。第一条列出 Frost 窗口，第二条列出服务可见的 Frost 窗格。
+
+```bash
+jwm-tool msg get_windows --raw |
+  jq '.data[] | select(.class | ascii_downcase | contains("frost")) | {id, pid, name, is_focused}'
+jterm-phone session list --json |
+  jq '.panes[] | select(.app == "frost") | {id, pid, number, label, writable}'
+```
+
+用窗口的 `pid` 找到对应进程，再核对窗格号 `number` 和标签 `label`。窗口焦点可能已经移到执行命令的 shell，同一进程也可能有多个标签。无法确定时，右键源标签，在 **Share / Manage Session…** 中核对预览，直接走上面的菜单流程。也可运行 `jterm-phone session manage PANE_ID` 预览，在选择权限时直接回车取消。共享前检查输出和可回看的历史是否适合分享。
+
+### 2. 共享一次，打开四个镜像
+
+将 `PANE_ID` 替换成第二条命令返回的**窗格 ID**。下面的 `edit` 允许同一账户下的协作者直接向源进程输入，可能执行命令。只看画面用 `view`，只需讨论方案用 `propose`。编辑要求窗格的 `writable` 为 `true`，服务也允许输入。
+
+```bash
+pane='PANE_ID'
+sid=$(jterm-phone session share "$pane" --role edit --minutes 120 \
+  --title 'Frost · Codex' --json | jq -er '.id') &&
+  jterm-phone session open "$sid" --to all --json
+```
+
+`share` 返回新的**会话 ID**，这里保存为 `sid`。默认有效期为两小时。关闭源窗格、服务停止或检测到 JWM 锁屏都会提前结束共享。
+
+如果 `share` 提示 `terminal busy`，稍后重新运行 `jterm-phone session list`，核对源窗格仍未共享再重试。如果窗格下方已有 `↳` 行，取该行的会话 ID，设置 `sid='SESSION_ID'`，只运行最后一行 `open`。
+
+### 3. 核对四端是否在线
+
+`open` 的 `opened` 列出启动的应用和进程，`failed` 列出启动失败的原因。窗口载入后再查一次在线成员。以下命令只显示核验字段，完整快照含终端画面。
+
+```bash
+jterm-phone session snapshot "$sid" --name check --json |
+  jq '{id, role, members, writable: .frame.writable}'
+```
+
+核对 `id` 与 `sid` 一致，`members` 中有 Anvil、Forge、Ember 和 Aether。`check` 是本次查询的临时连接。对照源标签自然产生的新输出，四个镜像应同时更新。无需向正在工作的 Codex 发送测试命令。若只有 Ember 启动失败，修复后运行 `jterm-phone session open "$sid" --to ember`。重复使用 `--to all` 会再开四个窗口。
+
+在镜像中按 `Ctrl+Q` 可单独离开。要断开所有镜像并保留原来的 Codex，运行 `jterm-phone session stop "$sid"`。
+
+### 可选的 JWM 平铺调整
+
+在同一工作区只有这五个平铺窗口时，可以把 Frost 放到左上角，再排成左二右三。这一步与共享权限无关。
+
+1. 用 `jwm-tool msg get_nmaster` 记录当前主列窗口数。第一步查询到的 JWM 窗口 `id` 仅用于窗口管理，与窗格 ID、会话 ID 分开使用。
+2. 如果 Frost 在副列，先聚焦它，再按默认快捷键 `Alt+Enter` 提到主列。也可用 `jwm-tool msg focus_window --args '{"id":WINDOW_ID}'` 聚焦，先把 `WINDOW_ID` 换成实际的数字窗口 ID。确认焦点后运行 `jwm-tool msg zoom`。Frost 已在主位时跳过这一步。
+3. 运行 `jwm-tool msg set_nmaster --args '{"value":2}'`。需要恢复时把 `2` 改回原值。如果镜像底栏被裁掉，调整该窗口高度，再核对「直接输入」或「只读」状态。
+
 ## 多人接力和断线恢复
 
 默认允许各编辑者轮流输入。要连续敲一段命令，先在镜像按 **Ctrl+T**，看到「专注输入」后再开始。其他镜像显示持有者名称，仍能实时浏览和发提案。再次按 **Ctrl+T** 或断开连接即可交还。最后一次成功输入后空闲 30 秒也会自动释放。轮询和发提案不会续期。专注仅约束共享连接，源端键盘和已配对手机仍能输入。显示名可以相同，控制权按实际连接判断。

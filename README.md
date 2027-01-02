@@ -578,19 +578,62 @@ report to a public issue.
 
 ## Share one terminal tab with people and agents
 
-On Linux, right-click a live tab in Anvil, Forge, Ember, Frost or Aether
-and choose **Share / Manage Session…**. After sharing, enter `ember` to open
-that session in Ember or `all` for the other four applications. For an existing window, choose
-**Mirror Shared Session** on another tab or run `jwm-remote terminal session mirror`.
-Editable mirrors send keys to the same running process. Ctrl+G toggles the
-proposal board and Ctrl+Q detaches. Ctrl+T reserves shared input until release,
-disconnect or 30 seconds without typing. Other guests can keep proposing.
-Mirrors try to rejoin the original session for 15 seconds after a connection loss.
-Check the recovered screen and press Ctrl+G to resume. Use the updated phone broker or start a
-standalone broker with `jwm-remote terminal session serve`. The `join` command
-opens the board and `agent` streams JSON in both directions. Each relay
-guest gets a separate, revocable invitation.
-See [五终端共享会话](docs/terminal-session.zh-CN.md) for a walkthrough.
+Keep a Codex tab running in Frost and open the same live process in Anvil,
+Forge, Ember and Aether. Any of the five can host. On Linux, use the existing
+terminal phone service or start `jwm-remote terminal session serve --allow-input`
+in a separate terminal. Omit `--allow-input` for viewing and proposals only.
+
+**From the tab menu**, right-click the source tab and choose **Share / Manage
+Session…**. Check the selected pane and preview. For editing, choose `3`, type
+`edit` to confirm and press Enter to accept the default name. In the management
+tab, enter `all` for four new windows or `ember` for just Ember. Keep the source
+tab open. To join in an existing window, use **Mirror Shared Session** there.
+
+### Open the other four terminals from the command line
+
+Use another shell on the same graphical desktop under the same Linux account.
+`jterm-phone session` is shorthand for `jwm-remote terminal session`.
+Run `jterm-phone session list` and match the app, window PID and pane number.
+If several tabs share a PID, check the preview in the source tab menu.
+Replace `PANE_ID` below with the chosen pane's ID. This Bash example uses
+`jq` and grants command execution as the source user for up to two hours.
+Use `--role view` for read-only access or `--role propose` for suggestions.
+
+```bash
+pane='PANE_ID'
+sid=$(jterm-phone session share "$pane" --role edit --minutes 120 \
+  --title 'Frost · Codex' --json | jq -er '.id') &&
+  jterm-phone session open "$sid" --to all --json
+```
+
+If `share` reports `terminal busy`, refresh `jterm-phone session list` and
+retry sharing only if the pane is still unshared. For an existing share, set
+`sid` to its **session ID** and run only `open`. With exactly one Frost share,
+`jterm-phone session open frost --to all` also works. Each call opens new
+windows. Check `opened` and `failed` for launch results, then verify actual
+connections once the windows load. Filter the snapshot to keep terminal
+contents out of the output.
+
+```bash
+jterm-phone session snapshot "$sid" --name check --json |
+  jq '{id, role, members, writable: .frame.writable}'
+```
+
+Look for Anvil, Forge, Ember and Aether in `members`. The temporary `check`
+connection is the snapshot reader. Compare the live output in each window.
+If only Ember failed, retry with `jterm-phone session open "$sid" --to ember`.
+
+In an editable mirror, keys go directly to the source process. **Ctrl+T**
+reserves shared input until release, disconnect or 30 seconds without typing.
+**Ctrl+G** toggles the proposal board. **Ctrl+Q** detaches one mirror.
+`jterm-phone session stop "$sid"` ends the share and keeps the source running.
+Mirrors try to rejoin for 15 seconds after a connection loss. Check the
+recovered screen and press Ctrl+G to resume.
+
+The `join` command opens the board and `agent` streams JSON in both directions.
+Each relay guest gets a separate, revocable invitation. See
+[五终端共享会话](docs/terminal-session.zh-CN.md) for pane selection, JWM tiling
+and relay setup.
 
 ## Control terminal tabs from a phone
 
