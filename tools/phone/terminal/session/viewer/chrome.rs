@@ -121,7 +121,7 @@ impl View {
         } else {
             ""
         };
-        let mut title = format!("  镜像 · {}{crop}", state.title);
+        let mut title = format!("  镜像 {:.8} · {}{crop}", state.id, state.title);
         let full = format!(
             "  在线 {online}  ^G 提案 {proposals}{focus}  ^B 回看  ^P 列表  ^F 搜索  ^O 帮助  ^Q 退出 "
         );

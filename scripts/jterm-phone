@@ -30,6 +30,10 @@ if (( $# )); then
             printf '%s\n' '五终端手机远控' \
                 '  jterm-phone           打开中文向导' \
                 '  jterm-phone session   共享单个窗格、加入会话或邀请协作者' \
+                '  jterm-phone session probe [--local] [--json]   查找共享池会话，不读取终端画面' \
+                '  jterm-phone session pool [--open ID,ID]   选择一个或多个会话，分窗口控制' \
+                '  jterm-phone session publish ID [--role edit]   发布给配对设备，默认只读' \
+                '  jterm-phone session withdraw ID   撤回公网发布，保留本机共享' \
                 '  jterm-phone session status [来源应用或会话 ID]   查看成员、专注输入、提案数和剩余时间' \
                 '  jterm-phone session pause [来源]   暂停镜像和 agent 输入，保留画面和提案' \
                 '  jterm-phone session resume [来源]   恢复共享输入，镜像按 Ctrl+G 核对后继续' \

@@ -43,7 +43,7 @@ def native_pair(h, run, focus, x, wait, original):
     menu(frost, 'frost', 127, 231)
     # The third permission can be selected with a click. It still needs
     # an explicit typed confirmation before anyone can execute commands.
-    x('mousemove', '--window', frost, '535', '364', 'click', '1')
+    x('mousemove', '--window', frost, '535', '381', 'click', '1')
     time.sleep(.2)
     x('type', 'edit')
     x('key', 'Return', 'Return')
@@ -53,6 +53,7 @@ def native_pair(h, run, focus, x, wait, original):
     sid = room['id']
     ember = focus('studio', 'ember')
     menu(ember, 'ember', 109, 391)
+    x('key', '1', 'Return')  # Select the single entry in the shared pool.
     wait(lambda: 'Ember' in run('snapshot', sid)['members'], 'native Ember mirror')
     focus('studio', 'frost')
     x('key', 'r', 'Return')
@@ -121,7 +122,7 @@ def exercise(h, lab, source, targets, native=False):
         else:
             client = phone
             h.env[machine]['XDG_RUNTIME_DIR'] = host['XDG_RUNTIME_DIR']
-            args = [*cli, 'mirror', '--name', app.title()]
+            args = [*cli, 'mirror', sid, '--name', app.title()]
         h.args.fixture_script = Path(__file__).resolve()
         (h.path / machine / (app + '.json')).write_text(json.dumps(list(map(str, args))))
         h.launch(machine, app)

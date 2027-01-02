@@ -109,6 +109,29 @@ fn grant(app: wire::App, session: &str) -> RemoteResult<Role> {
         .ok_or_else(|| "session ended".into())
 }
 
+/// All remote participants pass the same narrow allowlist. The first
+/// successful join attaches a new, independent broker connection.
+pub(super) fn forward(
+    client: &mut Option<Client>,
+    app: wire::App,
+    session: &str,
+    role: Role,
+    request: Request,
+) -> RemoteResult<Response> {
+    let Some(request) = restrict(request, session, role, client.is_some()) else {
+        return Ok(Response::error("operation outside invitation"));
+    };
+    if let Some(client) = client {
+        return client.exchange(request);
+    }
+    let mut local = Client::connect(app)?;
+    let response = local.exchange(request)?;
+    if matches!(response, Response::State(_)) {
+        *client = Some(local);
+    }
+    Ok(response)
+}
+
 pub(super) fn invite(
     session: String,
     relay: RelayArgs,
@@ -159,20 +182,7 @@ pub(super) fn invite(
         });
         let result = route.serve_records(&stop, || {
             let mut client: Option<Client> = None;
-            move |request| {
-                let Some(request) = restrict(request, session, role, client.is_some()) else {
-                    return Ok(Response::error("operation outside invitation"));
-                };
-                if let Some(client) = &mut client {
-                    return client.exchange(request);
-                }
-                let mut local = Client::connect(app)?;
-                let response = local.exchange(request)?;
-                if matches!(response, Response::State(_)) {
-                    client = Some(local);
-                }
-                Ok(response)
-            }
+            move |request| forward(&mut client, app, session, role, request)
         });
         stop.store(true, Ordering::Release);
         watchdog.thread().unpark();
@@ -218,7 +228,28 @@ mod tests {
         let resolve = || Request::Resolve { id: 1 };
         assert!(restrict(Request::List, "tab", Role::Edit, true).is_none());
         for joined in [false, true] {
-            use super::super::Control;
+            use super::super::{Control, pool};
+            for action in [
+                pool::Action::Inspect,
+                pool::Action::Withdraw,
+                pool::Action::Publish {
+                    peer: "peer".into(),
+                    role: Role::Edit,
+                },
+            ] {
+                assert!(
+                    restrict(
+                        Request::Pool {
+                            id: "tab".into(),
+                            action
+                        },
+                        "tab",
+                        Role::Edit,
+                        joined
+                    )
+                    .is_none()
+                );
+            }
             for action in [
                 Control::Pause,
                 Control::Resume,

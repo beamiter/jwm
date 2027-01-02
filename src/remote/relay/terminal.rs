@@ -127,8 +127,22 @@ impl Route {
     where
         F: FnMut(Q) -> RemoteResult<R>,
     {
+        self.serve_with_progress(stop, |_| {}, open)
+    }
+
+    /// Report relay registration independently of end-to-end authentication.
+    /// This lets a session pool distinguish a waiting route from a stale one.
+    pub fn serve_with_progress<Q: DeserializeOwned, R: Serialize, F>(
+        &self,
+        stop: &AtomicBool,
+        progress: impl Fn(super::ShareProgress) + Copy,
+        open: impl Fn() -> F,
+    ) -> RemoteResult<()>
+    where
+        F: FnMut(Q) -> RemoteResult<R>,
+    {
         let mut access = self.access();
-        while let Some(stream) = access.next_host_stream(stop, |_| {})? {
+        while let Some(stream) = access.next_host_stream(stop, progress)? {
             if let Ok(mut link) = Link::start(stream, &self.key, self.target.id(), true) {
                 eprintln!("jwm-remote: authenticated terminal gateway connected");
                 let mut handle = open();

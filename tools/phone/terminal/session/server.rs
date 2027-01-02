@@ -52,6 +52,8 @@ impl Server {
         fs::set_permissions(&guard.0, Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let hub = Arc::new(Hub {
+            broker: app,
+            pool: Mutex::default(),
             directory,
             stop,
             rooms: Mutex::default(),
@@ -98,6 +100,8 @@ impl Server {
 }
 
 struct Hub {
+    broker: wire::App,
+    pool: Mutex<pool::Pool>,
     directory: Arc<Directory>,
     stop: Arc<AtomicBool>,
     rooms: Mutex<BTreeMap<String, Arc<Room>>>,
@@ -279,7 +283,42 @@ impl Hub {
     }
 
     fn prune(&self) {
-        self.rooms.lock().unwrap().retain(|_, room| self.live(room));
+        let mut pool = self.pool.lock().unwrap();
+        let mut rooms = self.rooms.lock().unwrap();
+        rooms.retain(|_, room| self.live(room));
+        pool.retain(|id| rooms.contains_key(id));
+    }
+
+    fn pool(&self, id: &str, action: pool::Action) -> Response {
+        if let pool::Action::Publish { role, peer } = action {
+            if !matches!(
+                self.control(id, Some(Control::Inspect)),
+                Response::Activity(_)
+            ) {
+                return Response::error(ENDED);
+            }
+            let mut pool = self.pool.lock().unwrap();
+            let Some(room) = self.rooms.lock().unwrap().get(id).cloned() else {
+                return Response::error(ENDED);
+            };
+            let Some(pane) = self
+                .directory
+                .catalog()
+                .1
+                .into_iter()
+                .find(|p| p.id == room.summary.pane)
+            else {
+                return Response::error(ENDED);
+            };
+            if let Err(e) = pool.publish(self.broker, &room.summary, &pane, role, &peer) {
+                return Response::error(&e.to_string());
+            }
+        } else if matches!(action, pool::Action::Withdraw) {
+            self.pool.lock().unwrap().withdraw(id);
+        }
+        Response::Pool {
+            status_info: self.pool.lock().unwrap().status(id),
+        }
     }
 
     fn list(&self) -> Catalog {
@@ -443,6 +482,7 @@ impl Hub {
         room.ended.store(true, Ordering::Release);
         // Wait for a previously admitted write before acknowledging stop.
         drop(room.board.lock().unwrap());
+        self.pool.lock().unwrap().withdraw(id);
         Response::Ok
     }
 
@@ -489,6 +529,7 @@ impl Hub {
             } else {
                 match request {
                     Request::List => Response::Catalog(self.list()),
+                    Request::Pool { id, action } => self.pool(&id, action),
                     Request::Activity { id } => self.control(&id, None),
                     Request::Control { id, action } => self.control(&id, Some(action)),
                     Request::Preview { pane } => self.preview(&pane),

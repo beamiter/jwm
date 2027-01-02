@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Exercise two private desktops and their real PTYs, with a loopback-only relay."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+import pexpect
+
+
+def exercise(h, lab):
+    wait = lab["eventually"]
+    host, guest = h.env["studio"], h.env["office"]
+    cli = [str(h.jwm), "terminal", "session"]
+    h.start_relay()
+    directories = []
+    for env, local, peer in [(host, "studio", "office"), (guest, "office", "studio")]:
+        root = Path(env["XDG_CONFIG_HOME"]) / "jwm/remote"
+        directories.append(root)
+        root.mkdir(parents=True)
+        (root / "relay.toml").write_text(f'address = "{h.relay}"\n')
+        (root / "session-pool.json").write_text(json.dumps(dict(local=local, peer=peer)))
+        shutil.copyfile(h.key, root / "relay.key")
+        if env is host:
+            h.start(
+                "pair-key", env, h.jwm, "keygen", "--output", root / "session-pool.key", check=True
+            )
+        else:
+            shutil.copyfile(directories[0] / "session-pool.key", root / "session-pool.key")
+        bindir = Path(env["HOME"]) / ".local/bin"
+        bindir.mkdir(parents=True)
+        (bindir / "jwm-remote").symlink_to(h.jwm)
+        for app in lab["APPS"]:
+            (bindir / app).symlink_to(h.args.bin_dir / app)
+        env["PATH"] = str(bindir) + ":/usr/bin:/bin"
+        h.start(local + "-broker", env, *cli, "serve", "--allow-input")
+
+    def cmd(*args, env=host, raw=False, fail=False):
+        result = sp.run(
+            [*cli, *args, *(() if raw else ("--json",))],
+            cwd=h.path,
+            stdin=sp.DEVNULL,
+            env=env,
+            capture_output=True,
+            timeout=12,
+            text=True,
+        )
+        assert bool(result.returncode) == fail, (args, result.stderr)
+        return result.stdout if raw or fail else json.loads(result.stdout)
+
+    def cli_tty(*args, env=guest, cols=108):
+        return pexpect.spawn(
+            cli[0],
+            cli[1:] + list(args),
+            cwd=str(h.path),
+            env=env,
+            encoding="utf-8",
+            timeout=10,
+            dimensions=(34, cols),
+        )
+
+    def x(*parts):
+        proc = sp.run(["xdotool", *parts], env=guest, capture_output=True, text=True, timeout=6)
+        return proc.stdout.strip()
+
+    for app in ["anvil", "forge", "frost"]:
+        h.launch("studio", app)
+    h.launch("office", "ember")
+    wait(
+        lambda: len(cmd("list")["panes"]) == 3 and len(cmd("list", env=guest)["panes"]) == 1,
+        "panes",
+    )
+    panes = {p["app"]: p for p in cmd("list")["panes"]}
+    files = {app: h.path / "studio" / app / "received" for app in panes}
+    for path in files.values():
+        wait(path.exists, "real PTY")
+    private = cmd("share", panes["frost"]["id"], "--title", "local only", "--role", "edit")["id"]
+    assert len(cmd("probe", "--local")["sessions"]) == 1
+    assert not cmd("probe", env=guest)["sessions"]
+    with cli_tty("manage", panes["anvil"]["id"], env=host) as p:
+        p.expect_exact("公网可控")
+        p.sendline("w")
+        p.expect_exact("确认共享")
+        p.sendline("")
+        p.expect(pexpect.EOF)
+    assert len(cmd("list")["sessions"]) == 1
+    with cli_tty("manage", panes["anvil"]["id"], env=host) as p:
+        p.expect_exact("公网可控")
+        p.sendline("w")
+        p.expect_exact("确认共享")
+        p.sendline("y")
+        p.expect_exact("撤回公网共享")
+        p.sendline("")
+        p.expect(pexpect.EOF)
+    one = next(r for r in cmd("list")["sessions"] if r["id"] != private)
+    two = cmd("share", panes["forge"]["id"], "--title", one["title"], "--role", "edit")
+    cmd("publish", two["id"], "--role", "edit", raw=True)
+
+    def probe(n=2):
+        def read():
+            report = cmd("probe", env=guest)
+            assert "local only" not in str(report)
+            assert all(
+                k not in str(report)
+                for k in ("session_key", "frame", "proposals", "members", "pid")
+            )
+            return report if len(report["sessions"]) == n else None
+
+        return wait(read, "paired pool")["sessions"]
+
+    first, second = probe()
+    assert [first["id"], second["id"]] == [one["id"], two["id"]]
+    assert not cmd("status", first["id"])["members"]
+    assert not cmd("probe", "--local", env=guest)["sessions"]
+    print(
+        "ok  source preview, cancellation, public opt-in, metadata-only discovery, private pane hidden"
+    )
+    wrong = directories[1] / "session-pool.key"
+    wrong.write_text("04" * 32 + "\n")
+    assert not cmd("probe", env=guest)["sessions"]
+    shutil.copyfile(directories[0] / wrong.name, wrong)
+    probe()
+    print("ok  incorrect pair key cannot discover sessions")
+    old = set(x("search", "--onlyvisible", "--class", "ember").splitlines())
+    with cli_tty("mirror", "--name", "Ember") as p:
+        p.expect_exact("多选会话")
+
+        # Mouse hit targets in the 108x34 picker. Toggle both rows,
+        # deselect one, then use the page shortcut to complete the set.
+        def click(y):
+            p.send(f"\x1b[<0;20;{y}M\x1b[<0;20;{y}m")
+
+        click(8)
+        p.expect_exact("选中本页")
+        click(6)
+        p.expect_exact("打开已选的 1 个会话")
+        click(7)
+        p.expect_exact("打开已选的 2 个会话")
+        click(6)
+        p.expect_exact("打开已选的 1 个会话")
+        p.sendline("a")
+        p.expect_exact("打开已选的 2 个会话")
+        p.sendline("o")
+        p.expect_exact("直接输入")
+        p.expect_exact(first["id"][:8])
+        p.expect_exact("anvil")
+        wait(lambda: cmd("status", two["id"])["members"] == ["Ember"], "second viewer")
+        new = wait(
+            lambda: set(x("search", "--onlyvisible", "--class", "ember").splitlines()) - old,
+            "new window",
+        )
+        (window,) = new
+        x("windowraise", window, "windowfocus", "--sync", window, "sleep", "0.55")
+        assert all(r["occupied"] for r in probe())
+        p.send("alpha\r")
+        x("type", "--delay", "40", "beta")
+        x("key", "Up", "Return")
+        wait(lambda: files["anvil"].read_bytes() == b"alpha\r", "exact first pane")
+        wait(lambda: files["forge"].read_bytes() == b"beta\x1b[A\r", "exact second pane")
+        assert not files["frost"].read_bytes()
+        cmd("withdraw", one["id"], raw=True)
+        p.expect(pexpect.EOF, timeout=22)
+        assert not cmd("status", one["id"])["members"]
+        x("type", "post")
+        wait(lambda: files["forge"].read_bytes().endswith(b"post"), "independent mirror survived")
+        x("key", "ctrl+q")
+        wait(lambda: not cmd("status", two["id"])["members"], "second detach")
+    print("ok  parallel same-title mirrors, exact per-pane keys and isolated withdrawal")
+    cmd("publish", one["id"], "--role", "view", raw=True)
+    replacement = probe()[0]
+    assert replacement["slot"] != first["slot"] and replacement["role"] == "view"
+    with cli_tty("mirror", first["id"], "--pool-slot", first["slot"]) as p:
+        p.expect_exact("回车关闭")
+        p.sendline("")
+        p.expect(pexpect.EOF)
+    with cli_tty("pool", "--open", one["id"]) as p:
+        p.expect_exact("只读")
+        p.send("blocked\r")
+        time.sleep(0.4)
+        assert files["anvil"].read_bytes() == b"alpha\r"
+        p.sendcontrol("q")
+        p.expect(pexpect.EOF)
+    cmd("pause", two["id"])
+    assert probe()[1]["paused"]
+    cmd("resume", two["id"])
+    print("ok  stale publication refused, read-only enforced, pause reported")
+    local_pane = cmd("list", env=guest)["panes"][0]
+    local = cmd("share", local_pane["id"], "--role", "edit", env=guest)
+    mixed = probe(3)
+    assert mixed[0]["origin"] == "local" and mixed[0]["id"] == local["id"]
+    with cli_tty("pool", cols=44) as p:
+        p.expect_exact("共享池")
+        p.expect_exact("studio")
+        p.sendline("1")
+        p.expect_exact("直接输入")
+        p.send("private")
+        wait(lambda: (h.path / "office/ember/received").read_bytes() == b"private", "local pool")
+        p.sendcontrol("q")
+        p.expect(pexpect.EOF)
+    cmd("stop", one["id"])
+    assert probe(2)[1]["id"] == two["id"]
+    cmd("stop", two["id"])
+    assert probe(1)[0]["id"] == local["id"]
+    assert not files["frost"].read_bytes()
+    print("ok  narrow mixed pool, local interactive attach, stop and prune")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument(
+        "--core-dir", type=Path, default=Path(__file__).resolve().parents[2] / "jterm_core"
+    )
+    parser.add_argument("--jwm-remote", type=Path)
+    parser.add_argument("--relay-binary", type=Path)
+    args = parser.parse_args()
+    lab = runpy.run_path(str(args.core_dir / "scripts/native-terminal-remote-smoke.py"))
+    if os.getpid() != 1:
+        with tempfile.TemporaryDirectory(prefix="jtp-x-") as tmp:
+            return sp.call(
+                [
+                    "xvfb-run",
+                    "-a",
+                    "-s",
+                    "-screen 0 1650x1050x24 -nolisten tcp",
+                    "unshare",
+                    "--user",
+                    "--map-current-user",
+                    "--keep-caps",
+                    "--net",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                    "sh",
+                    "-ec",
+                    'ip link set lo up; exec "$@"',
+                    "sh",
+                    sys.executable,
+                    "-Bu",
+                    *sys.argv,
+                ],
+                env=lab["private_env"](Path(tmp)),
+            )
+    if (
+        not __debug__
+        or {n for _, n in socket.if_nameindex()} != {"lo"}
+        or not os.environ.get("DISPLAY")
+    ):
+        parser.error("requires assertions, Xvfb and loopback isolation")
+    args.bin_dir = args.bin_dir.resolve()
+    if args.relay_binary:
+        args.relay_binary = args.relay_binary.resolve()
+    args.backend, args.mode, args.netns, args.tabs = "x11", "raw", False, False
+    with tempfile.TemporaryDirectory(prefix="jtp-", dir="/tmp") as tmp, ExitStack() as stack:
+        h = lab["Harness"](Path(tmp), args, stack)
+        if args.jwm_remote:
+            h.jwm = args.jwm_remote.resolve()
+        exercise(h, lab)
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())

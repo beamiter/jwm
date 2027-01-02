@@ -261,7 +261,7 @@ impl Access<'_> {
     pub(super) fn next_host_stream(
         &mut self,
         shutdown: &AtomicBool,
-        progress: fn(ShareProgress),
+        progress: impl Fn(ShareProgress) + Copy,
     ) -> RemoteResult<Option<TcpStream>> {
         progress(ShareProgress::Connecting);
         let mut backoff = Duration::from_secs(1);
@@ -324,7 +324,7 @@ impl Access<'_> {
         &mut self,
         stream: TcpStream,
         shutdown: &AtomicBool,
-        progress: fn(ShareProgress),
+        progress: impl Fn(ShareProgress) + Copy,
     ) -> RemoteResult<Option<TcpStream>> {
         let mut control = self.register(stream, HOST)?;
         control.expect_status(WAITING)?;

@@ -3,6 +3,7 @@
 //! Each invitation proxies a single participant, never a phone or broker API.
 mod agent;
 mod cli;
+mod pool;
 mod relay;
 mod server;
 mod stream;
@@ -183,6 +184,11 @@ enum Control {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     List,
+    // Same-UID owner request. Neither relay nor phone can issue it.
+    Pool {
+        id: String,
+        action: pool::Action,
+    },
     Activity {
         id: String,
     },
@@ -238,6 +244,7 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum Response {
+    Pool { status_info: pool::Status },
     Catalog(Catalog),
     Activity(Activity),
     Preview { frame: wire::Frame },

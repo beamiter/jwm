@@ -156,6 +156,14 @@ fn mirror_args(
 // this. Use the same binary and the exact selected room, even if the
 // catalog or the user's PATH changes before the new window is ready.
 pub(super) fn launch_mirror(app: App, session: &str) -> Result<u32, String> {
+    launch_pool_mirror(app, session, None)
+}
+
+pub(super) fn launch_pool_mirror(
+    app: App,
+    session: &str,
+    slot: Option<&str>,
+) -> Result<u32, String> {
     if !graphical_session() {
         return Err("请在本机图形桌面打开镜像".into());
     }
@@ -165,7 +173,13 @@ pub(super) fn launch_mirror(app: App, session: &str) -> Result<u32, String> {
         .ok()
         .filter(|p| p.to_str().is_some() && executable(p))
         .ok_or("无法定位当前 jwm-remote")?;
-    let argv = mirror_args(app, session, &home, &helper)?;
+    let mut argv = mirror_args(app, session, &home, &helper)?;
+    if let Some(slot) = slot {
+        if !valid_pane(slot) {
+            return Err("无效的共享池入口".into());
+        }
+        argv.extend(["--pool-slot".into(), slot.into()]);
+    }
     let mut cmd = Command::new(program);
     cmd.args(argv)
         .env("JTERM_REMOTE", "off")

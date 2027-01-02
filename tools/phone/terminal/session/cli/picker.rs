@@ -5,7 +5,7 @@ use crate::phone::terminal::APPS;
 use ui::Tone;
 use viewer::menu::Menu;
 
-fn ask(prompt: &str) -> RemoteResult<String> {
+pub(super) fn ask(prompt: &str) -> RemoteResult<String> {
     print!("{prompt} ");
     io::stdout().flush()?;
     let mut value = String::new();
@@ -29,7 +29,7 @@ fn join(session: Option<String>, invite: Option<PathBuf>) -> RemoteResult<()> {
     })))
 }
 
-fn role(limit: Role, mut menu: Menu) -> RemoteResult<Option<Role>> {
+fn role_choices(limit: Role, menu: &mut Menu) {
     menu.note(Tone::Body, "");
     menu.choice('1', Tone::Quiet, "只读    查看画面、历史和提案");
     if limit >= Role::Propose {
@@ -39,16 +39,22 @@ fn role(limit: Role, mut menu: Menu) -> RemoteResult<Option<Role>> {
         menu.choice('3', Tone::Alert, "编辑    可用源账户执行命令");
     }
     menu.note(Tone::Body, "");
-    Ok(
-        match menu.choose("选择权限 · 直接回车取消  ›", ask)?.as_str() {
-            "1" => Some(Role::View),
-            "2" if limit >= Role::Propose => Some(Role::Propose),
-            "3" if limit == Role::Edit && ask("确认授予命令执行权限，请输入 edit")? == "edit" => {
-                Some(Role::Edit)
-            }
-            _ => None,
-        },
-    )
+}
+
+fn role(limit: Role, mut menu: Menu) -> RemoteResult<Option<Role>> {
+    role_choices(limit, &mut menu);
+    parse_role(limit, &menu.choose("选择权限 · 直接回车取消  ›", ask)?)
+}
+
+fn parse_role(limit: Role, value: &str) -> RemoteResult<Option<Role>> {
+    Ok(match value {
+        "1" => Some(Role::View),
+        "2" if limit >= Role::Propose => Some(Role::Propose),
+        "3" if limit == Role::Edit && ask("确认授予命令执行权限，请输入 edit")? == "edit" => {
+            Some(Role::Edit)
+        }
+        _ => None,
+    })
 }
 
 fn invite(room: &Summary) -> RemoteResult<()> {
@@ -72,7 +78,22 @@ fn invite(room: &Summary) -> RemoteResult<()> {
     )
 }
 
-fn preview(app: wire::App, pane: &wire::Pane) -> RemoteResult<Option<Summary>> {
+fn confirm_pool(peer: &str, grant: Role, heading: &str) -> RemoteResult<bool> {
+    let mut m = Menu::new("确认共享", heading.into());
+    m.note(
+        Tone::Body,
+        format!("共享范围  ·  本机 + {peer}  ·  {}", ui::access(grant)),
+    );
+    m.note(Tone::Hint, "共享此窗格的实时画面与可用历史。");
+    if grant == Role::Edit {
+        m.note(Tone::Alert, "对方可以用你的账户执行命令。");
+    }
+    m.choice('y', Tone::Live, format!("发布到 {peer}"));
+    m.choice('q', Tone::Quiet, "取消");
+    Ok(m.choose("输入 y 确认，回车取消", ask)? == "y")
+}
+
+fn preview(app: wire::App, pane: &wire::Pane, native: bool) -> RemoteResult<Option<Summary>> {
     let response = setup_request(app, || Request::Preview {
         pane: pane.id.clone(),
     })?;
@@ -110,26 +131,66 @@ fn preview(app: wire::App, pane: &wire::Pane) -> RemoteResult<Option<Summary>> {
     }
     menu.note(Tone::Body, "");
     menu.note(Tone::Hint, "会共享实时输出和历史，请先核对内容。");
-    let Some(role) = role(
-        if frame.writable {
-            Role::Edit
-        } else {
-            Role::Propose
-        },
-        menu,
-    )?
-    else {
-        return Ok(None);
+    let limit = if frame.writable {
+        Role::Edit
+    } else {
+        Role::Propose
     };
     let default = format!("{} · #{}", ui::app_name(pane.app), pane.number);
-    let title = ask(&format!("会话名 [{default}]"))?;
-    let room = share(
-        app,
-        pane.id.clone(),
-        Some(if title.is_empty() { default } else { title }),
-        role,
-        120,
-    )?;
+    let pair = if native {
+        pool::Pair::load().ok().flatten()
+    } else {
+        None
+    };
+    if native {
+        menu.note(Tone::Heading, "本机共享池  ·  仅当前用户");
+    }
+    role_choices(limit, &mut menu);
+    if let Some(pair) = &pair {
+        menu.note(Tone::Heading, format!("本机 + {}  ·  已配对", pair.peer));
+        menu.choice('v', Tone::Focus, "公网只读  ·  共享 2 小时");
+        if frame.writable {
+            menu.choice('w', Tone::Live, "公网可控  ·  共享 2 小时");
+        }
+    }
+    let choice = menu.choose("选择权限 · 直接回车取消  ›", ask)?;
+    let (role, title, peer) = if let Some(pair) = pair
+        && (choice == "v" || (choice == "w" && frame.writable))
+    {
+        let grant = if choice == "v" {
+            Role::View
+        } else {
+            Role::Edit
+        };
+        if !confirm_pool(&pair.peer, grant, &default)? {
+            return Ok(None);
+        }
+        (
+            grant,
+            format!("{} · {default}", pair.local),
+            Some(pair.peer),
+        )
+    } else {
+        let Some(role) = parse_role(limit, &choice)? else {
+            return Ok(None);
+        };
+        let title = ask(&format!("会话名 [{default}]"))?;
+        (role, if title.is_empty() { default } else { title }, None)
+    };
+    let room = share(app, pane.id.clone(), Some(title), role, 120)?;
+    if let Some(peer) = peer
+        && let Err(e) = browser::publish(&room.id, role, &peer)
+    {
+        let stopped = Client::connect(app).and_then(|mut c| {
+            c.exchange(Request::Stop {
+                id: room.id.clone(),
+            })
+        });
+        if !matches!(stopped, Ok(Response::Ok)) {
+            return Err(format!("未确认公网发布和回退，请核对会话 {} · {e}", room.id).into());
+        }
+        return Err(format!("公网发布失败，已结束本次共享 · {e}").into());
+    }
     Ok(Some(room))
 }
 
@@ -209,6 +270,34 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
         menu.choice(key, tone, format!("{name:<8} {mark}"));
     }
     menu.note(Tone::Body, "");
+    if let Ok(Some(pair)) = pool::Pair::load()
+        && let Ok(status) = browser::inspect(source.broker, &room.id, pool::Action::Inspect)
+    {
+        if let Some(role) = status.role {
+            let state = if status.occupied {
+                "已接入"
+            } else if status.ready {
+                "等待接入"
+            } else {
+                "连接中"
+            };
+            menu.choice(
+                'x',
+                Tone::Alert,
+                format!(
+                    "撤回公网共享  ·  {}  ·  {}  ·  {state}",
+                    pair.peer,
+                    ui::access(role)
+                ),
+            );
+        } else {
+            menu.choice(
+                'w',
+                Tone::Focus,
+                format!("发布到配对设备 {}  ·  {}", pair.peer, ui::access(room.role)),
+            );
+        }
+    }
     menu.choice('4', Tone::Quiet, "在此镜像");
     menu.choice('1', Tone::Focus, "进入提案板");
     menu.choice('2', Tone::Focus, "邀请中继协作者");
@@ -243,6 +332,17 @@ fn existing(room: &Summary) -> RemoteResult<bool> {
             .as_str()
         {
             "r" => continue,
+            "w" => {
+                let pair = pool::Pair::required()?;
+                if confirm_pool(&pair.peer, room.role, &room.title)? {
+                    browser::publish(&room.id, room.role, &pair.peer)?;
+                }
+                continue;
+            }
+            "x" => {
+                browser::change(&room.id, pool::Action::Withdraw)?;
+                continue;
+            }
             "p" if room.role == Role::Edit && source.has_controls => {
                 source.control(Control::Pause)?;
                 continue;
@@ -323,7 +423,7 @@ pub(super) fn manage(id: &str) -> RemoteResult<()> {
             };
             if let Some(room) = catalog.sessions.iter().find(|s| s.pane == id) {
                 existing(room)?;
-            } else if let Some(room) = preview(app, pane)? {
+            } else if let Some(room) = preview(app, pane, true)? {
                 println!("\n共享有效期 2 小时。关闭管理标签不影响共享。");
                 existing(&room)?;
             }
@@ -480,7 +580,7 @@ pub(super) fn run() -> RemoteResult<()> {
                 return Ok(());
             }
         } else {
-            if let Some(room) = preview(app, pane)? {
+            if let Some(room) = preview(app, pane, true)? {
                 receipt(&room, 120);
             }
             return Ok(());

@@ -1,3 +1,4 @@
+mod browser;
 mod open;
 mod picker;
 mod status;
@@ -47,6 +48,32 @@ pub(crate) enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Discover shared sessions, without joining, reading screens or requesting keys.
+    Probe {
+        #[arg(long)]
+        local: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse local and paired sessions. Select several to control in separate windows.
+    Pool {
+        /// Full session IDs or unique prefixes, separated by commas.
+        #[arg(long)]
+        open: Option<String>,
+        /// Terminal for additional windows. Also used as the display name.
+        #[arg(long, default_value = "Ember")]
+        name: String,
+        #[arg(long)]
+        local: bool,
+    },
+    /// Publish an existing session to the paired device. Defaults to view only.
+    Publish {
+        session: String,
+        #[arg(long, value_enum, default_value = "view")]
+        role: Role,
+    },
+    /// Disconnect the paired mirror and remove the listing. Local sharing continues.
+    Withdraw { session: String },
     /// Make a single local pane a shared session. Edit allows command execution.
     Share {
         pane: String,
@@ -128,6 +155,9 @@ pub(crate) enum Action {
         invite: Option<PathBuf>,
         #[arg(long, requires = "invite")]
         relay_key_file: Option<PathBuf>,
+        /// Pin the short-lived publication route selected by the pool browser.
+        #[arg(long, requires = "session", hide = true)]
+        pool_slot: Option<String>,
         #[arg(long, default_value = "mirror")]
         name: String,
     },
@@ -428,6 +458,17 @@ pub(in crate::phone::terminal) fn run(action: Option<Action>) -> RemoteResult<()
     match action.unwrap_or(Action::List { json: false }) {
         Action::Serve { apps, allow_input } => serve(apps, allow_input),
         Action::List { json } => list(json),
+        Action::Probe { local, json } => browser::probe(local, json),
+        Action::Pool { open, name, local } => browser::browse(&name, local, open.as_deref()),
+        Action::Publish { session, role } => {
+            let pair = pool::Pair::required()?;
+            browser::publish(&session, role, &pair.peer)
+        }
+        Action::Withdraw { session } => {
+            browser::change(&session, pool::Action::Withdraw)?;
+            println!("已从公网共享池撤回，本机共享继续。");
+            Ok(())
+        }
         Action::Share {
             pane,
             title,
@@ -480,11 +521,27 @@ pub(in crate::phone::terminal) fn run(action: Option<Action>) -> RemoteResult<()
         Action::Open { session, to, json } => open::run(session.as_deref(), to, json),
         Action::Manage { pane } => picker::interactive(picker::manage(&pane)),
         Action::Mirror {
+            pool_slot,
             session,
             invite,
             relay_key_file,
             name,
         } => {
+            if let Some(slot) = pool_slot {
+                return picker::interactive(browser::remote(
+                    session.as_deref().ok_or("missing session")?,
+                    &slot,
+                    &name,
+                ));
+            }
+            if session.is_none()
+                && invite.is_none()
+                && crate::phone::terminal::APPS
+                    .iter()
+                    .any(|a| a.name().eq_ignore_ascii_case(&name))
+            {
+                return picker::interactive(browser::browse(&name, false, None));
+            }
             let target = Target {
                 session,
                 invite,
