@@ -155,12 +155,20 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
     };
     let mut menu = Menu::new(heading, room.title.clone());
     menu.note(
-        Tone::Strong,
+        if activity.is_some_and(|a| a.input_paused == Some(true)) {
+            Tone::Alert
+        } else {
+            Tone::Strong
+        },
         format!(
             "{} #{}  ·  {}  ·  {}",
             ui::app_name(source.pane.app),
             source.pane.number,
-            ui::access(room.role),
+            if activity.is_some_and(|a| a.input_paused == Some(true)) {
+                "输入已暂停"
+            } else {
+                ui::access(room.role)
+            },
             &room.id[..8]
         ),
     );
@@ -204,6 +212,13 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
     menu.choice('4', Tone::Quiet, "在此镜像");
     menu.choice('1', Tone::Focus, "进入提案板");
     menu.choice('2', Tone::Focus, "邀请中继协作者");
+    if source.has_controls {
+        if room.role == Role::Edit {
+            menu.choice('p', Tone::Quiet, "暂停共享输入  ·  仍可浏览和提案");
+            menu.choice('u', Tone::Alert, "恢复共享输入  ·  需要确认");
+        }
+        menu.choice('+', Tone::Focus, "延长共享时间");
+    }
     menu.choice('r', Tone::Quiet, "刷新在线状态");
     menu.choice('3', Tone::Alert, "结束共享    ·  保留源窗格");
     menu.note(Tone::Body, "");
@@ -228,6 +243,24 @@ fn existing(room: &Summary) -> RemoteResult<bool> {
             .as_str()
         {
             "r" => continue,
+            "p" if room.role == Role::Edit && source.has_controls => {
+                source.control(Control::Pause)?;
+                continue;
+            }
+            "u" if room.role == Role::Edit && source.has_controls => {
+                if ask("恢复后编辑者可执行命令，输入 edit 确认")? == "edit" {
+                    source.control(Control::Resume)?;
+                }
+                continue;
+            }
+            "+" if source.has_controls => {
+                let value = ask("增加几分钟？剩余时间最多 24 小时，直接回车取消")?;
+                if !value.is_empty() {
+                    let minutes = value.parse().map_err(|_| "请输入整数分钟")?;
+                    source.control(Control::Extend { minutes })?;
+                }
+                continue;
+            }
             "1" => join(Some(room.id.clone()), None)?,
             "2" => invite(room)?,
             "3" => {

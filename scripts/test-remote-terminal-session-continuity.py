@@ -35,7 +35,8 @@ def emulate(peer, pane, writes):
             if req['op'] == 'list':
                 reply = dict(status='catalog', panes=[pane])
             elif req['op'] == 'read' and not req['pane']:
-                reply = dict(status='workspace', panes=[pane], windows=[], tabs=[])
+                reply = dict(status='workspace', panes=[pane], windows=[], tabs=[],
+                             chords=[pane['id']] if req['known'] == 'jterm-chords-v1' else [])
             elif req['op'] == 'read':
                 assert req['pane'] == pane['id']
                 revision = f'{len(writes):016x}'
@@ -191,6 +192,41 @@ def run(binary, work, expiry):
             assert writes == [dict(kind='text', text=t, submit=False) for t in expected], writes
             print('ok  NDJSON focus, explicit release, EOF handoff, no replay of blocked keys')
 
+    def gated(sid):
+        before = list(writes)
+        with start('agent', sid) as proc:
+            agent = Agent(proc)
+            agent.command('focus', acquire=True)
+            agent.until(lambda s: s.get('focus', {}).get('mine'))
+            old = agent.state
+            turn = old['turn']
+            revision = old['frame']['revision']
+            status = call('pause', sid)
+            assert status['input_paused'] and status['focus'] is None
+            agent.until(lambda s: not s['frame']['writable'])
+            assert agent.state['frame']['revision'] == revision
+            assert not agent.state.get('focus') and agent.state['turn'] == turn + 1
+            agent.command('control', id=sid, action=dict(kind='resume'), denied=True)
+            agent.command('focus', acquire=True, denied=True)
+            agent.command('propose', text='paused-idea', turn=turn)
+            agent.write('never', denied=True)
+            def chord(n, denied):
+                agent.command('write', turn=n, generation=1, alternate=False, denied=denied,
+                              input=dict(kind='chord', key='left', shift=True, ctrl=True))
+            chord(turn + 1, True)
+            assert writes == before
+            assert not call('resume', 'frost')['input_paused']
+            agent.until(lambda s: s['frame']['writable'])
+            assert agent.state['frame']['revision'] == revision and agent.state['turn'] == turn + 2
+            chord(turn, True)
+            chord(turn + 1, True)
+            chord(turn + 2, False)
+            agent.until(lambda s: s['turn'] == turn + 3)
+            assert call('chord', sid, 'f12', '--alt', '--turn', str(turn + 3)) == {'status': 'ok'}
+            assert writes == before + [dict(kind='chord', key='left', shift=True, ctrl=True, alt=False),
+                                       dict(kind='chord', key='f12', shift=False, ctrl=False, alt=True)]
+            print('ok  static frame, owner-only gate, fresh turns, agent and CLI chords')
+
     def race(sid):
         with start('agent', sid) as one, start('agent', sid) as two:
             agents = [Agent(one), Agent(two)]
@@ -245,6 +281,7 @@ def run(binary, work, expiry):
             if role == 'edit':
                 collaboration(sid)
                 race(sid)
+                gated(sid)
             else:
                 limited(sid, role)
             call('stop', sid)

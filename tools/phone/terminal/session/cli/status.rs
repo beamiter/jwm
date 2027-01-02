@@ -10,6 +10,7 @@ pub(super) struct Source {
     pub pane: wire::Pane,
     pub room: Summary,
     pub has_activity: bool,
+    pub has_controls: bool,
 }
 
 impl Source {
@@ -38,6 +39,7 @@ impl Source {
                     pane: pane.clone(),
                     room,
                     has_activity: catalog.has_activity,
+                    has_controls: catalog.has_controls,
                 });
             }
         }
@@ -48,6 +50,25 @@ impl Source {
 
     pub(super) fn peers(&self) -> impl Iterator<Item = wire::App> {
         APPS.into_iter().filter(|app| *app != self.pane.app)
+    }
+
+    pub(super) fn control(&self, action: Control) -> RemoteResult<Activity> {
+        if !self.has_controls {
+            return Err("当前服务不支持会话输入管理和续时，请先升级服务".into());
+        }
+        let response = Client::connect(self.broker)?
+            .exchange(Request::Control {
+                id: self.room.id.clone(),
+                action,
+            })?
+            .result()?;
+        if let Response::Activity(info) = response
+            && info.id == self.room.id
+            && info.input_paused.is_some()
+        {
+            return Ok(info);
+        }
+        Err("未确认管理操作，请检查 session status".into())
     }
 
     pub(super) fn activity(&self) -> RemoteResult<Activity> {
@@ -75,6 +96,9 @@ impl<'a> Monitor<'a> {
     pub(super) fn read(&mut self) -> RemoteResult<Activity> {
         let id = self.source.room.id.clone();
         let broker = self.source.broker;
+        if self.source.has_controls {
+            return self.source.control(Control::Inspect);
+        }
         if self.source.has_activity {
             let response = Client::connect(broker)?
                 .exchange(Request::Activity { id: id.clone() })?
@@ -115,6 +139,7 @@ impl<'a> Monitor<'a> {
             focus: state.focus.map(|f| f.holder),
             proposal_count: state.proposals.len(),
             remaining_seconds: None,
+            input_paused: None,
         })
     }
 }
@@ -153,8 +178,14 @@ struct Report<'a> {
 }
 
 pub(super) fn run(filter: Option<&str>, json: bool) -> RemoteResult<()> {
-    let source = Source::find(filter)?;
-    let activity = source.activity()?;
+    report(&Source::find(filter)?, Control::Inspect, json)
+}
+
+pub(super) fn report(source: &Source, action: Control, json: bool) -> RemoteResult<()> {
+    let activity = match action {
+        Control::Inspect => source.activity()?,
+        action => source.control(action)?,
+    };
     if json {
         return line(&Report {
             app: source.pane.app,
@@ -170,7 +201,11 @@ pub(super) fn run(filter: Option<&str>, json: bool) -> RemoteResult<()> {
         ui::app_name(source.pane.app),
         source.pane.number,
         source.room.title,
-        ui::access(source.room.role),
+        if activity.input_paused == Some(true) {
+            "输入已暂停"
+        } else {
+            ui::access(source.room.role)
+        },
         &source.room.id[..8]
     );
     println!("{}", activity.summary());

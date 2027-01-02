@@ -65,6 +65,8 @@ struct Catalog {
     // "session list --json" output when combining catalogs on the client.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_activity: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_controls: bool,
 }
 
 /// Local owner metadata only. Never copy a grid, proposal body or credentials
@@ -77,6 +79,10 @@ struct Activity {
     focus: Option<String>,
     proposal_count: usize,
     remaining_seconds: Option<u64>,
+    // Only negotiated owner requests include this field. Legacy readers
+    // use a strict Activity schema, including while input is paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_paused: Option<bool>,
 }
 
 impl Activity {
@@ -135,6 +141,15 @@ fn draft(text: &str) -> bool {
             .all(|c| matches!(c, '\n' | '\t') || !wire::unsafe_character(c))
 }
 
+// Shared writes use the terminal's existing named-key and chord encoders.
+// Phone-only actions remain outside the collaboration protocol.
+fn shared_input(input: &wire::Input) -> bool {
+    matches!(
+        input,
+        wire::Input::Text { .. } | wire::Input::Key { .. } | wire::Input::Chord { .. }
+    ) && input.valid()
+}
+
 impl State {
     fn valid(&self) -> bool {
         wire::valid_pane(&self.id)
@@ -155,11 +170,24 @@ impl State {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Control {
+    Inspect,
+    Pause,
+    Resume,
+    Extend { minutes: u64 },
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     List,
     Activity {
         id: String,
+    },
+    Control {
+        id: String,
+        action: Control,
     },
     Preview {
         pane: String,
@@ -400,6 +428,11 @@ mod tests {
             &["resolve", "--invite", "x", "1"],
             &["agent", "--invite", "x", "--name", "review"],
             &["manage", "0123456789abcdef0123456789abcdef"],
+            &["pause", "frost"],
+            &["resume"],
+            &["extend", "abcdef", "--minutes", "30"],
+            &["chord", "abcdef", "left", "--shift", "--turn", "2"],
+            &["chord", "--invite", "x", "f4", "--ctrl", "--turn", "2"],
             &["mirror"],
             &["mirror", "frost", "--name", "Ember"],
             &["mirror", "--invite", "invitation.json"],
@@ -413,6 +446,10 @@ mod tests {
             &["mirror", "frost", "--invite", "x"],
             &["mirror", "--relay-key-file", "key"],
             &["manage"],
+            &["extend", "--minutes", "0"],
+            &["extend", "--minutes", "1441"],
+            &["chord", "abcdef", "left", "--shift"],
+            &["pause", "--invite", "x"],
             &["propose", "idea"],
             &["share", "abcdef", "--minutes", "0"],
             &["share", "abcdef", "--minutes", "1441"],

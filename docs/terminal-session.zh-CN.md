@@ -15,6 +15,7 @@
 
 | 操作 | 效果 |
 | --- | --- |
+| Ctrl+F | 在当前镜像或提案板搜索终端输出。↑ 或 Enter 找更早的匹配行，↓ 找更新的行，PgUp 加载更早的历史，Ctrl+U 清空，Esc 返回 |
 | Ctrl+O | 打开会话信息，查看在线成员、专注输入者和可用按键。↑↓ 或 PgUp/PgDn 滚动，Esc 或 Ctrl+O 返回 |
 | 信息页按 Tab | 有编辑权限时开启或关闭「本地只看」。可继续提案和回看。若正在专注输入，先返回镜像按 Ctrl+T 释放 |
 | Ctrl+T | 申请或释放专注输入。编辑者可临时保留镜像和 agent 的输入权 |
@@ -24,13 +25,32 @@
 
 「本地只看」适合在观摩另一个人的操作时防止误触。这个设置仅作用于当前连接，自动重连时保留，另开的镜像仍按共享权限工作。要限制协作者的权限，请在创建共享或邀请时选择只读或提案。
 
-镜像跟随源终端的文字、颜色和光标。窗口较小时自动跟随光标，保留源终端的行列数。需要回看历史或左右平移时按 Ctrl+G。可直接使用方向键、退格、Tab、Shift+Tab、Esc、Delete、Home、End、PgUp、PgDn，以及 Ctrl+A/C/D/E/K/L/R/U/W/Z。镜像不转发鼠标或任意终端控制序列。多行粘贴可在提案界面起草。遇到输入冲突或粘贴被拒时，按 Ctrl+G 核对现场，再按一次返回。
+镜像跟随源终端的文字、颜色和光标。窗口较小时自动跟随光标，保留源终端的行列数。需要回看历史或左右平移时按 Ctrl+G。可直接使用方向键、退格、Tab、Shift+Tab、Esc、Delete、Home、End、PgUp、PgDn，以及 Ctrl+A/C/D/E/K/L/R/U/W/Z。新版源窗格还支持 Shift+←、Ctrl+Shift+→ 等组合方向键，带修饰键的 Home、End、PgUp、PgDn、Insert、Delete，以及 F1–F12 和 Alt+字母（如 Alt+B）。可用哪些组合取决于镜像窗口的快捷键、终端按键编码和源程序。旧源窗格拒收组合键时不会改发普通按键。镜像不转发鼠标或任意终端控制序列。多行粘贴可在提案界面起草。遇到输入冲突或粘贴被拒时，按 Ctrl+G 核对现场，再按一次返回。
+
+### 搜索输出
+
+按 **Ctrl+F** 固定当前画面，直接输入关键词。输入只用于本地查找，回车只切换结果，原来的提案草稿保留。搜索按屏幕上的物理行进行，区分大小写，颜色和光标不会把同一行的词拆开。顶栏显示选中行和匹配总行数，同一行多次出现只算一行。搜索词最多 256 个 UTF-8 字节。
+
+按 **PgUp** 每次读取一页更早的可用历史，最多搜索 1024 行。新输出不会移动搜索结果。按 **Esc** 或再次按 **Ctrl+F** 回到原界面。若原先在回看历史，按 End 回到实时。退出时丢弃同一批剩余按键，发送前请核对最新画面。
+
+### 暂停输入或延长共享
+
+在源标签再次打开 **Share / Manage Session…**。编辑会话可选 **p 暂停共享输入**。本机和中继镜像、命令行和 agent 都不能再向该共享窗格输入，已有专注立即释放。画面、成员和提案保留，提案操作按原权限继续。选 **u 恢复共享输入**，输入 `edit` 确认。已暂停的直接输入镜像看到「输入已恢复」后，请核对画面，单独按一次 **Ctrl+G** 继续。新接入的镜像使用当时生效的权限。
+
+暂停只影响共享输入。源端键盘、已配对手机和已送到进程的命令不受影响。共享输入暂停期间仍会显示后续输出。需要停止分享画面时，选 **3 结束共享**。同一系统账户下的进程有本机管理权限。
+
+选 **+ 延长共享时间**，输入要增加的整分钟数。剩余时间最多 24 小时。续时保留同一个会话 ID 和已有邀请，也不会解除暂停。过期或已停止的共享无法续时。管理操作只在本机执行，要求新版服务。旧版镜像可能只显示「只读」，恢复时也没有核对步骤，建议同时升级所有协作者的客户端。
+
+### 命令行入口
 
 升级前已经打开的窗口可以在另一个标签使用下面的命令。新菜单随新版应用进程启动生效。**请把镜像开在源窗格之外。**
 
 ```bash
 jterm-phone session                 # 选择源标签并共享
 jterm-phone session status          # 查看唯一共享的状态，不输出终端内容
+jterm-phone session pause frost     # 暂停唯一 Frost 共享的镜像和 agent 输入
+jterm-phone session extend frost --minutes 30   # 在原到期时间上增加 30 分钟
+jterm-phone session resume frost    # 恢复编辑者的共享输入
 jterm-phone session open            # 补齐唯一共享所缺的镜像
 jterm-phone session open frost      # 只补齐 Frost 发起的共享
 jterm-phone session open frost --to ember       # 从唯一的 Frost 共享打开 Ember 窗口
@@ -41,7 +61,7 @@ jterm-phone session mirror frost    # 只从 Frost 的共享中选择
 jterm-phone session mirror 01234567 # 指定会话 ID 或唯一前缀
 ```
 
-本机只有一个共享时，`open` 和 `status` 都可省略来源。同一应用有多个共享时，需指定会话 ID 或至少六位的唯一前缀，用 `jterm-phone session list` 查看。窗口只在当前图形桌面打开。手机、中继和 agent 协议不能代为启动这些窗口。
+本机只有一个共享时，`open`、`status`、`pause`、`resume`、`extend` 都可省略来源。请保留命令中的 `session`，单独的 `jterm-phone pause` 会暂停手机远控。同一应用有多个共享时，需指定会话 ID 或至少六位的唯一前缀，用 `jterm-phone session list` 查看。窗口只在当前图形桌面打开。手机、中继和 agent 协议不能代为启动这些窗口。
 
 ## 从当前标签打开其余四端
 
@@ -85,7 +105,7 @@ jterm-phone session status "$sid" --json
 
 核对 `id` 与 `sid` 一致，`members` 中有 Anvil、Forge、Ember 和 Aether。对照源标签自然产生的新输出，四个镜像应同时更新。缺少任意一端可再次运行 `jterm-phone session open "$sid"`。显式指定 `--to ember` 会另开一个 Ember，`--to all` 会另开四个窗口。
 
-新版服务的 `status` 只查询元数据，不占成员名额。输出包含 `focus`、`proposal_count`、`remaining_seconds` 等字段，不含终端画面或提案正文。连接旧版服务时会临时以「状态查询」只读加入，剩余时间不可用，管理页需手动刷新。
+新版服务的 `status` 只查询元数据，不占成员名额。输出包含 `focus`、`proposal_count`、`remaining_seconds` 等字段，支持暂停时还会返回 `input_paused`，不含终端画面或提案正文。连接旧版服务时会临时以「状态查询」只读加入，剩余时间不可用，管理页需手动刷新。
 
 在镜像中按 `Ctrl+Q` 可单独离开。要断开所有镜像并保留原来的 Codex，运行 `jterm-phone session stop "$sid"`。
 
@@ -138,7 +158,7 @@ jterm-phone session status "$sid" --json
 | Ctrl+U、Ctrl+Q | 清空草稿、退出 |
 | PgUp、PgDn、End、←→ | 回看、向下翻页、回到实时、左右平移。回看时禁止输入 |
 
-文字输入限一行，最多 4000 个 UTF-8 字节。提案可以包含换行和制表符。遇到不确定的回执，先核对原终端，程序不会自动重发。每次共享写入和已配对手机向该窗格的写入都会推进输入轮次 `turn`。两位协作者同时按同一轮写入，最多接受一次。桌面键盘和程序自身输出仍可能随时改变画面。一次提交是一段输入或一个按键，连续多次输入不会独占终端。
+文字输入限一行，最多 4000 个 UTF-8 字节。提案可以包含换行和制表符。遇到不确定的回执，先核对原终端，程序不会自动重发。每次共享写入和已配对手机向该窗格的写入都会推进输入轮次 `turn`。每次实际暂停或恢复共享输入也会推进一轮，重复设置同一状态不会推进。两位协作者同时按同一轮写入，最多接受一次。桌面键盘和程序自身输出仍可能随时改变画面。一次提交是一段输入或一个按键，连续多次输入不会独占终端。
 
 ## 通过公网中继加入
 
@@ -183,6 +203,13 @@ jterm-phone session watch "$sid" --name coordinator
 jterm-phone session send "$sid" 'echo shared' --turn 0 --submit --json
 ```
 
+发送组合键时也要重新读取快照，确认 `frame.writable` 为真并使用当前轮次。例如下面第一个命令发送 Shift+左方向键，第二个发送 Alt+B。把示例轮次换成各自发送前刚核对过的值。主键使用美式布局的小写名称，修饰键用 `--shift`、`--ctrl`、`--alt` 指定。
+
+```bash
+jterm-phone session chord "$sid" left --shift --turn 1
+jterm-phone session chord "$sid" b --alt --turn 2
+```
+
 ### 单个长连接双向读写
 
 需要边观察边提案时，给每个 agent 保留一个 `agent` 子进程。远端把本机 ID 换成 `--invite PATH`。同一邀请已被 `watch` 占用时，先退出它。
@@ -202,8 +229,11 @@ jterm-phone session agent "$sid" --name reviewer
 {"op":"focus","acquire":true}
 {"op":"write","turn":0,"generation":1,"alternate":false,"input":{"kind":"text","text":"echo shared","submit":false}}
 {"op":"write","turn":1,"generation":1,"alternate":false,"input":{"kind":"key","key":"enter"}}
+{"op":"write","turn":2,"generation":1,"alternate":false,"input":{"kind":"chord","key":"left","shift":true}}
 {"op":"focus","acquire":false}
 ```
+
+编辑会话暂停时，已有和新接入的编辑者仍为 `role=edit`，快照中的 `frame.writable` 变为 `false`。恢复后要读取新快照并按需重新申请专注，禁止重放先前的写入。agent 不能暂停、恢复或续时。
 
 专注期间快照会带有 `focus`，其中 `holder` 是显示名，`mine` 指示本连接是否持有。需要连续写入的 agent 可以先申请，等待成功回执及 `focus.mine=true` 的最新状态，再依据该状态写入。申请失败时保持观察或提交提案。只有当前持有者可以释放。专注状态变化不增加输入轮次。
 

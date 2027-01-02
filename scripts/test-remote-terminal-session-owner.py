@@ -37,7 +37,7 @@ def wait(check):
         time.sleep(.04)
 
 
-def run(binary, work, expiry):
+def run(binary, work, expiry, legacy=None):
     env = dict(PATH=os.defpath, LANG='C.UTF-8', HOME=str(work), XDG_RUNTIME_DIR=str(work))
     cli = [str(binary), 'terminal', 'session']
     pane = dict(app='forge', id='c' * 32, label='演示', pid=os.getpid(), number=4, writable=True)
@@ -70,12 +70,16 @@ def run(binary, work, expiry):
                     text = '预览内容' if packet['pane'] == pane['id'] else '第二窗格'
                     frame = dict(rows=[[[text, -1, -1, 0]]], cols=40, history=0,
                                  alternate=False, generation=generation, writable=True,
-                                 revision=revision, clipped=False)
+                                 revision=revision, clipped=False, history_cursor="older")
                     reply = (dict(status='unchanged') if packet['known'] == revision
                              else dict(status='frame', frame=frame))
                     if busy.is_set() or stall.is_set():
                         busy.clear()
                         reply = dict(status='busy')
+                elif packet['op'] == 'history':
+                    assert packet['cursor'] == 'older'
+                    reply = dict(status='history', cols=40, cursor='', clipped=False,
+                                 rows=[[['更早', 1, -1, 0], ['的预览内容', 2, -1, 0]]])
                 else:
                     writes.append(packet)
                     reply = dict(status='accepted')
@@ -118,6 +122,134 @@ def run(binary, work, expiry):
     def interactive(*args):
         return pexpect.spawn(cli[0], cli[1:] + list(args), cwd=str(work), env=env,
                              encoding='utf-8', timeout=6)
+
+    def owner_controls():
+        sid = share()
+        with interactive('mirror', sid) as child, interactive('manage', pane['id']) as menu:
+            child.expect_exact('直接输入')
+            child.sendcontrol('t')
+            child.expect_exact('专注输入')
+            menu.expect_exact('暂停共享输入')
+            menu.sendline('p')
+            menu.expect_exact('输入已暂停')
+            child.expect_exact('输入已暂停')
+            status = request('pause', 'forge')
+            assert status['input_paused'] and status['focus'] is None
+            assert status['members'] == ['mirror']
+            assert 'frame' not in status and '预览内容' not in str(status)
+            state = request('snapshot', sid)
+            assert not state['frame']['writable'] and state['turn'] == 1
+            request('send', sid, 'blocked', '--turn', '1', denied=True)
+            request('chord', sid, 'left', '--shift', '--turn', '1', denied=True)
+            child.send('blocked\r\x14')
+            request('propose', sid, '暂停时仍可提议')
+            child.sendcontrol('g')
+            child.expect_exact('暂停时仍可提议')
+            child.send('草稿')
+            child.expect_exact('草稿')
+            child.sendcontrol('f')
+            child.expect_exact('搜索')
+            child.send('预览')
+            child.expect_exact('1/1 行')
+            child.send('\x1b[5~')
+            child.expect_exact('2/2 行')
+            child.expect_exact('更早的预览内容')
+            child.send('\r')
+            child.expect_exact('1/2 行')
+            child.send('\x06discarded-on-exit\r')
+            child.expect_exact('草稿')
+            child.sendcontrol('g')
+            child.expect_exact('输入已暂停')
+            menu.sendline('+')
+            menu.expect_exact('增加几分钟')
+            menu.sendline('20')
+            menu.expect_exact('剩余 21 分钟')
+            request('extend', sid, '--minutes', '1440', denied=True)
+            result = request('extend', sid[:8], '--minutes', '10')
+            assert 1800 < result['remaining_seconds'] <= 1860 and result['input_paused']
+            menu.sendline('u')
+            menu.expect_exact('输入 edit')
+            menu.sendline('no')
+            menu.expect_exact('输入已暂停')
+            assert request('status')['input_paused']
+            menu.sendline('u')
+            menu.expect_exact('输入 edit')
+            menu.sendline('edit')
+            child.expect_exact('输入已恢复')
+            assert request('resume')['input_paused'] is False
+            child.send('discarded\r\x07also-discarded\r')
+            child.expect_exact('直接输入')
+            state = request('snapshot', sid)
+            assert len(state['proposals']) == 1 and not state.get('focus')
+            assert state['turn'] == 2 and state['frame']['writable']
+            request('send', sid, 'stale', '--turn', '0', denied=True)
+            # This pane did not advertise chords. Never downgrade to a plain key.
+            child.send('\x1b[1;2D\r')
+            child.expect_exact('源窗格不支持此组合键')
+            assert not writes
+            child.sendcontrol('q')
+            menu.sendline('')
+            child.expect(pexpect.EOF)
+            menu.expect(pexpect.EOF)
+        request('stop', sid)
+        request('extend', sid, '--minutes', '10', denied=True)
+        for role in ('view', 'propose'):
+            sid = request('share', pane['id'], '--role', role)['id']
+            for op in ('pause', 'resume'):
+                request(op, sid, denied=True)
+            assert not request('snapshot', sid)['frame']['writable']
+            request('stop', sid)
+        assert not writes
+        print('ok  menu and CLI pause/resume, stale turns, bounded extension, local search and legacy pane')
+
+    def rapid_resume():
+        # A participant may be rendering a local page when the owner pauses
+        # and resumes. Do not rely on any client-side polling delay here.
+        sid = share()
+        with socket.socket(socket.AF_UNIX) as link:
+            link.settimeout(4)
+            link.connect(str(work / 'jterm-remote-v1/forge.sessions'))
+            with link.makefile('rb') as reader:
+                def exchange(op, **fields):
+                    data = json.dumps(dict(op=op, **fields)).encode()
+                    link.sendall(len(data).to_bytes(4, 'big') + data)
+                    return json.loads(reader.read(int.from_bytes(reader.read(4), 'big')))
+
+                first = exchange('join', id=sid, role='edit', name='slow-reader')
+                known = first['frame']['revision']
+                assert first['frame']['writable']
+                assert exchange('control', id=sid, action=dict(kind='pause'))['status'] == 'error'
+                assert request('pause', sid)['input_paused']
+                assert not request('resume', sid)['input_paused']
+                paused = exchange('poll', known=known)
+                assert paused['turn'] == 2 and not paused['frame']['writable']
+                assert exchange('write', turn=2, generation=1, alternate=False,
+                                input=dict(kind='key', key='enter'))['status'] == 'error'
+                assert exchange('poll', known=known)['frame']['writable']
+                assert exchange('poll', known=known)['status'] == 'unchanged'
+        assert not writes
+        request('stop', sid)
+        print('ok  a complete pause between polls cannot silently reinstate a displayed grant')
+
+    def mixed_versions():
+        old = [str(legacy), 'terminal', 'session']
+        sid = share()
+        with pexpect.spawn(old[0], old[1:] + ['mirror', sid], cwd=str(work),
+                           env=env, encoding='utf-8', timeout=6) as child:
+            child.expect_exact('直接输入')
+            request('pause', sid)
+            child.expect_exact('只读')
+            child.send('blocked\r')
+            child.expect_exact('提案与回看')
+            status = json.loads(sp.check_output([*old, 'status', sid, '--json'], cwd=work, env=env))
+            assert status['id'] == sid and 'input_paused' not in status
+            request('resume', sid)
+            child.expect_exact('直接输入')
+            child.sendcontrol('q')
+            child.expect(pexpect.EOF)
+        assert not writes
+        request('stop', sid)
+        print('ok  previous client status and mirror follow a current broker without schema errors')
 
     def sleeping_display():
         # A sleeping compositor may take a second for every lock check.
@@ -291,6 +423,10 @@ def run(binary, work, expiry):
             refused(session['id'])
             print('ok  picker preview, edit confirmation, stop cancellation and confirmed stop')
             mirrors()
+            owner_controls()
+            rapid_resume()
+            if legacy:
+                mixed_versions()
             sleeping_display()
 
             sid = share()
@@ -323,6 +459,34 @@ def run(binary, work, expiry):
                 refused(sid)
                 print('ok  one-minute expiration disconnects a live watcher and refuses new input')
 
+    if legacy:
+        # Keep the older service separate from the stopped mock JWM and
+        # its socket. An unreachable lock service must fail closed.
+        work = work / 'previous'
+        work.mkdir(mode=0o700)
+        env.update(HOME=str(work), XDG_RUNTIME_DIR=str(work))
+        with ExitStack() as cleanup:
+            old = [str(legacy), 'terminal', 'session']
+            broker = cleanup.enter_context(sp.Popen([*old, 'serve', '--apps', 'forge', '--allow-input'],
+                                                   env=env, cwd=work, stdin=sp.DEVNULL))
+            cleanup.callback(broker.terminate)
+            with attached():
+                sid = share()
+                assert 'input_paused' not in request('status', sid)
+                request('pause', sid, denied=True)
+                request('extend', sid, '--minutes', '5', denied=True)
+                with interactive('mirror', sid) as child:
+                    child.expect_exact('直接输入')
+                    child.sendcontrol('f')
+                    child.expect_exact('搜索')
+                    child.send('预览')
+                    child.expect_exact('1/1 行')
+                    child.sendcontrol('q')
+                    child.expect(pexpect.EOF)
+                request('stop', sid)
+                assert not writes
+                print('ok  current client on previous broker retains local search and refuses unavailable management')
+
 
 if __name__ == '__main__':
     os.umask(0o077)
@@ -330,8 +494,10 @@ if __name__ == '__main__':
     parser.add_argument('--jwm-remote', type=Path,
                         default=Path(__file__).resolve().parents[1] / 'target/debug/jwm-remote')
     parser.add_argument('--expiry', action='store_true')
+    parser.add_argument('--legacy-binary', type=Path, help='previous broker supporting session status')
     args = parser.parse_args()
     if not __debug__:
         parser.error('test requires assertions')
     with tempfile.TemporaryDirectory(prefix='jts-owner-', dir='/tmp') as tmp:
-        run(args.jwm_remote.resolve(), Path(tmp), args.expiry)
+        run(args.jwm_remote.resolve(), Path(tmp), args.expiry,
+            args.legacy_binary.resolve() if args.legacy_binary else None)

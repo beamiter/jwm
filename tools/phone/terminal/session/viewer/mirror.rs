@@ -2,8 +2,9 @@
 //! cursor/key encoding and drawing. Rebuild safe SGR from the masked grid.
 use super::*;
 
-pub(super) fn named_key(event: Event) -> Option<Key> {
-    Some(match event {
+pub(super) fn key_input(event: Event) -> Option<Input> {
+    let key = match event {
+        Event::Chord(input) => return Some(input),
         Event::Key(k) => k,
         Event::Control('a') => Key::CtrlA,
         Event::Control('c') => Key::CtrlC,
@@ -16,7 +17,8 @@ pub(super) fn named_key(event: Event) -> Option<Key> {
         Event::Control('w') => Key::CtrlW,
         Event::Control('z') => Key::CtrlZ,
         _ => return None,
-    })
+    };
+    Some(Input::Key { key })
 }
 
 impl View {
@@ -72,11 +74,11 @@ impl View {
                 input
             }
             other => {
-                let Some(key) = named_key(other) else {
+                let Some(input) = key_input(other) else {
                     self.notice = "此按键未发送".into();
                     return None;
                 };
-                Input::Key { key }
+                input
             }
         };
         Some(Request::Write {

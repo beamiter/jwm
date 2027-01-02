@@ -1,9 +1,11 @@
 //! A shared tab stays a PTY of the owner, with its own geometry. Each guest
 //! has an independent viewport, proposal selection and unpublished draft.
+mod chords;
 mod chrome;
 pub(super) mod menu;
 mod mirror;
 mod reconnect;
+mod search;
 use super::cli::Endpoint;
 use super::{Client, RemoteResult, Request, Response, Role, State, ui, wire};
 use signal_hook::{consts::signal, flag};
@@ -107,6 +109,7 @@ impl Drop for Tty {
 enum Event {
     Text(String),
     Key(Key),
+    Chord(Input),
     Control(char),
     Pointer(menu::Pointer),
     Invalid,
@@ -162,9 +165,11 @@ impl Keyboard {
                 packet if self.mouse => {
                     menu::Pointer::parse(packet).map_or(Event::Invalid, Event::Pointer)
                 }
-                _ => Event::Invalid,
+                packet => chords::sequence(b[1] == b'O', packet),
             };
             (count, event)
+        } else if byte == 27 && b.get(1).is_some_and(u8::is_ascii_alphabetic) {
+            (2, chords::alt_letter(b[1]))
         } else if byte < 32 || byte == 127 {
             let event = match byte {
                 13 => Event::Key(Key::Enter),
@@ -233,6 +238,7 @@ struct View {
     quit: bool,
     paused: bool,
     info: Option<usize>,
+    search: Option<search::Search>,
     protected: bool,
 }
 
@@ -292,8 +298,7 @@ impl View {
             }
             e if self.mode == Mode::Key && editable => {
                 self.mode = Mode::Proposal;
-                let key = mirror::named_key(e)?;
-                Some(Input::Key { key })
+                Some(mirror::key_input(e)?)
             }
             Press(Key::End) => {
                 self.review = None;
@@ -684,7 +689,7 @@ impl View {
         let (clear, notice) = match action {
             Request::Propose { .. } => (true, "提议已发布"),
             Request::Write {
-                input: Input::Key { .. },
+                input: Input::Key { .. } | Input::Chord { .. },
                 ..
             } => (false, "按键已发送"),
             Request::Write { .. } => (true, "已发送到终端"),
@@ -692,6 +697,20 @@ impl View {
             Request::Focus { acquire: false } => (false, "已释放专注"),
             _ => (false, "提案已移除"),
         };
+        if let Some(search) = &mut self.search {
+            debug_assert!(history);
+            return match client.exchange(action)? {
+                Response::History(page) => {
+                    search.older(page);
+                    Ok(())
+                }
+                Response::Error { message } => {
+                    search.error(message);
+                    Ok(())
+                }
+                _ => Err("unexpected search response".into()),
+            };
+        }
         self.mode = Mode::Proposal;
         match client.exchange(action)? {
             Response::History(mut page) if history => {
@@ -790,17 +809,21 @@ fn connected(
     let mut keyboard = Keyboard::default();
     let mut last = Vec::new();
     let mut last_size = (0, 0);
+    let mut last_grid = None;
     let mut redraw = true;
     let local = matches!(client, Client::Local(_));
-    let interval = |screen: &Screen, active: Instant| {
-        Duration::from_millis(match screen {
+    let interval = |view: &View, active: Instant| {
+        if view.search.is_some() || view.info.is_some() {
+            return Duration::from_millis(220);
+        }
+        Duration::from_millis(match view.screen {
             Screen::Mirror if local && active.elapsed() < Duration::from_secs(2) => 25,
             Screen::Mirror => 85,
             _ => 220,
         })
     };
     let mut active = Instant::now();
-    let mut poll_at = active + interval(&view.screen, active);
+    let mut poll_at = active + interval(view, active);
     let mut pending = false;
     let mut expected = None;
     let mut waiting: Option<Instant> = None;
@@ -824,6 +847,7 @@ fn connected(
                     keyboard = Keyboard::default();
                     tty.discard_input()?;
                     view.info = None;
+                    view.search = None;
                     view.paused = true;
                     if view.notice == WAITING || view.notice.is_empty() {
                         view.notice = "画面已恢复 · ^G 继续 · 暂停期间输入已丢弃".into();
@@ -864,14 +888,33 @@ fn connected(
                     {
                         return Err("shared session changed".into());
                     }
-                    redraw |= update.frame.is_some()
-                        || update.focus != state.focus
-                        || update.turn != state.turn
-                        || update.proposals != state.proposals
-                        || update.members != state.members;
+                    redraw |= view.search.is_none()
+                        && (update.frame.is_some()
+                            || update.focus != state.focus
+                            || update.turn != state.turn
+                            || update.proposals != state.proposals
+                            || update.members != state.members);
                     let next = update.frame.as_ref().unwrap_or(frame);
                     if update.frame.is_some() || update.turn != state.turn {
                         active = Instant::now();
+                    }
+                    if frame.writable != next.writable
+                        && view.screen == Screen::Mirror
+                        && !view.protected
+                    {
+                        // Never interpret buffered text from a read-only
+                        // interval as fresh input after the grant returns.
+                        keyboard = Keyboard::default();
+                        tty.discard_input()?;
+                        pending = false;
+                        expected = None;
+                        if next.writable {
+                            view.paused = true;
+                            view.mode = Mode::Proposal;
+                            view.notice = "输入已恢复 · ^G 核对后继续".into();
+                        } else if !view.paused && view.mode != Mode::Check {
+                            view.notice.clear();
+                        }
                     }
                     if let Some(turn) = expected.take()
                         && (turn != update.turn || frame.alternate != next.alternate)
@@ -910,11 +953,22 @@ fn connected(
                 Response::Error { .. } => return Ok(Exit::Closed),
                 _ => return Err("unexpected session response".into()),
             }
-            poll_at = Instant::now() + interval(&view.screen, active);
+            poll_at = Instant::now() + interval(view, active);
         }
         let size = ui::size();
         if redraw || size != last_size {
-            let lines = if waiting.is_some() && blocked {
+            // Typing, notices and presence changes often update only the
+            // header. Keep the painted rows until the source grid changes.
+            // A resize or a different page always invalidates this cache.
+            let grid = (view.screen == Screen::Mirror
+                && view.search.is_none()
+                && view.info.is_none()
+                && !(waiting.is_some() && blocked))
+                .then(|| state.frame.as_ref().unwrap().revision.clone());
+            let header_only = grid.is_some() && grid == last_grid && size == last_size;
+            let lines = if header_only {
+                vec![view.mirror_bar(state, size.0.saturating_sub(1))]
+            } else if waiting.is_some() && blocked {
                 let mut lines = vec![String::new(); size.1];
                 lines[0] = ui::style(
                     ui::Tone::Alert,
@@ -927,6 +981,8 @@ fn connected(
                     lines[2] = ui::fit("  正在自动刷新，原草稿已保留。", size.0.saturating_sub(1));
                 }
                 lines
+            } else if let Some(search) = &view.search {
+                search.lines(size)
             } else if view.info.is_some() {
                 view.info_lines(state, size)
             } else if view.screen == Screen::Mirror {
@@ -949,7 +1005,12 @@ fn connected(
                 out.write_all(output.as_bytes())?;
                 out.flush()?;
             }
-            last = lines;
+            if header_only {
+                last[0] = lines.into_iter().next().unwrap();
+            } else {
+                last = lines;
+            }
+            last_grid = grid;
             last_size = size;
             redraw = false;
         }
@@ -998,6 +1059,47 @@ fn connected(
                     poll_at = Instant::now();
                     break;
                 }
+                continue;
+            }
+            if let Some(search) = &mut view.search {
+                match event {
+                    Event::Control('q' | '}') => {
+                        view.quit = true;
+                        break;
+                    }
+                    Event::Control('f' | 'c') | Event::Key(Key::Escape) => {
+                        view.search = None;
+                        keyboard = Keyboard::default();
+                        tty.discard_input()?;
+                        poll_at = Instant::now();
+                        break;
+                    }
+                    _ => {
+                        if let Some(action) = search.key(event) {
+                            if let Err(error) = view.perform(&mut client, action, step) {
+                                if mirror {
+                                    return Ok(Exit::Disconnected { uncertain: false });
+                                }
+                                return Err(error);
+                            }
+                            pending = !keyboard.bytes.is_empty();
+                            poll_at = Instant::now();
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(event, Event::Control('f')) && !view.paused {
+                view.search = Some(search::Search::new(
+                    state.frame.as_ref().unwrap(),
+                    view.review.as_ref(),
+                ));
+                if view.mode != Mode::Check {
+                    view.mode = Mode::Proposal;
+                    view.notice.clear();
+                }
+                poll_at = Instant::now();
                 continue;
             }
             if matches!(event, Event::Control('o')) && !view.paused {
@@ -1057,11 +1159,19 @@ fn connected(
                     }
                     expected = Some(state.turn + 1);
                 }
+                let writing = matches!(action, Request::Write { .. });
                 if let Err(error) = view.perform(&mut client, action, step) {
                     if mirror {
                         return Ok(Exit::Disconnected { uncertain: true });
                     }
                     return Err(error);
+                }
+                if writing && view.mode == Mode::Check {
+                    // Preserve the refusal reason and discard the entire
+                    // burst, including a queued Enter or mode switch.
+                    expected = None;
+                    keyboard = Keyboard::default();
+                    tty.discard_input()?;
                 }
                 pending = !keyboard.bytes.is_empty();
                 poll_at = Instant::now();

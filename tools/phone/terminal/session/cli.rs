@@ -87,6 +87,26 @@ pub(crate) enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Suspend input from mirrors and agents. Keep the screen and proposals live.
+    Pause {
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore shared input on an edit session. Previous turns stay invalid.
+    Resume {
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add minutes to a live share. At most 24 hours may remain.
+    Extend {
+        session: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        minutes: u64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Open missing mirrors for the only local share or a specified session.
     Open {
         /// Session ID, unique prefix or source app. Omit for a single share.
@@ -98,7 +118,7 @@ pub(crate) enum Action {
         json: bool,
     },
     /// Mirror a live terminal. Editable sessions forward typing immediately.
-    /// Ctrl+O shows people and shortcuts, Ctrl+G proposals, Ctrl+T focus, Ctrl+Q detaches.
+    /// Ctrl+F searches locally, Ctrl+O shows people and shortcuts, Ctrl+G proposals, Ctrl+T focus, Ctrl+Q detaches.
     Mirror {
         /// Session ID, unique prefix, or app (e.g. frost). Omit to discover.
         #[arg(conflicts_with = "invite")]
@@ -152,6 +172,23 @@ pub(crate) enum Action {
         #[arg(long)]
         submit: bool,
         /// Input turn in the snapshot reviewed before writing.
+        #[arg(long)]
+        turn: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send one physical key, e.g. left --ctrl --shift, f12 or b --alt.
+    #[command(allow_missing_positional = true)]
+    Chord {
+        #[command(flatten)]
+        target: Target,
+        key: String,
+        #[arg(long)]
+        ctrl: bool,
+        #[arg(long)]
+        alt: bool,
+        #[arg(long)]
+        shift: bool,
         #[arg(long)]
         turn: u64,
         #[arg(long)]
@@ -421,6 +458,25 @@ pub(in crate::phone::terminal) fn run(action: Option<Action>) -> RemoteResult<()
             viewer::run(client, state, None)
         }
         Action::Status { session, json } => status::run(session.as_deref(), json),
+        Action::Pause { session, json } => status::report(
+            &status::Source::find(session.as_deref())?,
+            Control::Pause,
+            json,
+        ),
+        Action::Resume { session, json } => status::report(
+            &status::Source::find(session.as_deref())?,
+            Control::Resume,
+            json,
+        ),
+        Action::Extend {
+            session,
+            minutes,
+            json,
+        } => status::report(
+            &status::Source::find(session.as_deref())?,
+            Control::Extend { minutes },
+            json,
+        ),
         Action::Open { session, to, json } => open::run(session.as_deref(), to, json),
         Action::Manage { pane } => picker::interactive(picker::manage(&pane)),
         Action::Mirror {
@@ -506,6 +562,29 @@ pub(in crate::phone::terminal) fn run(action: Option<Action>) -> RemoteResult<()
             turn,
             json,
         } => target.send(wire::Input::Text { text, submit }, turn, json),
+        Action::Chord {
+            target,
+            key,
+            ctrl,
+            alt,
+            shift,
+            turn,
+            json,
+        } => {
+            if wire::chord_name(&key, shift).is_none() {
+                return Err("use a lowercase physical key such as left, f12 or b".into());
+            }
+            target.send(
+                wire::Input::Chord {
+                    key,
+                    ctrl,
+                    alt,
+                    shift,
+                },
+                turn,
+                json,
+            )
+        }
         Action::Key {
             target,
             key,

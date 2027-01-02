@@ -107,7 +107,7 @@ struct Room {
     summary: Summary,
     owner: u64,
     input: Arc<AtomicU64>,
-    expires: Instant,
+    expires: Mutex<Instant>,
     ended: AtomicBool,
     board: Mutex<Board>,
 }
@@ -124,6 +124,8 @@ struct Board {
     members: BTreeMap<u64, String>,
     next_member: u64,
     focus: InputFocus,
+    input_paused: bool,
+    last_pause: u64,
     revision: u64,
     turn: u64,
 }
@@ -211,7 +213,26 @@ struct Participant {
     member: u64,
     role: Role,
     seen: Option<Seen>,
+    published: Option<Published>,
     cursors: VecDeque<String>,
+}
+
+// This survives history reads and rejected writes, unlike the write lease.
+// Even a pause and resume between polls must cross a read-only frame before
+// an already connected editor can receive a new writable grant.
+struct Published {
+    turn: u64,
+    writable: bool,
+}
+
+impl Published {
+    fn next(previous: Option<&Self>, turn: u64, last_pause: u64, writable: bool) -> Self {
+        let missed_pause = previous.is_some_and(|p| p.writable && p.turn < last_pause);
+        Self {
+            turn,
+            writable: writable && !missed_pause,
+        }
+    }
 }
 
 struct Seen {
@@ -247,7 +268,7 @@ impl Hub {
     fn live(&self, room: &Room) -> bool {
         !self.stop.load(Ordering::Acquire)
             && !room.ended.load(Ordering::Acquire)
-            && Instant::now() < room.expires
+            && Instant::now() < *room.expires.lock().unwrap()
             && self.directory.owner(&room.summary.pane) == Some(room.owner)
     }
 
@@ -268,10 +289,11 @@ impl Hub {
             panes: self.directory.catalog().1,
             sessions,
             has_activity: true,
+            has_controls: true,
         }
     }
 
-    fn activity(&self, id: &str) -> Response {
+    fn control(&self, id: &str, action: Option<Control>) -> Response {
         let Some(room) = self.rooms.lock().unwrap().get(id).cloned() else {
             return Response::error(ENDED);
         };
@@ -279,8 +301,42 @@ impl Hub {
         if !self.live(&room) || !board.unlocked(&room) || !self.live(&room) {
             return Response::error(ENDED);
         }
+        let mut expires = room.expires.lock().unwrap();
         let now = Instant::now();
+        if now >= *expires {
+            return Response::error(ENDED);
+        }
         board.focus.expire(now);
+        match action {
+            Some(Control::Pause | Control::Resume) => {
+                if room.summary.role != Role::Edit {
+                    return Response::error("only edit sessions can pause or resume input");
+                }
+                let paused = matches!(action, Some(Control::Pause));
+                if paused != board.input_paused {
+                    // Serialize with admitted writes. Retire even a one-shot CLI
+                    // command prepared before a pause/resume between two polls.
+                    let turn = room.input.fetch_add(1, Ordering::Release) + 1;
+                    if paused {
+                        board.last_pause = turn;
+                    }
+                    board.input_paused = paused;
+                    if let Some(member) = board.focus.holder() {
+                        board.focus.release(member);
+                    }
+                }
+            }
+            Some(Control::Extend { minutes }) => {
+                if !(1..=1440).contains(&minutes)
+                    || *expires - now + Duration::from_secs(60 * minutes)
+                        > Duration::from_secs(86400)
+                {
+                    return Response::error("续时后剩余时间不能超过 24 小时");
+                }
+                *expires += Duration::from_secs(60 * minutes);
+            }
+            Some(Control::Inspect) | None => {}
+        }
         Response::Activity(Activity {
             id: room.summary.id.clone(),
             members: board.members.values().cloned().collect(),
@@ -289,7 +345,8 @@ impl Hub {
                 .holder()
                 .map(|member| board.members[&member].clone()),
             proposal_count: board.proposals.len(),
-            remaining_seconds: Some(room.expires.saturating_duration_since(now).as_secs()),
+            remaining_seconds: Some(expires.saturating_duration_since(now).as_secs()),
+            input_paused: action.is_some().then_some(board.input_paused),
         })
     }
 
@@ -335,7 +392,7 @@ impl Hub {
             summary: summary.clone(),
             input,
             owner,
-            expires: Instant::now() + Duration::from_secs(60 * minutes),
+            expires: Mutex::new(Instant::now() + Duration::from_secs(60 * minutes)),
             ended: AtomicBool::new(false),
             board: Mutex::new(Board {
                 guard,
@@ -347,6 +404,8 @@ impl Hub {
                 members: BTreeMap::new(),
                 next_member: 1,
                 focus: InputFocus::default(),
+                input_paused: false,
+                last_pause: 0,
                 revision: 0,
                 turn: 0,
             }),
@@ -403,6 +462,7 @@ impl Hub {
             role: room.summary.role.min(role),
             room,
             seen: None,
+            published: None,
             cursors: VecDeque::new(),
         })
     }
@@ -419,7 +479,8 @@ impl Hub {
             } else {
                 match request {
                     Request::List => Response::Catalog(self.list()),
-                    Request::Activity { id } => self.activity(&id),
+                    Request::Activity { id } => self.control(&id, None),
+                    Request::Control { id, action } => self.control(&id, Some(action)),
                     Request::Preview { pane } => self.preview(&pane),
                     // The local owner can clear a proposal even on a
                     // propose-only board, without enabling PTY input.
@@ -589,8 +650,20 @@ impl Participant {
                 }
                 // Keep the write lease live, but do not resend up to 32 KiB of
                 // proposals to every idle guest five times per second.
+                let published = Published::next(
+                    self.published.as_ref(),
+                    board.turn,
+                    board.last_pause,
+                    self.role == Role::Edit && board.frame.writable && !board.input_paused,
+                );
+                let writable = published.writable;
+                let send_frame = known != board.frame.revision
+                    || self
+                        .published
+                        .as_ref()
+                        .is_none_or(|p| p.writable != writable);
                 if let Some(previous) = &mut self.seen
-                    && known == board.frame.revision
+                    && !send_frame
                     && previous.turn == board.turn
                     && previous.revision == board.revision
                     && previous.focus_epoch == board.focus.epoch
@@ -606,9 +679,12 @@ impl Participant {
                     turn: board.turn,
                     alternate: board.frame.alternate,
                 });
-                let frame = (known != board.frame.revision).then(|| {
+                // A static PTY keeps its revision across a permission change.
+                // Send the new effective grant even after a history request or busy poll.
+                self.published = Some(published);
+                let frame = send_frame.then(|| {
                     let mut frame = board.frame.clone();
-                    frame.writable &= self.role == Role::Edit;
+                    frame.writable = writable;
                     frame
                 });
                 Response::State(State {
@@ -669,6 +745,13 @@ impl Participant {
                 Response::Ok
             }
             Request::Resolve { id } if self.role == Role::Edit => board.resolve(id),
+            Request::Focus { acquire: true } | Request::Write { .. }
+                if self.role == Role::Edit
+                    && (board.input_paused
+                        || self.published.as_ref().is_none_or(|p| !p.writable)) =>
+            {
+                Response::error("源端已暂停共享输入")
+            }
             Request::Focus { acquire } if self.role == Role::Edit => {
                 if acquire {
                     if !board.frame.writable {
@@ -693,10 +776,8 @@ impl Participant {
                 if let Err(message) = board.focus.admit(self.member, seen.focus_epoch) {
                     return Response::error(message);
                 }
-                if !input.valid()
-                    || !matches!(input, wire::Input::Text { .. } | wire::Input::Key { .. })
-                {
-                    return Response::error("send one line or one named key");
+                if !shared_input(&input) {
+                    return Response::error("send one line, named key or supported chord");
                 }
                 if turn != board.turn
                     || turn != room.input.load(Ordering::Acquire)
@@ -716,6 +797,7 @@ impl Participant {
                 if !hub.live(&room) || !board.frame.writable || board.frame.alternate != alternate {
                     return Response::error("pane or input permission changed");
                 }
+                let chord = matches!(input, wire::Input::Chord { .. });
                 let reply = hub.directory.bound_in_turn(
                     wire::Request::Write {
                         pane: room.summary.pane.clone(),
@@ -738,6 +820,9 @@ impl Participant {
                         Response::error("stale turn, review the live pane")
                     }
                     wire::Reply::Busy => Response::error(BUSY),
+                    wire::Reply::Invalid if chord => {
+                        Response::error("源窗格不支持此组合键，未发送")
+                    }
                     _ => Response::error("input refused, review the live pane"),
                 }
             }
@@ -749,6 +834,17 @@ impl Participant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_pause_between_polls_still_retires_the_displayed_grant() {
+        let old = Published::next(None, 5, 0, true);
+        let skipped = Published::next(Some(&old), 7, 6, true);
+        assert!(old.writable && !skipped.writable);
+        assert!(Published::next(Some(&skipped), 7, 6, true).writable);
+        assert!(Published::next(None, 7, 6, true).writable);
+        assert!(!Published::next(Some(&old), 6, 6, false).writable);
+        assert!(!Published::next(Some(&skipped), 7, 6, false).writable);
+    }
 
     #[test]
     fn only_queued_readers_can_share_an_in_flight_lock_query() {

@@ -31,9 +31,7 @@ fn parse(bytes: &[u8]) -> Command {
         Request::Propose { text, .. } => draft(text),
         Request::Resolve { .. } | Request::Focus { .. } => true,
         Request::History { cursor } => wire::valid_cursor(cursor),
-        Request::Write { input, .. } => {
-            matches!(input, wire::Input::Text { .. } | wire::Input::Key { .. }) && input.valid()
-        }
+        Request::Write { input, .. } => super::shared_input(input),
         _ => false,
     };
     allowed
@@ -187,6 +185,11 @@ mod tests {
         let write = json!({"op":"write","turn":0,"generation":1,"alternate":false,
             "input":{"kind":"key","key":"enter"}});
         assert!(parse(write.to_string().as_bytes()).is_ok());
+        let mut chord = write.clone();
+        chord["input"] = json!({"kind":"chord","key":"left","shift":true});
+        assert!(parse(chord.to_string().as_bytes()).is_ok());
+        chord["input"]["key"] = json!("left;other");
+        assert!(parse(chord.to_string().as_bytes()).is_err());
         assert!(parse(br#"{"op":"focus","acquire":true}"#).is_ok());
         assert!(parse(br#"{"op":"focus","acquire":false}"#).is_ok());
         for field in ["generation", "turn", "alternate"] {
@@ -196,6 +199,8 @@ mod tests {
         }
         for invalid in [
             json!({"op":"list"}),
+            json!({"op":"control","id":"any","action":{"kind":"resume"}}),
+            json!({"op":"control","id":"any","action":{"kind":"extend","minutes":30}}),
             json!({"op":"focus"}),
             json!({"op":"focus","acquire":true,"holder":"someone else"}),
             json!({"op":"preview","pane":"any"}),

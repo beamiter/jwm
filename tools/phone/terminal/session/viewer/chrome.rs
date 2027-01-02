@@ -33,6 +33,12 @@ impl View {
                 if compact { "只看" } else { "本地只看" }.into(),
             );
         }
+        if state.role == Role::Edit && state.frame.as_ref().is_some_and(|f| !f.writable) {
+            return (
+                Tone::Alert,
+                if compact { "禁写" } else { "输入已暂停" }.into(),
+            );
+        }
         if let Some(focus) = &state.focus {
             if focus.mine {
                 return (
@@ -68,15 +74,25 @@ impl View {
         let (tone, label) = self.access(state, width);
         if self.paused || self.mode == Mode::Check {
             let text = format!("  {}", self.notice);
+            let used = label.width() + 2 + text.width();
+            if text.contains("^G") && used <= width {
+                let quit = " ^Q 退出 ";
+                let end = if used + quit.width() <= width {
+                    quit
+                } else {
+                    ""
+                };
+                return bar(width, tone, &label, &text, end);
+            }
+            let reason = text.split_once("^G").map_or(text.as_str(), |(before, _)| {
+                before.trim_end_matches([' ', '·'])
+            });
             let end = match width {
                 0..=17 => " ^G ",
                 18..=49 => " ^G 核对 ",
-                _ if text.contains("^G") && text.width() + label.width() + 13 <= width => {
-                    " ^Q 退出 "
-                }
                 _ => " ^G 核对  ^Q 退出 ",
             };
-            return bar(width, tone, &label, &text, end);
+            return bar(width, tone, &label, reason, end);
         }
         if !self.notice.is_empty() {
             return bar(
@@ -106,7 +122,8 @@ impl View {
             ""
         };
         let mut title = format!("  镜像 · {}{crop}", state.title);
-        let full = format!("  在线 {online}   ^G 提案 {proposals}{focus}   ^O 帮助   ^Q 退出 ");
+        let full =
+            format!("  在线 {online}   ^G 提案 {proposals}{focus}   ^F 搜索   ^O 帮助   ^Q 退出 ");
         let expanded = full.replace('^', "Ctrl+");
         let short = format!("  {online}人  ^G 提案{proposals}  ^O 帮助  ^Q 退出 ");
         let tiny = format!(" {online}人 ^G提案 ^O帮助 ^Q退出 ");
@@ -163,6 +180,8 @@ impl View {
         };
         let role = if self.protected {
             "本地只看"
+        } else if state.role == Role::Edit && state.frame.as_ref().is_some_and(|f| !f.writable) {
+            "输入已暂停"
         } else {
             ui::access(state.role)
         };
@@ -231,6 +250,9 @@ impl View {
             add(None, &meta);
         }
         if state.role == Role::Edit {
+            if state.frame.as_ref().is_some_and(|f| !f.writable) {
+                add(Some(Tone::Alert), "共享输入已暂停  ·  仍可浏览和提案");
+            }
             add(
                 Some(Tone::Hint),
                 if self.protected {
@@ -257,12 +279,14 @@ impl View {
             ),
         );
         add(None, &members);
+        add(None, "Ctrl+F   本地搜索  ·  PgUp 载入更早的历史");
         if self.screen != Screen::Board {
             add(Some(Tone::Heading), "镜像");
             add(None, "Ctrl+G   切换镜像与提案板");
             if state.role == Role::Edit && !self.protected {
                 add(None, "Ctrl+T   申请或释放专注输入");
                 add(None, "直接输入时，Enter 和 Ctrl+C 发往源终端");
+                add(None, "新版源窗格支持组合方向键、Alt+字母和 F1–F12");
             }
         }
         add(Some(Tone::Heading), "提案板");
@@ -344,6 +368,12 @@ mod tests {
             assert!(lines.iter().all(|l| cells(l) <= w));
         }
         view.mode = Mode::Check;
+        view.notice = "输入已恢复 · ^G 核对后继续".to_owned();
+        for w in 14..=80 {
+            let header = view.mirror_bar(&session, w);
+            assert_eq!(cells(&header), w);
+            assert_eq!(header.matches("^G").count(), 1);
+        }
         view.notice = "输入未确认，请核对后继续".to_owned();
         for w in 14..=80 {
             let header = view.mirror_bar(&session, w);

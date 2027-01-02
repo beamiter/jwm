@@ -173,10 +173,22 @@ def exercise(h, lab, source, targets, native=False):
     # including duplicate delivery, and all viewers' renders in both directions.
     for app, pane in mirrors.items():
         value = app + '-分身'
+        # Drive the actual mirror's terminal decoder, then verify the source
+        # adapter independently encoded exactly one physical key.
+        choose(pane, prompt).send(dict(kind='chord', key='left', shift=True))
+        expected += b'\x1b[1;2D'
+        check_bytes(expected)
+        choose(pane, prompt).send(dict(kind='chord', key='right', ctrl=True, shift=True))
+        expected += b'\x1b[1;6C'
+        check_bytes(expected)
+        # Hand off only after all four mirrors display this writer's final
+        # marker. A receipt at the source alone cannot advance a peer's turn.
         send(value, submit=True, client=choose(pane, prompt))
         expected += value.encode() + b'\r'
         check_bytes(expected)
         seen(value)
+    if mirrors:
+        print('ok ', source, 'Shift+Left and Ctrl+Shift+Right from each mirror, exact PTY bytes')
     if native:
         # Type into the original tab itself with the other two still open.
         frost = focus('studio', 'frost')
@@ -193,6 +205,19 @@ def exercise(h, lab, source, targets, native=False):
     seen('源端更新')
     if source == 'frost':
         win = focus('studio' if native else 'lab', 'ember')
+        if native:
+            x('mousemove', '1500', '900')
+        x('key', 'ctrl+f')
+        x('type', 'studio')
+        if native:
+            screenshot(h, win, 'ember-search')
+        else:
+            choose(mirrors['ember'], '搜索', '1/1 行')
+        x('key', 'Return', 'ctrl+t')
+        assert not snapshot().get('focus')
+        check_bytes(expected)
+        x('key', 'Escape')
+        time.sleep(.2)
         x('key', 'ctrl+t')
         wait(lambda: snapshot().get('focus') == {'holder': 'Ember', 'mine': False},
              'Ember requests input focus')
@@ -253,6 +278,23 @@ def exercise(h, lab, source, targets, native=False):
         x('type', 'back')
         expected += b'back'
         check_bytes(expected)
+        if not native:
+            assert run('pause', sid)['input_paused']
+            for pane in mirrors.values():
+                blocked = choose(pane, '输入已暂停')
+                send('must-be-ignored', submit=True, client=blocked)
+            check_bytes(expected)
+            extended = run('extend', sid, '--minutes', '15')
+            assert extended['input_paused'] and extended['remaining_seconds'] > 7200
+            assert not run('resume', sid)['input_paused']
+            for app, pane in mirrors.items():
+                choose(pane, '输入已恢复')
+                focus('office' if app == 'relay' else 'lab', 'ember' if app == 'relay' else app)
+                x('key', 'ctrl+g')
+                choose(pane, '直接输入')
+            focus('lab', 'ember')
+            check_bytes(expected)
+            print('ok  local search, pause, extend and confirmed resume across live mirrors')
         x('key', 'ctrl+bracketright' if native else 'ctrl+q')
         wait(lambda: 'Ember' not in snapshot()['members'], 'mirror detached')
         choose(original, 'back')

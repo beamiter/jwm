@@ -197,6 +197,7 @@ def exercise(h, lab):
     assert 'private-sibling' not in str(read) and sibling['id'] not in str(read)
     run('propose', *view, 'forbidden', env=guest, reject=True)
     run('send', *view, 'forbidden', '--turn', '0', env=guest, reject=True)
+    run('chord', *view, 'left', '--shift', '--turn', '0', env=guest, reject=True)
     run('propose', *edit, '另一种方案', '--name', 'bob', env=guest)
     proposal, = run('snapshot', sid)['proposals']
     assert proposal['text'] == '另一种方案' and proposal['author'] == 'bob'
@@ -233,6 +234,24 @@ def exercise(h, lab):
     seen('agent-write')
     expected += b'agent-write\r'
     assert receipts[source].read_bytes() == expected
+    # Owner input suspension must apply to an existing relay invitation,
+    # including fresh joins. The separate phone grant stays usable.
+    assert run('pause', sid)['input_paused']
+    paused = run('snapshot', *edit, env=guest)
+    assert not paused['frame']['writable'] and paused['role'] == 'edit'
+    run('chord', *edit, 'left', '--shift', '--turn', str(paused['turn']), env=guest, reject=True)
+    phone.choose('studio', sources[source])
+    phone.send({'kind': 'text', 'text': 'phone-during-pause', 'submit': True})
+    seen('phone-during-pause')
+    expected += b'phone-during-pause\r'
+    assert receipts[source].read_bytes() == expected
+    assert not run('resume', sid)['input_paused']
+    next_turn = run('snapshot', *edit, env=guest)['turn']
+    assert next_turn == paused['turn'] + 2
+    run('chord', *edit, 'left', '--shift', '--turn', str(next_turn), env=guest)
+    expected += b'\x1b[1;2D'
+    wait(lambda: receipts[source].read_bytes() == expected, 'single relay chord')
+    print('ok  paused relay edit invitation, independent phone input, one resumed chord')
     stop(sid)
     watcher.wait(timeout=10)
     print('ok  two independent relay roles, local watcher, phone and same-turn input race')

@@ -215,6 +215,26 @@ mod tests {
         let resolve = || Request::Resolve { id: 1 };
         assert!(restrict(Request::List, "tab", Role::Edit, true).is_none());
         for joined in [false, true] {
+            use super::super::Control;
+            for action in [
+                Control::Pause,
+                Control::Resume,
+                Control::Extend { minutes: 1 },
+                Control::Inspect,
+            ] {
+                assert!(
+                    restrict(
+                        Request::Control {
+                            id: "tab".into(),
+                            action
+                        },
+                        "tab",
+                        Role::Edit,
+                        joined
+                    )
+                    .is_none()
+                );
+            }
             assert!(
                 restrict(
                     Request::Activity { id: "tab".into() },

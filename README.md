@@ -637,6 +637,19 @@ reserves shared input until release, disconnect or 30 seconds without typing.
 Mirrors try to rejoin for 15 seconds after a connection loss. Check the
 recovered screen and press Ctrl+G to resume.
 
+**Ctrl+F** searches a frozen copy of the output. Use ↑ and ↓ to select
+matching lines and PgUp to load older history, up to 1024 rows. Esc returns
+to the previous screen. Current terminal builds also support modified arrows
+such as Shift+Left, function keys and Alt+letter in editable mirrors.
+
+To keep the screen and proposals live while taking back shared input, run
+`jterm-phone session pause "$sid"` or select **p** in the management tab.
+The local keyboard and paired phone remain independent. Choose **u** and
+confirm with `edit`, or run `jterm-phone session resume "$sid"`. Check the
+restored mirror and press Ctrl+G before typing. Use **+** or
+`jterm-phone session extend "$sid" --minutes 30` to add time to a live share.
+Up to 24 hours may remain. Existing invitations follow the new expiry.
+
 The `join` command opens the board and `agent` streams JSON in both directions.
 Each relay guest gets a separate, revocable invitation. See
 [五终端共享会话](docs/terminal-session.zh-CN.md) for pane selection, JWM tiling
