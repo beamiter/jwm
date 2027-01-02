@@ -1,0 +1,496 @@
+mod open;
+mod picker;
+use super::super::{Local, Selection, apps};
+use super::*;
+use crate::RelayArgs;
+use clap::{Args, Subcommand};
+use signal_hook::{
+    consts::{SIGHUP, SIGINT, SIGTERM},
+    flag,
+};
+use std::io::{self, IsTerminal, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+
+#[derive(Debug, Args)]
+pub(crate) struct Target {
+    /// Local session ID or unambiguous prefix (6+ digits).
+    #[arg(required_unless_present = "invite", conflicts_with = "invite")]
+    session: Option<String>,
+    /// Private single-session invitation from the owner.
+    #[arg(long)]
+    invite: Option<PathBuf>,
+    /// Relay access key on this machine, never included in the invitation.
+    #[arg(long, requires = "invite")]
+    relay_key_file: Option<PathBuf>,
+    /// Display name, not a verified identity.
+    #[arg(long, default_value = "guest")]
+    name: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Action {
+    /// Start a local session broker when no phone broker is running.
+    Serve {
+        #[arg(long, value_parser = apps, default_value = "all")]
+        apps: Selection,
+        /// Allow edit shares to send input as the terminal owner.
+        #[arg(long)]
+        allow_input: bool,
+    },
+    /// List this user's local panes and shared sessions.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a single local pane a shared session. Edit allows command execution.
+    Share {
+        pane: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, value_enum, default_value = "propose")]
+        role: Role,
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        minutes: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop this share and all its guests. The original pane keeps running.
+    Stop {
+        session: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve one encrypted invitation. Use a distinct relay ID for each live
+    /// guest. Both sides need their own relay configuration. Ctrl+C revokes.
+    Invite {
+        session: String,
+        #[command(flatten)]
+        relay: RelayArgs,
+        #[arg(long, short)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value = "propose")]
+        role: Role,
+    },
+    /// Join from another terminal tab. Type an idea, Enter proposes, Ctrl+Q exits.
+    Join(Target),
+    /// Preview and manage one exact pane, as selected by a native tab menu.
+    Manage { pane: String },
+    /// Open new local mirror windows for this exact shared session.
+    Open {
+        /// A local session ID, unique prefix, or app with exactly one share.
+        session: String,
+        /// One or more apps (e.g. ember,forge). "all" opens the other four.
+        #[arg(long, value_parser = open::targets)]
+        to: open::Targets,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mirror a live terminal. Editable sessions forward typing immediately.
+    /// Ctrl+Q or Ctrl+] detaches, Ctrl+G opens proposals, Ctrl+T toggles input focus.
+    Mirror {
+        /// Session ID, unique prefix, or app (e.g. frost). Omit to discover.
+        #[arg(conflicts_with = "invite")]
+        session: Option<String>,
+        /// Use a private relay invitation instead of local discovery.
+        #[arg(long)]
+        invite: Option<PathBuf>,
+        #[arg(long, requires = "invite")]
+        relay_key_file: Option<PathBuf>,
+        #[arg(long, default_value = "mirror")]
+        name: String,
+    },
+    /// Read current terminal context, participants, proposals and input turn.
+    Snapshot {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stream one complete JSON snapshot per change for an agent.
+    Watch(Target),
+    /// Bidirectional NDJSON. Read live state, propose and edit over one connection.
+    Agent(Target),
+    /// Add an idea to the board. No input is sent to the terminal.
+    #[command(allow_missing_positional = true)]
+    Propose {
+        #[command(flatten)]
+        target: Target,
+        text: String,
+        /// Turn observed when developing the idea. Defaults to the current turn.
+        #[arg(long)]
+        turn: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a proposal without sending input. Local owner or edit guest.
+    #[command(allow_missing_positional = true)]
+    Resolve {
+        #[command(flatten)]
+        target: Target,
+        proposal: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a single line of text. Only --submit also appends Enter.
+    #[command(allow_missing_positional = true)]
+    Send {
+        #[command(flatten)]
+        target: Target,
+        text: String,
+        #[arg(long)]
+        submit: bool,
+        /// Input turn in the snapshot reviewed before writing.
+        #[arg(long)]
+        turn: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send one named terminal key, e.g. enter, backspace, up, ctrl_c.
+    #[command(allow_missing_positional = true)]
+    Key {
+        #[command(flatten)]
+        target: Target,
+        key: String,
+        #[arg(long)]
+        turn: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn serve(apps: Selection, control: bool) -> RemoteResult<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        flag::register(signal, stop.clone())?;
+    }
+    let _local = Local::serve(&apps.0, control, stop.clone())?;
+    eprintln!(
+        "Local terminal broker ready. Use 'jwm-remote terminal session list' in another tab. Ctrl+C to stop."
+    );
+    while !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+pub(super) fn line(value: &impl Serialize) -> RemoteResult<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+fn shared(local: &[(wire::App, Catalog)]) -> impl Iterator<Item = (&wire::Pane, &Summary)> {
+    local.iter().flat_map(|(_, catalog)| {
+        catalog.sessions.iter().filter_map(|room| {
+            catalog
+                .panes
+                .iter()
+                .find(|pane| pane.id == room.pane)
+                .map(|pane| (pane, room))
+        })
+    })
+}
+
+fn list(json: bool) -> RemoteResult<()> {
+    let mut all = Catalog::default();
+    let catalogs = catalogs()?;
+    if catalogs.is_empty() {
+        return Err(NO_BROKER.into());
+    }
+    for (_, catalog) in catalogs {
+        all.panes.extend(catalog.panes);
+        all.sessions.extend(catalog.sessions);
+    }
+    if json {
+        return line(&all);
+    }
+    println!("本机窗格 · {} 个共享会话", all.sessions.len());
+    for pane in &all.panes {
+        println!(
+            "{}  {:<7}  PID {:<7} #{}  {}  {}",
+            pane.id,
+            pane.app.name(),
+            pane.pid,
+            pane.number,
+            if pane.writable { "可编辑" } else { "只读" },
+            pane.label
+        );
+        for room in all.sessions.iter().filter(|s| s.pane == pane.id) {
+            println!("  ↳ {}  {}  {}", room.id, room.role.label(), room.title);
+        }
+    }
+    println!(
+        "共享  jwm-remote terminal session share <窗格 ID>\n加入  jwm-remote terminal session join <会话 ID> --name <名字>"
+    );
+    Ok(())
+}
+
+enum Destination {
+    Local(wire::App),
+    Relay(jwm::remote::relay::terminal::Route),
+}
+
+/// Pin the resolved UUID and route. An edited invitation, a new tab in the
+/// same app or a second matching prefix cannot redirect a reconnect.
+pub(super) struct Endpoint {
+    destination: Destination,
+    id: String,
+    name: String,
+}
+
+impl Endpoint {
+    pub(super) fn join(&self) -> RemoteResult<(Client, State)> {
+        let mut client = match &self.destination {
+            Destination::Local(app) => Client::connect(*app)?,
+            Destination::Relay(route) => Client::Guest(Box::new(relay::Guest::connect(route)?)),
+        };
+        let request = Request::Join {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            role: Role::Edit,
+        };
+        let Response::State(state) = client.exchange(request)?.result()? else {
+            return Err("unexpected join response".into());
+        };
+        if state.id != self.id || state.frame.is_none() {
+            return Err("missing or mismatched initial frame".into());
+        }
+        Ok((client, state))
+    }
+}
+
+impl Target {
+    fn resolve(self) -> RemoteResult<Endpoint> {
+        let (id, destination) = if let Some(path) = self.invite {
+            let (id, route) = relay::destination(&path, self.relay_key_file.as_deref())?;
+            (id, Destination::Relay(route))
+        } else {
+            let (app, id) = find(self.session.as_deref().ok_or("missing session ID")?, true)?;
+            (id, Destination::Local(app))
+        };
+        Ok(Endpoint {
+            id,
+            destination,
+            name: self.name,
+        })
+    }
+
+    fn join(self) -> RemoteResult<(Client, State)> {
+        self.resolve()?.join()
+    }
+
+    fn mirror(self) -> RemoteResult<()> {
+        let endpoint = picker::interactive(self.resolve())?;
+        let (client, state) = picker::interactive(endpoint.join())?;
+        viewer::run(client, state, Some(Arc::new(endpoint)))
+    }
+
+    fn send(self, input: wire::Input, turn: u64, json: bool) -> RemoteResult<()> {
+        if !input.valid() {
+            return Err(
+                "send one nonempty line of at most 4000 bytes without control characters".into(),
+            );
+        }
+        let (mut client, state) = self.join()?;
+        let frame = state.frame.unwrap();
+        acknowledge(
+            client.exchange(Request::Write {
+                input,
+                turn,
+                generation: frame.generation,
+                alternate: frame.alternate,
+            })?,
+            json,
+        )
+    }
+}
+
+fn acknowledge(response: Response, json: bool) -> RemoteResult<()> {
+    let Response::Ok = response.result()? else {
+        return Err("unexpected acknowledgment".into());
+    };
+    if json {
+        line(&Response::Ok)
+    } else {
+        println!("OK");
+        Ok(())
+    }
+}
+
+fn share(
+    app: wire::App,
+    pane: String,
+    title: Option<String>,
+    role: Role,
+    minutes: u64,
+) -> RemoteResult<Summary> {
+    let title = title.unwrap_or_else(|| format!("JTerm · {}", &pane[..8]));
+    let response = Client::connect(app)?.exchange(Request::Share {
+        pane,
+        title,
+        role,
+        minutes,
+    })?;
+    let Response::Shared(room) = response.result()? else {
+        return Err("missing share receipt".into());
+    };
+    Ok(room)
+}
+
+fn receipt(room: &Summary, minutes: u64) {
+    println!(
+        "已共享 {} · {} · {} 分钟",
+        room.title,
+        room.role.label(),
+        minutes
+    );
+    println!("镜像  jwm-remote terminal session mirror {}", room.id);
+    println!(
+        "打开其余四端  jterm-phone session open {} --to all",
+        room.id
+    );
+    println!(
+        "协作  jwm-remote terminal session join {} --name <名字>",
+        room.id
+    );
+    println!("结束  jwm-remote terminal session stop {}", room.id);
+}
+
+pub(in crate::phone::terminal) fn run(action: Option<Action>) -> RemoteResult<()> {
+    if action.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return picker::run();
+    }
+    match action.unwrap_or(Action::List { json: false }) {
+        Action::Serve { apps, allow_input } => serve(apps, allow_input),
+        Action::List { json } => list(json),
+        Action::Share {
+            pane,
+            title,
+            role,
+            minutes,
+            json,
+        } => {
+            let (app, pane) = find(&pane, false)?;
+            let room = share(app, pane, title, role, minutes)?;
+            if json {
+                return line(&room);
+            }
+            receipt(&room, minutes);
+            Ok(())
+        }
+        Action::Stop { session, json } => {
+            let (app, id) = find(&session, true)?;
+            acknowledge(Client::connect(app)?.exchange(Request::Stop { id })?, json)
+        }
+        Action::Invite {
+            session,
+            relay,
+            output,
+            role,
+        } => relay::invite(session, relay, output, role),
+        Action::Join(target) => {
+            let (client, state) = target.join()?;
+            viewer::run(client, state, None)
+        }
+        Action::Open { session, to, json } => open::run(&session, to, json),
+        Action::Manage { pane } => picker::interactive(picker::manage(&pane)),
+        Action::Mirror {
+            session,
+            invite,
+            relay_key_file,
+            name,
+        } => {
+            let target = Target {
+                session,
+                invite,
+                relay_key_file,
+                name,
+            };
+            picker::mirror(target)
+        }
+        Action::Snapshot { target, json } => {
+            let (_, state) = target.join()?;
+            if json {
+                return line(&state);
+            }
+            println!(
+                "{} · {} · turn {} · {}",
+                state.title,
+                state.role.label(),
+                state.turn,
+                state.members.join(", ")
+            );
+            if let Some(focus) = state.focus {
+                println!("{} 专注中", focus.holder);
+            }
+            for row in &state.frame.unwrap().rows {
+                println!("{}", row.iter().map(|r| r.0.as_str()).collect::<String>());
+            }
+            for p in &state.proposals {
+                println!("#{}  {}  [turn {}]  {}", p.id, p.author, p.turn, p.text);
+            }
+            Ok(())
+        }
+        Action::Watch(target) => {
+            let (client, state) = target.join()?;
+            agent::watch(client, state)
+        }
+        Action::Agent(target) => {
+            let (client, state) = target.join()?;
+            agent::run(client, state)
+        }
+        Action::Propose {
+            target,
+            text,
+            turn,
+            json,
+        } => {
+            let (mut client, state) = target.join()?;
+            acknowledge(
+                client.exchange(Request::Propose {
+                    text,
+                    turn: turn.unwrap_or(state.turn),
+                })?,
+                json,
+            )
+        }
+        Action::Resolve {
+            target,
+            proposal,
+            json,
+        } => {
+            if let Some(session) = target.session {
+                let (app, id) = find(&session, true)?;
+                acknowledge(
+                    Client::connect(app)?.exchange(Request::Dismiss { id, proposal })?,
+                    json,
+                )
+            } else {
+                let (mut client, _) = target.join()?;
+                acknowledge(client.exchange(Request::Resolve { id: proposal })?, json)
+            }
+        }
+        Action::Send {
+            target,
+            text,
+            submit,
+            turn,
+            json,
+        } => target.send(wire::Input::Text { text, submit }, turn, json),
+        Action::Key {
+            target,
+            key,
+            turn,
+            json,
+        } => {
+            let key = serde_json::from_value(serde_json::Value::String(key))?;
+            target.send(wire::Input::Key { key }, turn, json)
+        }
+    }
+}

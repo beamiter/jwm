@@ -1,6 +1,6 @@
 //! Native terminal windows only. No shell command, path, title, environment,
 //! session restore or injected keystroke is accepted from a browser.
-use super::wire::{App, Reply, Start};
+use super::wire::{App, Reply, Start, valid_pane};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -52,15 +52,19 @@ fn executable(path: &Path) -> bool {
         })
 }
 
+fn graphical_session() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|s| !s.is_empty()))
+}
+
 pub(super) fn available(apps: &BTreeSet<App>) -> BTreeSet<App> {
     if home().is_none()
         || !matches!(
             std::env::var("JTERM_REMOTE").as_deref(),
             Err(std::env::VarError::NotPresent) | Ok("on")
         )
-        || !["DISPLAY", "WAYLAND_DISPLAY"]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some_and(|s| !s.is_empty()))
+        || !graphical_session()
     {
         return BTreeSet::new();
     }
@@ -105,6 +109,83 @@ fn quiet(cmd: &mut Command) -> &mut Command {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+}
+
+fn spawn_window(cmd: &mut Command, home: &Path) -> io::Result<u32> {
+    let mut child = quiet(cmd)
+        .current_dir(home)
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("JTERM_REMOTE_LABEL")
+        .spawn()?;
+    let pid = child.id();
+    let _ = thread::Builder::new()
+        .name("terminal-window".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
+fn mirror_args(
+    app: App,
+    session: &str,
+    home: &Path,
+    helper: &Path,
+) -> Result<Vec<OsString>, String> {
+    if !valid_pane(session) || session.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err("需要完整的共享会话 ID".into());
+    }
+    let mut name = app.name().to_owned();
+    name[..1].make_ascii_uppercase();
+    Ok(vec![
+        "--no-restore".into(),
+        "-d".into(),
+        home.into(),
+        "-e".into(),
+        helper.into(),
+        "terminal".into(),
+        "session".into(),
+        "mirror".into(),
+        session.into(),
+        "--name".into(),
+        name.into(),
+    ])
+}
+
+// Local owner CLI only. Neither phone Start nor relay guests can invoke
+// this. Use the same binary and the exact selected room, even if the
+// catalog or the user's PATH changes before the new window is ready.
+pub(super) fn launch_mirror(app: App, session: &str) -> Result<u32, String> {
+    if !graphical_session() {
+        return Err("请在本机图形桌面打开镜像".into());
+    }
+    let program = installation(app).ok_or_else(|| format!("未找到已安装的 {}", app.name()))?;
+    let home = home().ok_or("当前用户目录不可用")?;
+    let helper = std::env::current_exe()
+        .ok()
+        .filter(|p| p.to_str().is_some() && executable(p))
+        .ok_or("无法定位当前 jwm-remote")?;
+    let argv = mirror_args(app, session, &home, &helper)?;
+    let mut cmd = Command::new(program);
+    cmd.args(argv)
+        .env("JTERM_REMOTE", "off")
+        .env("PWD", &home)
+        .env_remove("JTERM_WORKSPACE_STATE_DIR")
+        .env_remove("JSH_SESSION_ID")
+        .env_remove("JTERM_VIM9_HOST_TOKEN")
+        .env_remove("JTERM_VIM9_HOST_SOCKET");
+    // The five terminals clean up *every* process group in a closing tab's
+    // PTY session. Give this window its own session before reporting a PID.
+    // SAFETY: setsid is async-signal-safe and the hook captures no state.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    spawn_window(&mut cmd, &home).map_err(|error| format!("无法打开 {} · {error}", app.name()))
 }
 
 fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<bool> {
@@ -174,23 +255,10 @@ pub(super) fn launch(app: App, start: Start, service: bool) -> Reply {
             Err(_) => return Reply::Unconfirmed,
         }
     } else {
-        let Ok(mut child) = quiet(&mut Command::new(program))
-            .args(argv)
-            .current_dir(home)
-            .env_remove("NOTIFY_SOCKET")
-            .env_remove("JTERM_REMOTE_LABEL")
-            .process_group(0)
-            .spawn()
-        else {
-            return Reply::Unavailable;
-        };
-        let pid = child.id();
-        let _ = thread::Builder::new()
-            .name("terminal-window".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        pid
+        match spawn_window(Command::new(program).args(argv).process_group(0), &home) {
+            Ok(pid) => pid,
+            Err(_) => return Reply::Unavailable,
+        }
     };
     Reply::Started { app, pid }
 }
@@ -198,6 +266,47 @@ pub(super) fn launch(app: App, start: Start, service: bool) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_launch_binds_the_exact_room_and_uses_literal_arguments() {
+        let home = Path::new("/home/测试 空格");
+        let helper = Path::new("/opt/五终端 jwm/jwm-remote");
+        let id = "0123456789abcdef0123456789abcdef";
+        for (app, label) in [
+            (App::Anvil, "Anvil"),
+            (App::Forge, "Forge"),
+            (App::Ember, "Ember"),
+            (App::Frost, "Frost"),
+            (App::Aether, "Aether"),
+        ] {
+            assert_eq!(
+                mirror_args(app, id, home, helper).unwrap(),
+                [
+                    "--no-restore",
+                    "-d",
+                    "/home/测试 空格",
+                    "-e",
+                    "/opt/五终端 jwm/jwm-remote",
+                    "terminal",
+                    "session",
+                    "mirror",
+                    id,
+                    "--name",
+                    label,
+                ]
+            );
+        }
+        for invalid in [
+            "",
+            "frost",
+            "--invite",
+            &id[..31],
+            "0123456789abcdef0123456789abcde;",
+        ] {
+            assert!(mirror_args(App::Frost, invalid, home, helper).is_err());
+        }
+    }
+
     #[test]
     fn desktop_programs_must_be_absolute_and_executable_by_this_user() {
         use std::os::unix::fs::PermissionsExt;

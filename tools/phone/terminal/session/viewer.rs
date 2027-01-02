@@ -1,0 +1,1247 @@
+//! A shared tab stays a PTY of the owner, with its own geometry. Each guest
+//! has an independent viewport, proposal selection and unpublished draft.
+mod mirror;
+mod reconnect;
+use super::cli::Endpoint;
+use super::{Client, RemoteResult, Request, Response, Role, State, wire};
+use signal_hook::{consts::signal, flag};
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use wire::{Input, Key, Run};
+
+const WAITING: &str = "终端正忙，正在刷新";
+
+struct Tty(libc::termios);
+
+impl Tty {
+    fn enter() -> RemoteResult<Self> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("join needs an interactive terminal".into());
+        }
+        // SAFETY: fd 0 stays open and both structures live through tcsetattr.
+        let guard = unsafe {
+            let mut original = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut original) != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            let mut raw = original;
+            libc::cfmakeraw(&mut raw);
+            if libc::tcsetattr(0, libc::TCSAFLUSH, &raw) != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Self(original)
+        };
+        let mut out = io::stdout().lock();
+        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J")?;
+        out.flush()?;
+        Ok(guard)
+    }
+
+    fn size(&self) -> (usize, usize) {
+        // SAFETY: TIOCGWINSZ writes a single winsize structure.
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut size) } != 0
+            || size.ws_col == 0
+            || size.ws_row == 0
+        {
+            return (80, 24);
+        }
+        (
+            usize::from(size.ws_col).min(1024),
+            usize::from(size.ws_row).min(256),
+        )
+    }
+
+    fn read(&self, bytes: &mut Vec<u8>, timeout: i32) -> io::Result<()> {
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd describes the one borrowed descriptor.
+        match unsafe { libc::poll(&mut fd, 1, timeout) } {
+            -1 => return Err(io::Error::last_os_error()),
+            0 => return Ok(()),
+            _ => {}
+        }
+        let mut buffer = [0; 4096];
+        // Read exactly what poll observed. Buffered read-ahead could otherwise
+        // survive tcflush across a reconnect or hide the tail of a paste.
+        // SAFETY: fd 0 is our tty and buffer is writable for its full length.
+        let count = unsafe { libc::read(0, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes.extend(&buffer[..count as usize]);
+        Ok(())
+    }
+
+    fn discard_input(&self) -> io::Result<()> {
+        // SAFETY: fd 0 is the borrowed terminal used by enter() and read().
+        if unsafe { libc::tcflush(0, libc::TCIFLUSH) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(b"\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
+        let _ = out.flush();
+        // SAFETY: restore the settings captured on entry.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSAFLUSH, &self.0);
+        }
+    }
+}
+
+enum Event {
+    Text(String),
+    Key(Key),
+    Control(char),
+    Invalid,
+}
+
+// Parse terminal key sequences locally. In particular, never interpret
+// carriage returns, shortcuts or terminal escapes inside a paste as commands.
+#[derive(Default)]
+struct Keyboard {
+    bytes: Vec<u8>,
+    oversized: bool,
+}
+
+impl Keyboard {
+    fn next(&mut self) -> Option<Event> {
+        const PASTE: &[u8] = b"\x1b[200~";
+        const END: &[u8] = b"\x1b[201~";
+        let b = &self.bytes;
+        let byte = *b.first()?;
+        let (count, event) = if b.starts_with(PASTE) {
+            let Some(end) = b.windows(END.len()).position(|s| s == END) else {
+                if b.len() > wire::MAX_INPUT_TEXT + PASTE.len() + END.len() {
+                    self.oversized = true;
+                    self.bytes.drain(PASTE.len()..b.len() - END.len());
+                }
+                return None;
+            };
+            let text = std::str::from_utf8(&b[PASTE.len()..end]);
+            let event = match (std::mem::take(&mut self.oversized), text) {
+                (false, Ok(t)) => Event::Text(t.replace("\r\n", "\n").replace('\r', "\n")),
+                _ => Event::Invalid,
+            };
+            (end + END.len(), event)
+        } else if b.starts_with(b"\x1b[") || b.starts_with(b"\x1bO") {
+            let end = b[2..].iter().position(|v| (0x40..=0x7e).contains(v));
+            let count = match end {
+                Some(i) => i + 3,
+                None if b.len() < 32 => return None,
+                None => b.len(),
+            };
+            let event = match &b[2..count] {
+                b"A" => Event::Key(Key::Up),
+                b"B" => Event::Key(Key::Down),
+                b"C" => Event::Key(Key::Right),
+                b"D" => Event::Key(Key::Left),
+                b"H" | b"1~" => Event::Key(Key::Home),
+                b"F" | b"4~" => Event::Key(Key::End),
+                b"3~" => Event::Key(Key::Delete),
+                b"5~" => Event::Key(Key::PageUp),
+                b"6~" => Event::Key(Key::PageDown),
+                b"Z" => Event::Key(Key::BackTab),
+                _ => Event::Invalid,
+            };
+            (count, event)
+        } else if byte < 32 || byte == 127 {
+            let event = match byte {
+                13 => Event::Key(Key::Enter),
+                8 | 127 => Event::Key(Key::Backspace),
+                9 => Event::Key(Key::Tab),
+                27 if b.len() == 1 => return None,
+                27 => Event::Key(Key::Escape),
+                _ => Event::Control((byte + 96) as char),
+            };
+            (1, event)
+        } else {
+            let end = b
+                .iter()
+                .position(|v| *v < 32 || *v == 127)
+                .unwrap_or(b.len());
+            match std::str::from_utf8(&b[..end]) {
+                Ok(s) => (end, Event::Text(s.into())),
+                Err(e) if e.valid_up_to() != 0 => {
+                    let s = std::str::from_utf8(&b[..e.valid_up_to()]).unwrap();
+                    (s.len(), Event::Text(s.into()))
+                }
+                Err(e) if e.error_len().is_none() && end == b.len() => return None,
+                Err(_) => (end, Event::Invalid),
+            }
+        };
+        self.bytes.drain(..count);
+        Some(event)
+    }
+}
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    #[default]
+    Proposal,
+    Text,
+    Submit,
+    Key,
+    Check,
+}
+
+struct Review {
+    rows: Vec<Vec<Run>>,
+    cursor: String,
+    offset: usize,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Screen {
+    #[default]
+    Board,
+    Mirror,
+    MirrorBoard,
+}
+
+#[derive(Default)]
+struct View {
+    screen: Screen,
+    mode: Mode,
+    draft: String,
+    notice: String,
+    selected: Option<u64>,
+    details: bool,
+    detail_top: usize,
+    review: Option<Review>,
+    left: usize,
+    quit: bool,
+    paused: bool,
+}
+
+impl View {
+    fn focus_request(&mut self, state: &State) -> Option<Request> {
+        if self.review.is_some() || self.paused {
+            return None;
+        }
+        let held = state.focus.as_ref();
+        if held.is_some_and(|f| !f.mine)
+            || state.role != Role::Edit
+            || (held.is_none() && (!state.frame.as_ref()?.writable || self.mode == Mode::Check))
+        {
+            return None;
+        }
+        self.mode = Mode::Proposal;
+        self.notice.clear();
+        Some(Request::Focus {
+            acquire: held.is_none(),
+        })
+    }
+
+    fn selection(&self, state: &State) -> Option<usize> {
+        state
+            .proposals
+            .iter()
+            .position(|p| Some(p.id) == self.selected)
+            .or_else(|| state.proposals.len().checked_sub(1))
+    }
+
+    fn event(&mut self, state: &State, event: Event, step: usize) -> Option<Request> {
+        use Event::{Control, Key as Press};
+        let frame = state.frame.as_ref()?;
+        let editable = state.role == Role::Edit && frame.writable && !taken(state);
+        let selected = self.selection(state);
+        self.notice.clear();
+        let input = match event {
+            Control('q') => {
+                self.quit = true;
+                None
+            }
+            Control('c') if self.mode != Mode::Key => {
+                if self.review.take().is_none() && !self.details {
+                    self.quit = self.draft.is_empty() && self.mode == Mode::Proposal;
+                    self.draft.clear();
+                }
+                self.mode = Mode::Proposal;
+                self.details = false;
+                None
+            }
+            e if self.mode == Mode::Key && editable => {
+                self.mode = Mode::Proposal;
+                let key = mirror::named_key(e)?;
+                Some(Input::Key { key })
+            }
+            Press(Key::End) => {
+                self.review = None;
+                self.left = 0;
+                None
+            }
+            Press(Key::Left) => {
+                self.left = self.left.saturating_sub(8);
+                None
+            }
+            Press(Key::Right) => {
+                self.left = (self.left + 8).min(frame.cols.saturating_sub(1));
+                None
+            }
+            Press(Key::PageUp) if self.details => {
+                self.detail_top = self.detail_top.saturating_sub(step);
+                None
+            }
+            Press(Key::PageDown) if self.details => {
+                self.detail_top = (self.detail_top + step).min(wire::MAX_INPUT_TEXT);
+                None
+            }
+            Press(Key::PageUp) => {
+                self.details = false;
+                self.mode = Mode::Proposal;
+                let review = self.review.get_or_insert_with(|| Review {
+                    rows: frame.rows.clone(),
+                    cursor: frame.history_cursor.clone(),
+                    offset: frame.rows.len() - live_end(&frame.rows, step),
+                });
+                let max = review.rows.len().saturating_sub(step);
+                if review.offset >= max && !review.cursor.is_empty() && review.rows.len() < 1024 {
+                    return Some(Request::History {
+                        cursor: review.cursor.clone(),
+                    });
+                }
+                review.offset = (review.offset + step).min(max);
+                None
+            }
+            Press(Key::PageDown) => {
+                if let Some(review) = &mut self.review {
+                    review.offset = review.offset.saturating_sub(step);
+                    if review.offset == 0 {
+                        self.review = None;
+                    }
+                }
+                None
+            }
+            _ if self.review.is_some() => None,
+            Press(Key::Tab) => {
+                self.details = !self.details;
+                self.detail_top = 0;
+                self.mode = Mode::Proposal;
+                self.selected = selected.map(|i| state.proposals[i].id);
+                None
+            }
+            Press(k @ (Key::Up | Key::Down)) => {
+                self.detail_top = 0;
+                let i = selected?;
+                let count = state.proposals.len();
+                let next = if matches!(k, Key::Up) {
+                    i + count - 1
+                } else {
+                    i + 1
+                };
+                self.selected = Some(state.proposals[next % count].id);
+                None
+            }
+            Control('d') if self.details && state.role == Role::Edit => {
+                let id = self.selected?;
+                if state.proposals.iter().any(|p| p.id == id) {
+                    return Some(Request::Resolve { id });
+                }
+                None
+            }
+            _ if state.role == Role::View => None,
+            Control('y') if self.draft.is_empty() => {
+                self.draft = state.proposals.get(selected?)?.text.clone();
+                self.details = false;
+                self.mode = Mode::Proposal;
+                self.notice = "已复制到草稿，尚未发送".into();
+                None
+            }
+            Control('e') if editable => {
+                self.details = false;
+                self.mode = match self.mode {
+                    Mode::Proposal => Mode::Text,
+                    Mode::Text => Mode::Submit,
+                    _ => Mode::Proposal,
+                };
+                None
+            }
+            Control('r') if editable => {
+                self.details = false;
+                self.mode = Mode::Key;
+                None
+            }
+            Press(Key::Backspace) => {
+                if let Some((i, _)) = self.draft.grapheme_indices(true).next_back() {
+                    self.draft.truncate(i);
+                }
+                None
+            }
+            Control('u') => {
+                self.draft.clear();
+                self.mode = Mode::Proposal;
+                None
+            }
+            Event::Text(t)
+                if self.draft.len() + t.len() <= wire::MAX_INPUT_TEXT
+                    && t.chars()
+                        .all(|c| matches!(c, '\n' | '\t') || !wire::unsafe_character(c)) =>
+            {
+                self.draft.push_str(&t);
+                self.details = false;
+                None
+            }
+            Press(Key::Enter) if !self.draft.trim().is_empty() && self.mode == Mode::Proposal => {
+                return Some(Request::Propose {
+                    text: self.draft.clone(),
+                    turn: state.turn,
+                });
+            }
+            Press(Key::Enter)
+                if editable
+                    && !self.draft.is_empty()
+                    && matches!(self.mode, Mode::Text | Mode::Submit) =>
+            {
+                let input = Input::Text {
+                    text: self.draft.clone(),
+                    submit: self.mode == Mode::Submit,
+                };
+                if !input.valid() {
+                    self.notice = "仅支持单行输入，换行或制表符可用于提议".into();
+                    return None;
+                }
+                Some(input)
+            }
+            Event::Text(_) | Event::Invalid => {
+                if self.mode != Mode::Proposal {
+                    self.mode = Mode::Check;
+                }
+                self.notice = "已忽略不支持的按键或过长的粘贴".into();
+                None
+            }
+            _ => None,
+        };
+        input.map(|input| Request::Write {
+            input,
+            turn: state.turn,
+            generation: frame.generation,
+            alternate: frame.alternate,
+        })
+    }
+}
+
+// Include the prompt in a mostly empty PTY even if the guest window is
+// shorter. If a full-screen editor has text below its cursor, follow it.
+fn live_end(rows: &[Vec<Run>], height: usize) -> usize {
+    let cursor = rows
+        .iter()
+        .position(|row| row.iter().any(|r| r.3 & 16 != 0));
+    let used = rows
+        .iter()
+        .rposition(|row| row.iter().any(|r| !r.0.trim().is_empty() || r.3 & 16 != 0));
+    let end = height.max(used.map_or(0, |i| i + 1)).min(rows.len());
+    cursor.map_or(end, |i| end.min(i + height))
+}
+
+pub(super) fn slice(text: &str, left: usize, width: usize) -> &str {
+    if text.is_ascii() {
+        return &text[left.min(text.len())..(left + width).min(text.len())];
+    }
+    let mut start = 0;
+    let mut x = 0;
+    for (i, g) in text.grapheme_indices(true) {
+        let end = x + g.width();
+        if end > left + width {
+            return &text[start..i];
+        }
+        if x < left {
+            start = i + g.len();
+        }
+        x = end;
+    }
+    &text[start..]
+}
+
+// Reconstruct only allowed SGR attributes. Run data and all peer-provided
+// strings have been checked for control characters in Client::exchange.
+fn paint(row: &[Run], mut left: usize, mut width: usize) -> String {
+    let mut line = String::new();
+    for Run(text, fg, bg, flags) in row {
+        let cells = text.width();
+        if left >= cells {
+            left -= cells;
+            continue;
+        }
+        let visible = slice(text, left, width);
+        line.push_str("\x1b[0");
+        for (mask, style) in [(1, 1), (2, 2), (4 | 16, 7), (8, 4), (32, 3)] {
+            if flags & mask != 0 {
+                let _ = write!(line, ";{style}");
+            }
+        }
+        for (tag, &c) in [(38, fg), (48, bg)] {
+            if c > 255 {
+                let _ = write!(
+                    line,
+                    ";{tag};2;{};{};{}",
+                    (c >> 16) & 255,
+                    (c >> 8) & 255,
+                    c & 255
+                );
+            } else if c >= 0 {
+                let _ = write!(line, ";{tag};5;{c}");
+            }
+        }
+        line.push('m');
+        line.push_str(visible);
+        if cells - left >= width {
+            break;
+        }
+        width -= cells - left;
+        left = 0;
+    }
+    line
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut x = 0;
+    for c in text.graphemes(true) {
+        let graph = if c == "\t" { "  " } else { c };
+        if c == "\n" || x + graph.width() > width {
+            rows.push(String::new());
+            x = 0;
+        }
+        if c != "\n" && graph.width() <= width {
+            x += graph.width();
+            rows.last_mut().unwrap().push_str(graph);
+        }
+    }
+    rows
+}
+
+impl View {
+    fn render(&mut self, state: &State, (cols, rows): (usize, usize)) -> Vec<String> {
+        let frame = state.frame.as_ref().unwrap();
+        let width = cols.saturating_sub(1);
+        let height = rows.saturating_sub(5);
+        let line = |style: &str, text: &str| format!("\x1b[{style}m{}", slice(text, 0, width));
+        if height == 0 || width < 12 {
+            return vec![line("1", "^Q 退出 · 请放大窗口")];
+        }
+        let mut lines = Vec::with_capacity(rows);
+        let status = if self.review.is_some() {
+            "回看"
+        } else if frame.clipped {
+            "实时·裁剪"
+        } else {
+            "实时"
+        };
+        let back = if self.screen == Screen::MirrorBoard {
+            "^G 返回镜像 · "
+        } else {
+            ""
+        };
+        lines.push(line(
+            "1;7",
+            &format!(
+                " 共享 · {back}{} · {} · #{}  {}  {}",
+                status,
+                state.role.label(),
+                state.turn,
+                state.title,
+                &state.id[..8]
+            ),
+        ));
+        let proposal = self.selection(state).map(|i| &state.proposals[i]);
+        let focus = match &state.focus {
+            Some(f) if f.mine => "专注输入 · ^T 释放  ".into(),
+            Some(f) => format!("{} 专注中  ", f.holder),
+            None if state.role == Role::Edit && frame.writable => "^T 专注  ".into(),
+            None => String::new(),
+        };
+        let members = format!(
+            "{focus}在线 {}  {}",
+            state.members.len(),
+            state.members.join("  ·  ")
+        );
+        lines.push(line("1;36", &members));
+        if self.details {
+            if let Some(p) = proposal {
+                let wrapped = wrap(&p.text, width);
+                self.detail_top = self.detail_top.min(wrapped.len().saturating_sub(height));
+                lines.extend(wrapped[self.detail_top..].iter().take(height).cloned());
+            }
+        } else {
+            let (all, end) = match &self.review {
+                Some(r) => (&r.rows, r.rows.len().saturating_sub(r.offset)),
+                None => (&frame.rows, live_end(&frame.rows, height)),
+            };
+            lines.extend(
+                all[end.saturating_sub(height)..end]
+                    .iter()
+                    .map(|r| paint(r, self.left, width)),
+            );
+        }
+        lines.resize(height + 2, String::new());
+        let summary = if let Some(p) = proposal {
+            format!(
+                "↑↓ 提案 {} · #{} {} @{}  {}",
+                state.proposals.len(),
+                p.id,
+                p.author,
+                p.turn,
+                p.text.replace(['\n', '\t'], " ")
+            )
+        } else {
+            "暂无提案 · 每位参与者独立起草".into()
+        };
+        if self.notice.is_empty() {
+            lines.push(line("1;33", &summary));
+        } else {
+            lines.push(line("1;33", &format!("{}  ·  {summary}", self.notice)));
+        }
+        if let Some(review) = &self.review {
+            lines.push(line(
+                "1;7",
+                &format!(" 回看 · 只读 · 向上 {} 行 ", review.offset),
+            ));
+            lines.push(line("36", "End 实时  PgUp/PgDn 翻页  ←→ 平移  ^Q 退出"));
+        } else {
+            let label = match self.mode {
+                Mode::Proposal if state.role == Role::View => "只读",
+                Mode::Proposal => "提议",
+                Mode::Text => "仅文字",
+                Mode::Submit => "文字+回车",
+                Mode::Key => "下一按键发送到终端 · 空格取消",
+                Mode::Check => "暂停 · ^E 切回提议",
+            };
+            let draft = self.draft.replace('\n', "↵").replace('\t', "→");
+            let left = draft
+                .width()
+                .saturating_sub(width.saturating_sub(label.width() + 6));
+            let preview = slice(&draft, left, width);
+            lines.push(line(
+                if self.mode == Mode::Proposal {
+                    "1"
+                } else {
+                    "1;7"
+                },
+                &format!(" {label} › {preview}▏"),
+            ));
+            let hint = if self.details {
+                match state.role {
+                    Role::Edit => "Tab 返回  ^Y 复制到草稿  ^D 移除提案  PgUp/PgDn 翻页  ^Q 退出",
+                    Role::Propose => "Tab 返回  ^Y 复制到草稿  PgUp/PgDn 翻页  ^Q 退出",
+                    Role::View => "Tab 返回  PgUp/PgDn 翻页  ^Q 退出",
+                }
+            } else if state.role == Role::View {
+                "^Q 退出  PgUp 回看  ←→ 平移  Tab 提案"
+            } else if state.role == Role::Edit && frame.writable && !taken(state) {
+                "^Q 退出  Enter 发送  ^E 切模式  ^R 单键  Tab 提案  PgUp 回看  ^U 清空"
+            } else {
+                "^Q 退出  Enter 发提议  Tab 提案  PgUp 回看  ^U 清空"
+            };
+            lines.push(line("36", hint));
+        }
+        lines
+    }
+
+    fn perform(&mut self, client: &mut Client, action: Request, step: usize) -> RemoteResult<()> {
+        let history = matches!(action, Request::History { .. });
+        let writing = matches!(action, Request::Write { .. });
+        let (clear, notice) = match action {
+            Request::Propose { .. } => (true, "提议已发布"),
+            Request::Write {
+                input: Input::Key { .. },
+                ..
+            } => (false, "按键已发送"),
+            Request::Write { .. } => (true, "已发送到终端"),
+            Request::Focus { acquire: true } => (false, "已专注 · 30 秒无输入自动释放"),
+            Request::Focus { acquire: false } => (false, "已释放专注"),
+            _ => (false, "提案已移除"),
+        };
+        self.mode = Mode::Proposal;
+        match client.exchange(action)? {
+            Response::History(mut page) if history => {
+                let review = self.review.as_mut().ok_or("unexpected history page")?;
+                review.cursor = page.cursor;
+                page.rows.append(&mut review.rows);
+                review.rows = page.rows;
+                review.offset = (review.offset + step).min(review.rows.len().saturating_sub(step));
+            }
+            Response::Ok if !history => {
+                if self.screen != Screen::Mirror {
+                    if clear {
+                        self.draft.clear();
+                    }
+                    self.selected = None;
+                    self.details = false;
+                    self.notice = notice.into();
+                }
+            }
+            Response::Error { message } => {
+                if writing {
+                    self.mode = Mode::Check;
+                }
+                self.notice = message;
+            }
+            _ => return Err("invalid session acknowledgment".into()),
+        }
+        Ok(())
+    }
+}
+
+fn taken(state: &State) -> bool {
+    state.focus.as_ref().is_some_and(|f| !f.mine)
+}
+
+pub(super) fn run(
+    mut client: Client,
+    mut state: State,
+    endpoint: Option<Arc<Endpoint>>,
+) -> RemoteResult<()> {
+    let mirror = endpoint.is_some();
+    if state.frame.is_none() {
+        return Err("missing initial shared frame".into());
+    }
+    let stopped = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal::SIGHUP,
+        signal::SIGINT,
+        signal::SIGTERM,
+        signal::SIGQUIT,
+        signal::SIGTSTP,
+    ] {
+        flag::register(signal, stopped.clone())?;
+    }
+    let tty = Tty::enter()?;
+    let mut view = View {
+        screen: if mirror {
+            Screen::Mirror
+        } else {
+            Screen::Board
+        },
+        ..View::default()
+    };
+    loop {
+        let uncertain = match connected(client, &mut state, &mut view, &tty, &stopped, mirror)? {
+            Exit::Closed => return Ok(()),
+            Exit::Disconnected { uncertain } => uncertain,
+        };
+        let Some(endpoint) = &endpoint else {
+            return Err("session disconnected".into());
+        };
+        let Some((new_client, fresh)) =
+            reconnect::recover(endpoint, &state, &tty, &stopped, uncertain)?
+        else {
+            return Ok(());
+        };
+        client = new_client;
+        state = fresh;
+        view.reconnected(uncertain);
+    }
+}
+
+enum Exit {
+    Closed,
+    Disconnected { uncertain: bool },
+}
+
+fn connected(
+    mut client: Client,
+    state: &mut State,
+    view: &mut View,
+    tty: &Tty,
+    stopped: &AtomicBool,
+    mirror: bool,
+) -> RemoteResult<Exit> {
+    let mut keyboard = Keyboard::default();
+    let mut last = Vec::new();
+    let mut last_size = (0, 0);
+    let mut redraw = true;
+    let local = matches!(client, Client::Local(_));
+    let interval = |screen: &Screen, active: Instant| {
+        Duration::from_millis(match screen {
+            Screen::Mirror if local && active.elapsed() < Duration::from_secs(2) => 25,
+            Screen::Mirror => 85,
+            _ => 220,
+        })
+    };
+    let mut active = Instant::now();
+    let mut poll_at = active + interval(&view.screen, active);
+    let mut pending = false;
+    let mut expected = None;
+    while !view.quit && !stopped.load(Ordering::Acquire) {
+        if Instant::now() >= poll_at {
+            let frame = state.frame.as_ref().unwrap();
+            let request = Request::Poll {
+                known: frame.revision.clone(),
+            };
+            let response = match client.exchange(request) {
+                Ok(response) => response,
+                Err(_) if mirror => return Ok(Exit::Disconnected { uncertain: false }),
+                Err(error) => return Err(error),
+            };
+            match response {
+                Response::Unchanged => (),
+                Response::Busy => {
+                    if view.mode != Mode::Proposal || (view.screen == Screen::Mirror && pending) {
+                        view.mode = Mode::Check;
+                    }
+                    if !view.paused {
+                        view.notice = WAITING.into();
+                    }
+                    redraw = true;
+                }
+                Response::State(mut update) => {
+                    if view.notice == WAITING {
+                        view.notice.clear();
+                        redraw = true;
+                    }
+                    if state.id != update.id
+                        || state.title != update.title
+                        || state.role != update.role
+                        || state.turn > update.turn
+                    {
+                        return Err("shared session changed".into());
+                    }
+                    redraw |= update.frame.is_some()
+                        || update.focus != state.focus
+                        || update.turn != state.turn
+                        || update.proposals != state.proposals
+                        || update.members != state.members;
+                    let next = update.frame.as_ref().unwrap_or(frame);
+                    if update.frame.is_some() || update.turn != state.turn {
+                        active = Instant::now();
+                    }
+                    if let Some(turn) = expected.take()
+                        && (turn != update.turn || frame.alternate != next.alternate)
+                        && pending
+                    {
+                        view.mode = Mode::Check;
+                        view.notice = "输入目标已变，后续按键未发送".into();
+                        keyboard.bytes.clear();
+                        pending = false;
+                        redraw = true;
+                    }
+                    if matches!(view.mode, Mode::Text | Mode::Submit | Mode::Key)
+                        && (state.turn != update.turn
+                            || state.focus != update.focus
+                            || frame.generation != next.generation
+                            || frame.alternate != next.alternate
+                            || !next.writable
+                            || update.role != Role::Edit)
+                    {
+                        view.mode = Mode::Check;
+                        view.notice = "目标或输入已变化，请核对后重新选择模式".into();
+                    }
+                    if let Some(id) = view.selected
+                        && !update.proposals.iter().any(|p| p.id == id)
+                    {
+                        view.selected = None;
+                        view.details = false;
+                    }
+                    if update.frame.is_none() {
+                        update.frame = state.frame.take();
+                    }
+                    *state = update;
+                }
+                Response::Error { message } => {
+                    if mirror {
+                        return Ok(Exit::Closed);
+                    }
+                    if view.mode != Mode::Proposal {
+                        view.mode = Mode::Check;
+                    }
+                    view.notice = message;
+                    redraw = true;
+                }
+                _ => return Err("unexpected session response".into()),
+            }
+            poll_at = Instant::now() + interval(&view.screen, active);
+        }
+        let size = tty.size();
+        if redraw || size != last_size {
+            let lines = if view.screen == Screen::Mirror {
+                view.mirror_lines(state, size)
+            } else {
+                view.render(state, size)
+            };
+            let mut output = String::new();
+            if size != last_size {
+                last.clear();
+                output.push_str("\x1b[2J");
+            }
+            for (i, line) in lines.iter().enumerate() {
+                if last.get(i) != Some(line) {
+                    let _ = write!(output, "\x1b[{};1H\x1b[2K{line}\x1b[0m", i + 1);
+                }
+            }
+            if !output.is_empty() {
+                let mut out = io::stdout().lock();
+                out.write_all(output.as_bytes())?;
+                out.flush()?;
+            }
+            last = lines;
+            last_size = size;
+            redraw = false;
+        }
+        let escape = keyboard.bytes == b"\x1b";
+        let timeout = if escape {
+            35
+        } else {
+            poll_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 50) as i32
+        };
+        // Drain the bounded read before accepting more input. A lone ESC
+        // still needs its short wait for a fragmented terminal key sequence.
+        if (!pending || escape)
+            && let Err(e) = tty.read(&mut keyboard.bytes, timeout)
+        {
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.into());
+        }
+        pending = false;
+        let mut single = if escape && keyboard.bytes == b"\x1b" {
+            keyboard.bytes.clear();
+            Some(Event::Key(Key::Escape))
+        } else {
+            None
+        };
+        let step = size.1.saturating_sub(5).max(1);
+        while let Some(event) = single.take().or_else(|| keyboard.next()) {
+            redraw = true;
+            if mirror {
+                match event {
+                    Event::Control('}' | 'q') => {
+                        view.quit = true;
+                        break;
+                    }
+                    Event::Control('g') if view.paused => {
+                        view.paused = false;
+                        view.notice.clear();
+                        // Require a separate read after explicit confirmation.
+                        keyboard = Keyboard::default();
+                        tty.discard_input()?;
+                        poll_at = Instant::now();
+                        break;
+                    }
+                    _ if view.paused => continue,
+                    Event::Control('g') => {
+                        view.toggle_mirror();
+                        poll_at = Instant::now();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let action = if matches!(event, Event::Control('t')) {
+                view.focus_request(state)
+            } else if view.screen == Screen::Mirror {
+                view.direct(state, event)
+            } else {
+                view.event(state, event, step)
+            };
+            if let Some(mut action) = action {
+                if view.screen == Screen::Mirror && matches!(action, Request::Write { .. }) {
+                    // One read containing text immediately followed by Enter
+                    // is a single PTY admission, including on a Codex prompt.
+                    if let Request::Write {
+                        input: Input::Text { submit, .. },
+                        ..
+                    } = &mut action
+                        && keyboard.bytes.first() == Some(&13)
+                    {
+                        keyboard.bytes.remove(0);
+                        *submit = true;
+                    }
+                    expected = Some(state.turn + 1);
+                }
+                if let Err(error) = view.perform(&mut client, action, step) {
+                    if mirror {
+                        return Ok(Exit::Disconnected { uncertain: true });
+                    }
+                    return Err(error);
+                }
+                pending = !keyboard.bytes.is_empty();
+                poll_at = Instant::now();
+                break;
+            }
+            if view.quit {
+                break;
+            }
+        }
+    }
+    Ok(Exit::Closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Proposal;
+    use super::*;
+
+    pub(super) fn state(role: Role) -> State {
+        let mut rows = vec![vec![]; 29];
+        rows[1] = vec![
+            Run("主机提示".into(), 13, -1, 1),
+            Run(" ".into(), -1, -1, 16),
+        ];
+        State {
+            id: "1".repeat(32),
+            title: "测试".into(),
+            focus: None,
+            role,
+            turn: 7,
+            members: vec!["alice".into()],
+            proposals: vec![Proposal {
+                id: 8,
+                turn: 6,
+                author: "alice".into(),
+                text: "方案".into(),
+            }],
+            frame: Some(wire::Frame {
+                rows,
+                cols: 80,
+                history: 0,
+                alternate: false,
+                generation: 1,
+                writable: role == Role::Edit,
+                revision: "0".repeat(16),
+                clipped: false,
+                history_cursor: "older".into(),
+                codex: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn focus_controls_are_local_and_another_writer_never_receives_my_return() {
+        let mut state = state(Role::Edit);
+        let mut view = View {
+            screen: Screen::Mirror,
+            draft: "保留这份草稿".into(),
+            ..View::default()
+        };
+        assert!(matches!(
+            view.focus_request(&state),
+            Some(Request::Focus { acquire: true })
+        ));
+        state.focus = Some(super::super::Focus {
+            holder: "alice".into(),
+            mine: false,
+        });
+        assert!(view.focus_request(&state).is_none());
+        assert!(view.direct(&state, Event::Key(Key::Enter)).is_none());
+        view.toggle_mirror();
+        assert!(view.event(&state, Event::Control('e'), 1).is_none());
+        assert!(matches!(view.event(&state, Event::Key(Key::Enter), 1),
+            Some(Request::Propose { text, .. }) if text == "保留这份草稿"));
+        state.focus.as_mut().unwrap().mine = true;
+        assert!(matches!(
+            view.focus_request(&state),
+            Some(Request::Focus { acquire: false })
+        ));
+    }
+
+    #[test]
+    fn mirror_writes_require_both_permissions_and_never_consume_the_board_draft() {
+        let mut view = View {
+            screen: Screen::MirrorBoard,
+            draft: "未提交的想法".into(),
+            ..View::default()
+        };
+        view.toggle_mirror();
+        for role in [Role::View, Role::Propose, Role::Edit] {
+            let mut session = state(role);
+            for writable in [false, true] {
+                session.frame.as_mut().unwrap().writable = writable;
+                let can_write = writable && role == Role::Edit;
+                assert_eq!(
+                    matches!(view.direct(&session, Event::Text("中文".into())),
+                        Some(Request::Write {
+                            input: Input::Text { text, submit: false },
+                            turn: 7, generation: 1, alternate: false
+                        }) if text == "中文"),
+                    can_write
+                );
+                assert_eq!(
+                    matches!(
+                        view.direct(&session, Event::Control('c')),
+                        Some(Request::Write {
+                            input: Input::Key { key: Key::CtrlC },
+                            ..
+                        })
+                    ),
+                    can_write
+                );
+            }
+        }
+        view.toggle_mirror();
+        assert!(view.screen == Screen::MirrorBoard && view.mode == Mode::Proposal);
+        assert_eq!(view.draft, "未提交的想法");
+        assert!(view.render(&state(Role::Edit), (80, 14))[0].contains("^G 返回镜像"));
+    }
+
+    #[test]
+    fn rejected_mirror_paste_also_blocks_the_following_enter_until_review() {
+        let session = state(Role::Edit);
+        for event in [
+            Event::Text("第一行\n第二行".into()),
+            Event::Text("a".repeat(wire::MAX_INPUT_TEXT + 1)),
+            Event::Invalid,
+        ] {
+            let mut view = View {
+                screen: Screen::Mirror,
+                ..View::default()
+            };
+            assert!(view.direct(&session, event).is_none());
+            assert!(view.direct(&session, Event::Key(Key::Enter)).is_none());
+            assert!(view.mode == Mode::Check);
+            view.toggle_mirror();
+            view.toggle_mirror();
+            assert!(view.direct(&session, Event::Key(Key::Up)).is_some());
+        }
+    }
+
+    #[test]
+    fn mirror_follows_the_cursor_in_a_small_viewport_without_scrolling_the_host() {
+        let mut session = state(Role::Edit);
+        let view = View {
+            screen: Screen::Mirror,
+            ..View::default()
+        };
+        let frame = session.frame.as_mut().unwrap();
+        frame.history = 1;
+        frame.rows[0] = vec![Run("history".into(), -1, -1, 0)];
+        frame.rows[1] = vec![
+            Run("abcdef".into(), -1, -1, 0),
+            Run("宽".into(), -1, -1, 16),
+        ];
+        let lines = view.mirror_lines(&session, (8, 3));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("abcdef") && lines[0].ends_with('宽'));
+        assert!(!lines.join("").contains("history"));
+        let frame = session.frame.as_mut().unwrap();
+        frame.alternate = true;
+        frame.history = 0;
+        frame.rows[0].clear();
+        frame.history_cursor.clear();
+        frame.rows.swap(1, 27);
+        assert!(frame.valid());
+        let lines = view.mirror_lines(&session, (4, 3));
+        assert!(lines[0].contains("ef") && lines[0].ends_with('宽'));
+        assert!(!lines[0].contains("abcd"));
+    }
+
+    #[test]
+    fn copying_or_resolving_never_types_and_views_are_read_only() {
+        for role in [Role::View, Role::Propose, Role::Edit] {
+            let state = state(role);
+            let mut view = View::default();
+            let mut act = |e| view.event(&state, e, 10);
+            assert!(act(Event::Key(Key::Tab)).is_none());
+            assert_eq!(
+                matches!(act(Event::Control('d')), Some(Request::Resolve { id: 8 })),
+                role == Role::Edit
+            );
+            assert!(act(Event::Control('y')).is_none());
+            let proposal = act(Event::Key(Key::Enter));
+            if role == Role::View {
+                assert!(proposal.is_none());
+            } else {
+                assert!(
+                    matches!(proposal, Some(Request::Propose { text, turn: 7 }) if text == "方案")
+                );
+            }
+            assert!(act(Event::Control('e')).is_none());
+            assert!(act(Event::Control('e')).is_none());
+            assert_eq!(
+                matches!(
+                    act(Event::Key(Key::Enter)),
+                    Some(Request::Write {
+                        input: Input::Text { submit: true, .. },
+                        turn: 7,
+                        generation: 1,
+                        alternate: false
+                    })
+                ),
+                role == Role::Edit
+            );
+        }
+    }
+
+    #[test]
+    fn history_freezes_the_screen_and_disarms_input() {
+        let mut state = state(Role::Edit);
+        let mut view = View::default();
+        assert!(view.render(&state, (45, 10)).join("").contains("主机提示"));
+        view.event(&state, Event::Control('r'), 5);
+        assert!(matches!(
+            view.event(&state, Event::Key(Key::PageUp), 5),
+            Some(Request::Write {
+                input: Input::Key { key: Key::PageUp },
+                ..
+            })
+        ));
+        assert!(
+            matches!(view.event(&state, Event::Key(Key::PageUp), 5), Some(Request::History { cursor }) if cursor == "older")
+        );
+        state.frame.as_mut().unwrap().rows[1].clear();
+        for event in [
+            Event::Control('e'),
+            Event::Text("draft".into()),
+            Event::Key(Key::Enter),
+        ] {
+            assert!(view.event(&state, event, 5).is_none());
+        }
+        assert!(view.render(&state, (45, 10)).join("").contains("主机提示"));
+        view.event(&state, Event::Key(Key::End), 5);
+        assert!(!view.render(&state, (45, 10)).join("").contains("主机提示"));
+    }
+
+    #[test]
+    fn fragmented_paste_never_submits_or_arms_a_key() {
+        let mut keyboard = Keyboard::default();
+        let data = "\x1b[200~网络\r\n\x05\x05\r\x1b[201~";
+        for byte in &data.as_bytes()[..data.len() - 1] {
+            keyboard.bytes.push(*byte);
+            assert!(keyboard.next().is_none());
+        }
+        keyboard.bytes.push(b'~');
+        let mut view = View::default();
+        assert!(
+            view.event(&state(Role::Edit), keyboard.next().unwrap(), 10)
+                .is_none()
+        );
+        assert!(view.draft.is_empty() && view.mode == Mode::Proposal);
+        assert!(keyboard.next().is_none());
+        keyboard.bytes.extend(b"\x1b[200~");
+        keyboard.bytes.extend(vec![b'x'; 8000]);
+        assert!(keyboard.next().is_none() && keyboard.bytes.len() < 32);
+        keyboard.bytes.extend(b"\x1b[201~");
+        assert!(matches!(keyboard.next(), Some(Event::Invalid)));
+    }
+
+    #[test]
+    fn clipping_keeps_graphemes_and_rebuilds_only_supported_styles() {
+        assert_eq!(slice("a中e\u{301}👩‍💻", 1, 3), "中e\u{301}");
+        assert_eq!(slice("a中e\u{301}👩‍💻", 0, 2), "a");
+        assert_eq!(wrap("宽字\nA", 2), ["宽", "字", "A"]);
+        let row = vec![Run("abc".into(), 0x1123456, 42, 17)];
+        assert_eq!(paint(&row, 1, 1), "\x1b[0;1;7;38;2;18;52;86;48;5;42mb");
+    }
+}

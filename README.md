@@ -576,6 +576,22 @@ lines, window titles, and arbitrary environment variables. Review
 [support bundles](docs/support-bundles.md) before attaching a
 report to a public issue.
 
+## Share one terminal tab with people and agents
+
+On Linux, right-click a live tab in Anvil, Forge, Ember, Frost or Aether
+and choose **Share / Manage Session…**. After sharing, enter `ember` to open
+that session in Ember or `all` for the other four applications. For an existing window, choose
+**Mirror Shared Session** on another tab or run `jwm-remote terminal session mirror`.
+Editable mirrors send keys to the same running process. Ctrl+G toggles the
+proposal board and Ctrl+Q detaches. Ctrl+T reserves shared input until release,
+disconnect or 30 seconds without typing. Other guests can keep proposing.
+Mirrors try to rejoin the original session for 15 seconds after a connection loss.
+Check the recovered screen and press Ctrl+G to resume. Use the updated phone broker or start a
+standalone broker with `jwm-remote terminal session serve`. The `join` command
+opens the board and `agent` streams JSON in both directions. Each relay
+guest gets a separate, revocable invitation.
+See [五终端共享会话](docs/terminal-session.zh-CN.md) for a walkthrough.
+
 ## Control terminal tabs from a phone
 
 A single mobile page can list live Anvil, Forge, Ember, Frost and Aether

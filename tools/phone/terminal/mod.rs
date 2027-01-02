@@ -4,6 +4,7 @@ mod access;
 mod broker;
 mod gateway;
 mod opening;
+mod session;
 
 use super::{Incoming, PhoneArgs, device, shared, transport};
 use crate::RelayArgs;
@@ -38,6 +39,11 @@ const APPS: [App; 5] = [App::Anvil, App::Forge, App::Ember, App::Frost, App::Aet
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Action {
+    /// Share a single live pane with other terminals and agents.
+    Session {
+        #[command(subcommand)]
+        action: Option<session::Action>,
+    },
     /// Serve one HTTPS page for local apps and/or invited machines.
     Serve(Serve),
     /// Pair and manage always-on terminals on the existing JWM phone route.
@@ -284,6 +290,7 @@ impl ShareConflict {
 
 pub(crate) fn run(action: Action) -> RemoteResult<()> {
     match action {
+        Action::Session { action } => session::run(action),
         Action::Serve(args) => {
             let gui = args.gui;
             let result = serve(args);

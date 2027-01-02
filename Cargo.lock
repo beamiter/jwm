@@ -2863,6 +2863,7 @@ dependencies = [
  "udev",
  "unicode-properties",
  "unicode-segmentation",
+ "unicode-width",
  "url",
  "wayland-client",
  "wayland-protocols",

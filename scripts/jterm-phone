@@ -29,6 +29,9 @@ if (( $# )); then
         --help|-h)
             printf '%s\n' '五终端手机远控' \
                 '  jterm-phone           打开中文向导' \
+                '  jterm-phone session   共享单个窗格、加入会话或邀请协作者' \
+                '  jterm-phone session open frost --to ember   从 Frost 打开 Ember 镜像，--to all 打开其余四端' \
+                '  jterm-phone session mirror [来源应用或会话 ID]   镜像直连，Ctrl+T 专注，Ctrl+G 提案，Ctrl+Q 退出' \
                 '  jterm-phone manage    选择权限、扫码配对、暂停或撤销' \
                 '  jterm-phone status    查看连接状态和固定地址' \
                 '  jterm-phone check     出门前检查公网书签能否打开' \
@@ -96,6 +99,7 @@ cat >&2 <<'END'
   6  五终端手机远控 · 使用已有 JWM 公网入口配对、暂停或撤销
   7  查看五终端的固定网址和连接状态
   8  出门前自检 · 通过公网中继打开五终端入口页
+  9  共享会话 · 选择窗格，与其他终端和 agent 协作
   0  退出
 END
 choice=0
@@ -163,7 +167,8 @@ case "$choice" in
     6) args=(access manage) ;;
     7) args=(access status --zh) ;;
     8) args=(access check --zh) ;;
+    9) args=(session) ;;
     0) exit 0 ;;
-    *) echo "请选择 0 到 8。" >&2; exit 2 ;;
+    *) echo "请选择 0 到 9。" >&2; exit 2 ;;
 esac
 exec "$remote" terminal "${args[@]}"

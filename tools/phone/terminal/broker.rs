@@ -13,8 +13,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread;
@@ -26,6 +26,9 @@ const PEER_TIMEOUT: Duration = Duration::from_millis(4500);
 const MAX_PROCESSES: usize = 32;
 
 struct Call {
+    // Shared inputs are conditional even if another publisher (for example
+    // a paired phone) has a write already queued on this owner.
+    turn: Option<(Arc<AtomicU64>, u64)>,
     command: Request,
     expires: Instant,
     reply: mpsc::SyncSender<Reply>,
@@ -60,6 +63,7 @@ struct State {
 }
 
 struct Owner {
+    turns: BTreeMap<String, Weak<AtomicU64>>,
     workspace: Workspace,
     channel: mpsc::SyncSender<Call>,
 }
@@ -152,6 +156,31 @@ impl Lease<'_> {
             reason
         } else if Instant::now() >= call.expires {
             Reply::Busy
+        } else if let Request::Write { pane, .. } = &call.command {
+            let tracked = self.directory.state.lock().unwrap().owners[&self.id]
+                .turns
+                .get(pane)
+                .and_then(Weak::upgrade);
+            if call.turn.as_ref().is_some_and(|(room, expected)| {
+                tracked.as_ref().is_none_or(|current| {
+                    !Arc::ptr_eq(current, room) || current.load(Ordering::Acquire) != *expected
+                })
+            }) {
+                Reply::Gone
+            } else {
+                // This worker is the single point at which writes from
+                // the phone and all shared-session clients are ordered.
+                let reply = exchange(&call.command, call.expires)?;
+                if let Some(turn) = tracked
+                    && !matches!(
+                        reply,
+                        Reply::Gone | Reply::Busy | Reply::ReadOnly | Reply::Invalid
+                    )
+                {
+                    turn.fetch_add(1, Ordering::Release);
+                }
+                reply
+            }
         } else {
             exchange(&call.command, call.expires)?
         };
@@ -383,7 +412,28 @@ impl Directory {
         }
     }
 
+    pub(super) fn track_input(&self, pane: &str, owner: u64) -> Option<Arc<AtomicU64>> {
+        let mut state = self.state.lock().unwrap();
+        if state.lookup(pane)?.0 != owner {
+            return None;
+        }
+        let turns = &mut state.owners.get_mut(&owner)?.turns;
+        turns.retain(|_, counter| counter.strong_count() > 0);
+        let turn = Arc::new(AtomicU64::new(0));
+        turns.insert(pane.to_owned(), Arc::downgrade(&turn));
+        Some(turn)
+    }
+
     pub fn bound(&self, command: Request, expected: Option<u64>) -> Reply {
+        self.bound_in_turn(command, expected, None)
+    }
+
+    pub(super) fn bound_in_turn(
+        &self,
+        command: Request,
+        expected: Option<u64>,
+        turn: Option<(Arc<AtomicU64>, u64)>,
+    ) -> Reply {
         if !command.valid() {
             return Reply::Invalid;
         }
@@ -415,6 +465,7 @@ impl Directory {
         let timeout = self.timeout();
         let (reply, result) = mpsc::sync_channel(1);
         let call = Call {
+            turn,
             command,
             expires: Instant::now() + timeout,
             reply,
@@ -479,6 +530,7 @@ impl Directory {
         state.owners.insert(
             id,
             Owner {
+                turns: BTreeMap::new(),
                 workspace: entries.into(),
                 channel,
             },
@@ -700,6 +752,8 @@ impl Listener {
 /// Keep guards on the main thread, so stopping the command removes all
 /// listening names even if a worker is still finishing a bounded read.
 pub(super) struct Local {
+    // Drop the sibling socket before releasing the owning app's file lock.
+    _sessions: Option<super::session::Server>,
     _listeners: Vec<Listener>,
     pub directory: Arc<Directory>,
 }
@@ -712,6 +766,12 @@ impl Local {
             .map(Listener::bind)
             .collect::<RemoteResult<Vec<_>>>()?;
         let directory = Directory::new(control, false);
+        let sessions = listeners
+            .first()
+            .map(|listener| {
+                super::session::Server::start(listener.app, directory.clone(), stop.clone())
+            })
+            .transpose()?;
         if !listeners.is_empty() {
             let sockets = listeners
                 .iter()
@@ -753,6 +813,7 @@ impl Local {
         }
         Ok(Self {
             _listeners: listeners,
+            _sessions: sessions,
             directory,
         })
     }
@@ -1483,6 +1544,57 @@ b","submit":true})
     }
 
     #[test]
+    fn a_phone_write_or_reshare_invalidates_queued_participant_input() {
+        let dir = Directory::new(true, false);
+        let (send, _receive) = mpsc::sync_channel(1);
+        let lease = dir.register(send, vec![pane(true)]);
+        let id = pane(true).id;
+        let counter = dir.track_input(&id, lease.id).unwrap();
+        let dispatch = |turn, expected: Option<Reply>| {
+            let (reply, result) = mpsc::sync_channel(1);
+            let call = Call {
+                command: Request::Write {
+                    pane: id.clone(),
+                    generation: 7,
+                    input: wire::Input::Key {
+                        key: wire::Key::Enter,
+                    },
+                },
+                turn,
+                expires: Instant::now() + LOCAL_TIMEOUT,
+                reply,
+            };
+            lease
+                .dispatch(call, &AtomicBool::new(false), |_, _| {
+                    Ok(expected.expect("stale input must not reach the pane"))
+                })
+                .unwrap();
+            result.recv().unwrap()
+        };
+        assert!(matches!(
+            dispatch(None, Some(Reply::Accepted)),
+            Reply::Accepted
+        ));
+        assert!(matches!(
+            dispatch(Some((counter.clone(), 0)), None),
+            Reply::Gone
+        ));
+        let current = Some((counter.clone(), 1));
+        assert!(matches!(
+            dispatch(current.clone(), Some(Reply::Busy)),
+            Reply::Busy
+        ));
+        assert!(matches!(
+            dispatch(current, Some(Reply::Unconfirmed)),
+            Reply::Unconfirmed
+        ));
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        let next = dir.track_input(&id, lease.id).unwrap();
+        assert!(matches!(dispatch(Some((counter, 2)), None), Reply::Gone));
+        assert_eq!(next.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn queued_writes_recheck_the_current_catalog_and_shutdown_flag() {
         let dir = Directory::new(true, false);
         let (send, _receive) = mpsc::sync_channel(1);
@@ -1491,6 +1603,7 @@ b","submit":true})
         let dispatch = |expires| {
             let (reply, result) = mpsc::sync_channel(1);
             let call = Call {
+                turn: None,
                 command: Request::Write {
                     pane: pane(true).id,
                     generation: 7,

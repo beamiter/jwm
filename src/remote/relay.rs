@@ -369,6 +369,19 @@ struct Control {
     writer: SessionWriter<TcpStream>,
 }
 
+// Explicit authenticated rendezvous replies, before any peer handshake.
+// Distinguish these from I/O failures or a rejected credential.
+#[derive(Debug)]
+struct Unpaired(&'static str);
+
+impl fmt::Display for Unpaired {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Unpaired {}
+
 impl Control {
     fn register(stream: TcpStream, key: &[u8], request: &[u8]) -> RemoteResult<Self> {
         Self::register_with(stream, key, request, || {})
@@ -450,11 +463,11 @@ impl Control {
         }
         match body.as_slice() {
             status if status == expected => Ok(()),
-            OFFLINE => Err(
-                "relay has no waiting host for this ID; check the ID and start the host first"
-                    .into(),
-            ),
-            BUSY => Err("relay host is already in a session".into()),
+            OFFLINE => Err(Unpaired(
+                "relay has no waiting host for this ID; check the ID and start the host first",
+            )
+            .into()),
+            BUSY => Err(Unpaired("relay host is already in a session").into()),
             FULL => Err("relay host capacity reached".into()),
             DUPLICATE => Err(io::Error::new(
                 io::ErrorKind::AddrInUse,

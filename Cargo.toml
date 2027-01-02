@@ -116,7 +116,7 @@ remote-x11 = [
     "dep:rayon", "dep:x11rb", "x11rb/image", "dep:sha2", "dep:chacha20poly1305",
     "dep:argon2", "dep:snow", "dep:zeroize", "xbar_core/x11-connection",
     "nix/net", "dep:httparse", "dep:rustls", "dep:rcgen", "dep:ring", "dep:qrcode", "dep:subtle",
-    "dep:openh264", "dep:jwm_remote_pixels", "dep:flate2",
+    "dep:openh264", "dep:jwm_remote_pixels", "dep:flate2", "dep:unicode-width",
 ]
 # Optional private-network WebRTC data channel. HTTPS relay stays available.
 remote-direct = ["remote-x11", "dep:str0m"]
@@ -213,6 +213,7 @@ chrono-tz = "0.10.4"
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 unicode-segmentation = "1.12"
+unicode-width = { version = "0.2", optional = true }
 url = "2.5.9"
 log = "0.4.33"
 toml = "1.1.3"

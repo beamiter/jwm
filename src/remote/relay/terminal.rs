@@ -5,6 +5,7 @@ pub mod wire;
 use super::{Access, RelayTarget, RemoteResult, SETUP_TIMEOUT, TcpStreamDeadline, wait_for_retry};
 use crate::remote::client::{CONNECT_TIMEOUT, connect_with_timeout};
 use crate::remote::protocol::{MessageKind, SessionReader, SessionWriter, terminal_handshake};
+use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,7 @@ use wire::{MAX_REPLY, MAX_REQUEST, Reply, Request};
 use zeroize::Zeroizing;
 
 const PREFIX: &str = "term-";
+const SESSION_PREFIX: &str = "sess-";
 const IDLE: Duration = Duration::from_secs(10);
 const RESPONSE: Duration = Duration::from_secs(4);
 
@@ -46,10 +48,20 @@ pub struct Route {
 
 impl Route {
     pub fn new(target: &RelayTarget, relay: &[u8], key: &[u8]) -> RemoteResult<Self> {
+        Self::scoped(PREFIX, target, relay, key)
+    }
+
+    /// A shared tab never occupies a phone host's rendezvous slot. The
+    /// prefixed ID is also part of the end-to-end terminal handshake.
+    pub fn session(target: &RelayTarget, relay: &[u8], key: &[u8]) -> RemoteResult<Self> {
+        Self::scoped(SESSION_PREFIX, target, relay, key)
+    }
+
+    fn scoped(prefix: &str, target: &RelayTarget, relay: &[u8], key: &[u8]) -> RemoteResult<Self> {
         if relay.len() != 32 || key.len() != 32 || relay == key {
             return Err("use independent 32-byte relay and terminal keys".into());
         }
-        let target = format!("{PREFIX}{target}")
+        let target = format!("{prefix}{target}")
             .parse::<RelayTarget>()
             .map_err(|_| "use a terminal machine ID of at most 43 characters")?;
         Ok(Self {
@@ -67,20 +79,59 @@ impl Route {
         }
     }
 
-    /// The phone gateway joins each configured terminal host independently.
+    /// Two successive shared-tab CLI calls can span the host's 250 ms
+    /// re-registration gap. Wait only for explicit offline/busy responses,
+    /// never for the phone and never after the end-to-end handshake starts.
     pub fn connect(&self) -> RemoteResult<Link> {
-        let socket = connect_with_timeout(self.target.address(), CONNECT_TIMEOUT)?;
-        let stream = self.access().join(socket)?;
+        let mut delays = [150, 300, 450].into_iter();
+        let stream = loop {
+            let socket = connect_with_timeout(self.target.address(), CONNECT_TIMEOUT)?;
+            match self.access().join(socket) {
+                Err(error)
+                    if self.target.id().starts_with(SESSION_PREFIX)
+                        && error.is::<super::Unpaired>() =>
+                {
+                    let Some(delay) = delays.next() else {
+                        return Err(error);
+                    };
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                result => break result?,
+            }
+        };
         Link::start(stream, &self.key, self.target.id(), false)
     }
 
     /// A disconnected viewer relinquishes its slot. Never carry a request,
     /// an acknowledgement or a partially read frame into the next connection.
     pub fn serve(&self, stop: &AtomicBool, handle: impl Fn(Request) -> Reply) -> RemoteResult<()> {
+        self.serve_records(stop, || {
+            |request: Request| {
+                Ok(if request.valid() {
+                    handle(request)
+                } else {
+                    Reply::Invalid
+                })
+            }
+        })
+    }
+
+    /// Create a fresh typed handler for each authenticated connection. No
+    /// state (in particular, no write authorization) survives a reconnect.
+    /// The caller validates its own grammar before admitting each operation.
+    pub fn serve_records<Q: DeserializeOwned, R: Serialize, F>(
+        &self,
+        stop: &AtomicBool,
+        open: impl Fn() -> F,
+    ) -> RemoteResult<()>
+    where
+        F: FnMut(Q) -> RemoteResult<R>,
+    {
         let mut access = self.access();
         while let Some(stream) = access.next_host_stream(stop, |_| {})? {
             if let Ok(mut link) = Link::start(stream, &self.key, self.target.id(), true) {
                 eprintln!("jwm-remote: authenticated terminal gateway connected");
+                let mut handle = open();
                 while link.wait_for_request(stop) {
                     let Ok(request) = link.next_request() else {
                         break;
@@ -88,11 +139,7 @@ impl Route {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let reply = if request.valid() {
-                        handle(request)
-                    } else {
-                        Reply::Invalid
-                    };
+                    let Ok(reply) = handle(request) else { break };
                     if link.reply(&reply).is_err() {
                         break;
                     }
@@ -208,17 +255,25 @@ impl Link {
         false
     }
 
-    fn next_request(&mut self) -> RemoteResult<Request> {
+    fn next_request<Q: DeserializeOwned>(&mut self) -> RemoteResult<Q> {
         self.reader.get_mut().until = Instant::now() + RESPONSE;
         self.read(MessageKind::SourceRequest)
     }
 
-    fn reply(&mut self, reply: &Reply) -> RemoteResult<()> {
+    fn reply(&mut self, reply: &impl Serialize) -> RemoteResult<()> {
         self.writer.get_mut().until = Instant::now() + RESPONSE;
         self.send(MessageKind::Frame, reply, MAX_REPLY)
     }
 
     pub fn exchange(&mut self, request: &Request) -> RemoteResult<Reply> {
+        self.exchange_record(request)
+    }
+
+    /// One exchange with the same deadlines and record bounds as the phone.
+    pub fn exchange_record<R: DeserializeOwned>(
+        &mut self,
+        request: &impl Serialize,
+    ) -> RemoteResult<R> {
         let until = Instant::now() + RESPONSE;
         self.writer.get_mut().until = until;
         self.reader.get_mut().until = until;
@@ -233,6 +288,61 @@ mod tests {
     use std::{net::TcpListener, thread};
 
     #[test]
+    fn successive_cli_calls_wait_for_registration_and_get_fresh_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("desk@{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let route = Route::session(&target, &[1; 32], &[2; 32]).unwrap();
+        thread::scope(|scope| {
+            let relay = scope.spawn(|| super::super::server::serve(listener, &[1; 32], &stop));
+            let host = scope.spawn(|| {
+                route.serve_records(&stop, || {
+                    let mut count = 0;
+                    move |_: u32| {
+                        count += 1;
+                        Ok(count)
+                    }
+                })
+            });
+            let transact = || -> RemoteResult<(u32, u32)> {
+                let mut guest = route.connect()?;
+                Ok((guest.exchange_record(&1)?, guest.exchange_record(&2)?))
+            };
+            let first = transact();
+            let second = transact();
+            stop.store(true, Ordering::Release);
+            assert_eq!(first.unwrap(), (1, 2));
+            assert_eq!(second.unwrap(), (1, 2));
+            host.join().unwrap().unwrap();
+            relay.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn shared_session_records_use_the_terminal_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            let mut link = Link::start(stream, &[2; 32], "sess-desk", true).unwrap();
+            assert_eq!(link.next_request::<String>().unwrap(), "poll");
+            link.reply(&42).unwrap();
+            assert!(link.reply(&"x".repeat(MAX_REPLY)).is_err());
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        let mut guest = Link::start(stream, &[2; 32], "sess-desk", false).unwrap();
+        assert_eq!(guest.exchange_record::<u32>(&"poll").unwrap(), 42);
+        assert!(
+            guest
+                .exchange_record::<u32>(&"x".repeat(MAX_REQUEST))
+                .is_err()
+        );
+        host.join().unwrap();
+    }
+
+    #[test]
     fn terminal_keys_are_route_scoped_and_not_relay_keys() {
         let target = "desk@127.0.0.1:48221".parse().unwrap();
         assert!(Route::new(&target, &[1; 32], &[1; 32]).is_err());
@@ -240,7 +350,18 @@ mod tests {
             Route::new(&target, &[1; 32], &[2; 32]).unwrap().target.id(),
             "term-desk"
         );
-        for (id, matching) in [("term-desk", true), ("term-elsewhere", false)] {
+        assert_eq!(
+            Route::session(&target, &[1; 32], &[2; 32])
+                .unwrap()
+                .target
+                .id(),
+            "sess-desk"
+        );
+        for (id, matching) in [
+            ("term-desk", true),
+            ("term-elsewhere", false),
+            ("sess-desk", false),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let host = thread::spawn(move || {
