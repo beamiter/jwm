@@ -320,7 +320,9 @@ def exercise(h, lab):
     run('send', sid, 'new-output', '--turn', '2', '--submit')
     expected += b'new-output\r'
     phone.choose('studio', visitors['forge'], lambda f: 'new-output' in text(f))
-    frozen = phone.choose('studio', visitors['aether'])
+    # Wait until this particular viewer has observed the live revision.
+    # Otherwise an old frame could make the freeze assertion pass too early.
+    frozen = phone.choose('studio', visitors['aether'], lambda f: '新输出' in text(f))
     assert '回看 · 只读' in text(frozen) and 'new-output' not in text(frozen)
     phone.send({'kind': 'key', 'key': 'end'})
     wait(lambda: 'new-output' in text(phone.read()), 'return to live')

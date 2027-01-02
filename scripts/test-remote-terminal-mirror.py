@@ -207,6 +207,15 @@ def exercise(h, lab, source, targets, native=False):
         win = focus('studio' if native else 'lab', 'ember')
         if native:
             x('mousemove', '1500', '900')
+        x('key', 'ctrl+b')
+        if native:
+            screenshot(h, win, 'ember-review')
+        else:
+            choose(mirrors['ember'], '回看', '源端更新')
+        x('key', 'End')
+        if not native:
+            choose(mirrors['ember'], '直接输入')
+        time.sleep(.15)
         x('key', 'ctrl+f')
         x('type', 'studio')
         if native:
@@ -270,6 +279,13 @@ def exercise(h, lab, source, targets, native=False):
         wait(lambda: {(p['author'], p['text']) for p in snapshot()['proposals']} == ideas,
              'parallel proposals with independent authors')
         assert report.read_bytes() == expected
+        x('key', 'ctrl+p')
+        if native:
+            screenshot(h, win, 'ember-proposals')
+        else:
+            choose(mirrors['ember'], '提案列表', 'agent-idea', 'mirror-idea')
+        x('key', 'Escape')
+        time.sleep(.2)
         x('key', 'ctrl+g')
         if native:
             registered = sorted(p['app'] for p in run('list')['panes'])
@@ -342,6 +358,30 @@ def exercise(h, lab, source, targets, native=False):
         check_bytes(expected)
         choose(remote, 'resumed')
         print('ok  relay outage, draft preserved, focus released, blocked input discarded, fresh mirror')
+    if source in ('anvil', 'forge') and not native:
+        # Exercise scrolling on all five native emulators. Independent
+        # phone projections must show the same consecutive, ordered tail.
+        choose(original, '源端更新')
+        for i in range(48):
+            value = f'滚动第{i:03}行'
+            send(value, submit=True)
+            expected += value.encode() + b'\r'
+            # Wait for the source frontend to consume each synthetic
+            # input. A busy phone grant must never be treated as a receipt.
+            wait(lambda: phone.echoed(value), 'source row ' + value, interval=.025)
+        check_bytes(expected)
+        seen(value)
+        for i in range(48, 51):
+            value = f'滚动第{i:03}行'
+            send(value, submit=True)
+            expected += value.encode() + b'\r'
+            seen(value)
+        for pane in mirrors.values():
+            visible = text(choose(pane, '直接输入', value).frame)
+            tail = [visible.rfind(f'滚动第{n:03}行') for n in range(43, 51)]
+            assert tail[0] >= 0 and tail == sorted(set(tail)), (pane['app'], tail)
+        check_bytes(expected)
+        print('ok  consecutive scrolling rows and pinned header in every mirror')
     run('stop', sid)
     if native:
         # A mirror cannot itself be shared, nor can a phone approve an owner prompt.

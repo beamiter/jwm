@@ -43,6 +43,23 @@ pub(super) fn fit(text: &str, width: usize) -> String {
     }
 }
 
+/// Keep shortcut and action together. On narrow terminals omit a lower
+/// priority action instead of truncating it halfway through a key label.
+pub(super) fn hints(width: usize, actions: &[&str]) -> String {
+    let mut line = String::new();
+    let mut used = 0;
+    for action in actions.iter().filter(|s| !s.is_empty()) {
+        let gap = if line.is_empty() { " " } else { "  " };
+        let next = used + gap.len() + action.width();
+        if next <= width {
+            line.push_str(gap);
+            line.push_str(action);
+            used = next;
+        }
+    }
+    line
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tone {
     Body,
@@ -89,6 +106,19 @@ pub(super) fn badge(tone: Tone, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hints_fit_complete_actions_in_priority_order() {
+        let actions = ["Esc 返回", "Tab 切换英文大小写", "", "^Y 引用"];
+        assert_eq!(hints(17, &actions), " Esc 返回");
+        assert_eq!(hints(18, &actions), " Esc 返回  ^Y 引用");
+        assert!(hints(5, &actions).is_empty());
+        for width in 0..=80 {
+            let line = hints(width, &actions);
+            assert!(line.width() <= width);
+            assert!(!line.contains("Tab") || line.contains("Tab 切换英文大小写"));
+        }
+    }
+
     #[test]
     fn fit_preserves_whole_graphemes_and_cells() {
         for text in ["A开👩‍💻发", "a\u{301}🌲", "", "ABCDEFG"] {

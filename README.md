@@ -642,10 +642,19 @@ reserves shared input until release, disconnect or 30 seconds without typing.
 Mirrors try to rejoin for 15 seconds after a connection loss. Check the
 recovered screen and press Ctrl+G to resume.
 
-**Ctrl+F** searches a frozen copy of the output. Use ↑ and ↓ to select
-matching lines and PgUp to load older history, up to 1024 rows. Esc returns
-to the previous screen. Current terminal builds also support modified arrows
-such as Shift+Left, function keys and Alt+letter in editable mirrors.
+**Ctrl+B** freezes the local viewport while the source and other mirrors
+keep running. Use the arrows to scroll, PgUp to load older history and
+End or Esc to return to live output. **Ctrl+F** searches this view or the
+live grid, up to 1024 rows. Tab toggles ASCII case matching. Use ↑ and ↓
+to select a match and Ctrl+Y to quote the full line into an empty proposal
+draft. Check the draft before pressing Enter to publish it.
+
+**Ctrl+P** opens a list of proposals, newest first. Enter opens the selected
+proposal on the board. Ctrl+Y copies it into an empty draft. Neither action
+sends terminal input. Esc closes the list. When returning to direct input,
+wait for the live header before typing. Keys buffered during the transition
+are discarded. Editable mirrors support modified arrows such as Shift+Left,
+function keys and Alt+letter on current terminal builds.
 
 To keep the screen and proposals live while taking back shared input, run
 `jterm-phone session pause "$sid"` or select **p** in the management tab.

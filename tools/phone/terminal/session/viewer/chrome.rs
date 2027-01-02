@@ -122,10 +122,13 @@ impl View {
             ""
         };
         let mut title = format!("  镜像 · {}{crop}", state.title);
-        let full =
-            format!("  在线 {online}   ^G 提案 {proposals}{focus}   ^F 搜索   ^O 帮助   ^Q 退出 ");
+        let full = format!(
+            "  在线 {online}  ^G 提案 {proposals}{focus}  ^B 回看  ^P 列表  ^F 搜索  ^O 帮助  ^Q 退出 "
+        );
         let expanded = full.replace('^', "Ctrl+");
-        let short = format!("  {online}人  ^G 提案{proposals}  ^O 帮助  ^Q 退出 ");
+        let short =
+            format!("  {online}人  ^G 提案{proposals}  ^B 回看  ^P 列表  ^O 帮助  ^Q 退出 ");
+        let compact = format!(" {online}人 ^G提案{proposals} ^B回看 ^P列表 ^O帮助 ^Q退出 ");
         let tiny = format!(" {online}人 ^G提案 ^O帮助 ^Q退出 ");
         let free = width.saturating_sub(label.width() + 2);
         let tail = if free >= expanded.width() + 16 {
@@ -134,11 +137,12 @@ impl View {
             full
         } else if free >= short.width() + 12 {
             short
-        } else if free >= tiny.width() + 5 {
-            title = format!(" {}", state.title);
+        } else if free >= compact.width() + 8 {
+            compact
+        } else if free >= tiny.width() + 8 {
             tiny
         } else if width >= 24 {
-            title.clear();
+            title = " 镜像".into();
             format!(" {online}人 ^O? ^Q ")
         } else {
             title.clear();
@@ -279,7 +283,13 @@ impl View {
             ),
         );
         add(None, &members);
+        add(None, "Ctrl+B   全屏回看  ·  ↑↓ 逐行  ·  End 实时");
         add(None, "Ctrl+F   本地搜索  ·  PgUp 载入更早的历史");
+        add(None, "Tab      搜索时切换英文大小写匹配");
+        if state.role != Role::View {
+            add(None, "Ctrl+Y   搜索时引用选中行到空草稿");
+        }
+        add(None, "Ctrl+P   提案列表  ·  Enter 查看详情");
         if self.screen != Screen::Board {
             add(Some(Tone::Heading), "镜像");
             add(None, "Ctrl+G   切换镜像与提案板");
@@ -361,7 +371,11 @@ mod tests {
         session.members = vec!["小组 A".into(), "Ember".into()];
         let mut view = View::default();
         for w in 1..=144 {
-            assert_eq!(cells(&view.mirror_bar(&session, w)), w);
+            let header = view.mirror_bar(&session, w);
+            assert_eq!(cells(&header), w);
+            if w >= 32 {
+                assert!(header.contains("镜像") && header.contains("直接输入"));
+            }
             assert_eq!(cells(&view.board_bar(&session, w)), w);
             let lines = view.info_lines(&session, (w + 1, 10));
             assert_eq!(lines.len(), 10);

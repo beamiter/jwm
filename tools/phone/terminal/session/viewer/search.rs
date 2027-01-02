@@ -1,10 +1,10 @@
 //! A local, frozen search viewport. Only opaque history cursors leave the
 //! viewer. A live update never moves a result under the user's eyes.
+use super::review::MAX_ROWS;
 use super::*;
 use ui::{Tone, fit, style};
 
 const MAX_QUERY: usize = 256;
-const MAX_ROWS: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct Search {
@@ -15,15 +15,20 @@ pub(super) struct Search {
     hits: Vec<(usize, usize)>,
     selected: usize,
     message: String,
+    ignore_ascii_case: bool,
+    can_quote: bool,
 }
 
 impl Search {
-    pub(super) fn new(frame: &wire::Frame, review: Option<&Review>) -> Self {
+    pub(super) fn new(frame: &wire::Frame, review: Option<&Review>, role: Role) -> Self {
         let (rows, cursor) = match review {
             Some(review) => (&review.rows, &review.cursor),
             None => (&frame.rows, &frame.history_cursor),
         };
-        let mut search = Self::default();
+        let mut search = Self {
+            can_quote: role != Role::View,
+            ..Self::default()
+        };
         search.append(rows, cursor);
         search
     }
@@ -45,11 +50,44 @@ impl Search {
             return;
         }
         // One result per physical row, even across a colour or cursor boundary.
+        // ASCII folding preserves byte offsets into the original UTF-8.
+        let folded = self
+            .ignore_ascii_case
+            .then(|| self.query.to_ascii_lowercase());
+        let mut scratch = String::new();
         for (row, line) in self.rows.iter().enumerate().skip(start) {
-            if let Some(byte) = line.find(&self.query) {
+            let at = if let Some(query) = &folded {
+                scratch.clear();
+                scratch.push_str(line);
+                scratch.make_ascii_lowercase();
+                scratch.find(query)
+            } else {
+                line.find(&self.query)
+            };
+            if let Some(byte) = at {
                 self.hits.push((row, byte));
             }
         }
+    }
+
+    pub(super) fn quote(&mut self, draft: &mut String) -> bool {
+        if !self.can_quote {
+            self.message = "只读成员不能起草提案".into();
+        } else if !draft.is_empty() {
+            self.message = "草稿不为空，已保留原稿".into();
+        } else if let Some(&(i, _)) = self.hits.get(self.selected) {
+            let line = self.rows[i].trim_end();
+            if line.is_empty() || line.len() + 2 > wire::MAX_INPUT_TEXT {
+                self.message = "空行或超长行无法引用".into();
+            } else {
+                draft.push_str("> ");
+                draft.push_str(line);
+                return true;
+            }
+        } else {
+            self.message = "请先查找要引用的行".into();
+        }
+        false
     }
 
     pub(super) fn older(&mut self, page: wire::HistoryPage) {
@@ -85,6 +123,15 @@ impl Search {
                 return None;
             }
             Event::Control('u') => self.query.clear(),
+            Event::Key(Key::Tab) => self.ignore_ascii_case = !self.ignore_ascii_case,
+            Event::Key(key @ (Key::Home | Key::End)) => {
+                self.selected = if matches!(key, Key::Home) {
+                    self.hits.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                return None;
+            }
             Event::Key(Key::Backspace) => {
                 let (i, _) = self.query.grapheme_indices(true).next_back()?;
                 self.query.truncate(i);
@@ -130,6 +177,13 @@ impl Search {
         } else {
             format!("{}/{} 行", self.selected + 1, self.hits.len())
         };
+        let count = if self.ignore_ascii_case && width >= 52 {
+            format!("忽略大小写 · {count}")
+        } else if self.ignore_ascii_case {
+            format!("Aa·{count}")
+        } else {
+            count
+        };
         let room = width.saturating_sub(11 + count.width());
         let query = slice(&self.query, self.query.width().saturating_sub(room), room);
         let mut lines = vec![chrome::bar(
@@ -156,7 +210,11 @@ impl Search {
             // Highlight a whole matching row so combining sequences stay intact.
             let tone = if i == row && hit.is_some() {
                 Tone::Alert
-            } else if !self.query.is_empty() && text.contains(&self.query) {
+            } else if self
+                .hits
+                .binary_search_by_key(&i, |&(line, _)| line)
+                .is_ok()
+            {
                 Tone::Hint
             } else {
                 Tone::Body
@@ -165,20 +223,37 @@ impl Search {
         }
         if rows > 1 {
             lines.resize(rows - 1, String::new());
-            let footer = if !self.message.is_empty() {
-                self.message.as_str()
-            } else if !self.cursor.is_empty() && self.rows.len() < MAX_ROWS {
-                if width < 60 {
-                    " Esc 返回  ↑↓ 匹配  PgUp 更早"
-                } else {
-                    " Esc 返回  ↑↓ 匹配  PgUp 更早  ^U 清空  ·  仅在本地搜索"
-                }
-            } else if width < 48 {
-                " Esc 返回  ↑↓ 匹配  ^U 清空"
+            let footer = if self.message.is_empty() {
+                ui::hints(
+                    width,
+                    &[
+                        "Esc 返回",
+                        "↑↓ 匹配",
+                        if self.can_quote && hit.is_some() {
+                            "^Y 引用"
+                        } else {
+                            ""
+                        },
+                        if !self.cursor.is_empty() && self.rows.len() < MAX_ROWS {
+                            "PgUp 更早"
+                        } else {
+                            ""
+                        },
+                        if width < 52 {
+                            "Tab Aa"
+                        } else if self.ignore_ascii_case {
+                            "Tab 区分大小写"
+                        } else {
+                            "Tab 忽略大小写"
+                        },
+                        "^U 清空",
+                        "本地搜索",
+                    ],
+                )
             } else {
-                " Esc 返回  ↑↓ 匹配  ^U 清空  ·  仅在本地搜索"
+                fit(&self.message, width)
             };
-            lines.push(style(Tone::Bar, &fit(footer, width)));
+            lines.push(style(Tone::Bar, &footer));
         }
         lines
     }
@@ -197,7 +272,7 @@ mod tests {
             Run("度".into(), 3, -1, 16),
         ];
         frame.rows[17] = vec![Run("新进度".into(), -1, -1, 0)];
-        let mut s = Search::new(&frame, None);
+        let mut s = Search::new(&frame, None, Role::View);
         frame.rows.clear();
         assert!(s.key(Event::Text("进度".into())).is_none());
         assert_eq!(s.hits.len(), 2);
@@ -225,9 +300,40 @@ mod tests {
     }
 
     #[test]
+    fn search_quotes_the_original_text_only_into_an_empty_local_proposal() {
+        let mut frame = state(Role::Edit).frame.unwrap();
+        frame.rows[1] = vec![Run("部署 ERROR 甲".into(), 5, -1, 0)];
+        frame.rows[2] = vec![Run("日志 Error 乙 ".into(), 5, -1, 0)];
+        for role in [Role::View, Role::Propose, Role::Edit] {
+            let mut s = Search::new(&frame, None, role);
+            let mut draft = String::new();
+            s.key(Event::Text("error".into()));
+            assert!(!s.quote(&mut draft));
+            s.key(Event::Key(Key::Tab));
+            assert_eq!(s.hits.len(), 2);
+            s.key(Event::Key(Key::Home));
+            assert_eq!(s.selected, 1);
+            s.key(Event::Key(Key::End));
+            assert_eq!(s.selected, 0);
+            assert_eq!(s.quote(&mut draft), role != Role::View);
+            let expected = if role == Role::View {
+                ""
+            } else {
+                "> 日志 Error 乙"
+            };
+            assert_eq!(draft, expected);
+            s.key(Event::Key(Key::Up));
+            assert!(!s.quote(&mut draft));
+            assert_eq!(draft, expected);
+            s.key(Event::Key(Key::Tab));
+            assert!(s.hits.is_empty());
+        }
+    }
+
+    #[test]
     fn search_is_bounded_even_with_paste_and_long_history() {
         let frame = state(Role::Edit).frame.unwrap();
-        let mut s = Search::new(&frame, None);
+        let mut s = Search::new(&frame, None, Role::View);
         for event in [
             Event::Text("多\n行".into()),
             Event::Text("x".repeat(257)),

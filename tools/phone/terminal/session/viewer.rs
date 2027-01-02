@@ -4,10 +4,13 @@ mod chords;
 mod chrome;
 pub(super) mod menu;
 mod mirror;
+mod proposals;
 mod reconnect;
+mod review;
 mod search;
 use super::cli::Endpoint;
 use super::{Client, RemoteResult, Request, Response, Role, State, ui, wire};
+use review::Review;
 use signal_hook::{consts::signal, flag};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
@@ -210,12 +213,6 @@ enum Mode {
     Check,
 }
 
-struct Review {
-    rows: Vec<Vec<Run>>,
-    cursor: String,
-    offset: usize,
-}
-
 #[derive(Default, PartialEq, Eq)]
 enum Screen {
     #[default]
@@ -239,10 +236,74 @@ struct View {
     paused: bool,
     info: Option<usize>,
     search: Option<search::Search>,
+    panel: Option<proposals::Panel>,
     protected: bool,
 }
 
 impl View {
+    fn disarm(&mut self) {
+        if self.mode != Mode::Check {
+            self.mode = Mode::Proposal;
+            self.notice.clear();
+        }
+    }
+
+    fn overlay(&self) -> bool {
+        self.info.is_some() || self.search.is_some() || self.panel.is_some() || self.frozen()
+    }
+
+    // Local inspection can only return to an unarmed board. Publishing or
+    // sending text needs a separate input read after the transition.
+    fn show_board(&mut self, selected: Option<u64>, details: bool) {
+        if self.screen == Screen::Mirror {
+            self.toggle_mirror();
+        }
+        self.search = None;
+        self.panel = None;
+        self.review = None;
+        self.left = 0;
+        self.mode = Mode::Proposal;
+        self.selected = selected;
+        self.details = details;
+        self.detail_top = 0;
+        if !self.paused {
+            self.notice.clear();
+        }
+    }
+
+    fn panel_key(&mut self, state: &State, event: Event, size: (usize, usize)) {
+        let Some(panel) = &mut self.panel else { return };
+        match event {
+            Event::Control('q' | '}') => self.quit = true,
+            Event::Control('p' | 'c') | Event::Key(Key::Escape) => self.panel = None,
+            Event::Key(Key::Enter) | Event::Control('y') => {
+                let Some(id) = panel.selected(state) else {
+                    return;
+                };
+                let copy = matches!(event, Event::Control('y'));
+                if copy {
+                    if state.role == Role::View {
+                        panel.notice("只读成员不能起草提案");
+                        return;
+                    }
+                    if !self.draft.is_empty() {
+                        panel.notice("草稿不为空，已保留原稿");
+                        return;
+                    }
+                    let Some(p) = state.proposals.iter().find(|p| p.id == id) else {
+                        return;
+                    };
+                    self.draft.clone_from(&p.text);
+                }
+                self.show_board(Some(id), !copy);
+                if copy {
+                    self.notice = "已复制到草稿，尚未发送".into();
+                }
+            }
+            _ => panel.key(state, event, size),
+        }
+    }
+
     fn can_write(&self, state: &State) -> bool {
         !self.protected
             && state.role == Role::Edit
@@ -300,6 +361,8 @@ impl View {
                 self.mode = Mode::Proposal;
                 Some(mirror::key_input(e)?)
             }
+            Press(k) if self.review.is_some() => return self.review_key(frame, k, step),
+            _ if self.review.is_some() => None,
             Press(Key::End) => {
                 self.review = None;
                 self.left = 0;
@@ -322,32 +385,9 @@ impl View {
                 None
             }
             Press(Key::PageUp) => {
-                self.details = false;
                 self.mode = Mode::Proposal;
-                let review = self.review.get_or_insert_with(|| Review {
-                    rows: frame.rows.clone(),
-                    cursor: frame.history_cursor.clone(),
-                    offset: frame.rows.len() - live_end(&frame.rows, step),
-                });
-                let max = review.rows.len().saturating_sub(step);
-                if review.offset >= max && !review.cursor.is_empty() && review.rows.len() < 1024 {
-                    return Some(Request::History {
-                        cursor: review.cursor.clone(),
-                    });
-                }
-                review.offset = (review.offset + step).min(max);
-                None
+                return self.review_key(frame, Key::PageUp, step);
             }
-            Press(Key::PageDown) => {
-                if let Some(review) = &mut self.review {
-                    review.offset = review.offset.saturating_sub(step);
-                    if review.offset == 0 {
-                        self.review = None;
-                    }
-                }
-                None
-            }
-            _ if self.review.is_some() => None,
             Press(Key::Tab) => {
                 self.details = !self.details;
                 self.detail_top = 0;
@@ -617,13 +657,27 @@ impl View {
             lines.push(line(Tone::Hint, &format!("{}  ·  {summary}", self.notice)));
         }
         if let Some(review) = &self.review {
+            let change = if review.new_output {
+                "新输出 · "
+            } else {
+                ""
+            };
             lines.push(line(
                 Tone::Quiet,
-                &format!(" 回看 · 只读 · 向上 {} 行 ", review.offset),
+                &format!(" 回看 · 只读 · {change}向上 {} 行 ", review.offset),
             ));
-            lines.push(line(
+            lines.push(ui::style(
                 Tone::Heading,
-                "End 实时  PgUp/PgDn 翻页  ←→ 平移  ^Q 退出",
+                &ui::hints(
+                    width,
+                    &[
+                        "End 实时",
+                        "↑↓ 逐行",
+                        "PgUp/PgDn 翻页",
+                        "←→ 平移",
+                        "^B 全屏",
+                    ],
+                ),
             ));
         } else {
             let label = match self.mode {
@@ -668,7 +722,7 @@ impl View {
             } else if self.can_write(state) {
                 match self.mode {
                     Mode::Proposal => {
-                        "Enter 发布提案 · 不执行  Tab 详情  ^E 切模式  ^R 单键  PgUp 回看  ^U 清空"
+                        "Enter 发布提案 · 不执行  ^P 列表  Tab 详情  ^E 切模式  ^R 单键  PgUp 回看  ^U 清空"
                     }
                     Mode::Text => "Enter 发送文字 · 不回车  ^E 切模式  ^U 清空",
                     Mode::Submit => "Enter 发送并回车 · 可能执行命令  ^E 返回提案  ^U 清空",
@@ -676,7 +730,7 @@ impl View {
                     Mode::Check => "^E 返回提案  ^U 清空",
                 }
             } else {
-                "Enter 发布提案 · 不执行  Tab 详情  PgUp 回看  ^U 清空"
+                "Enter 发布提案 · 不执行  ^P 列表  Tab 详情  PgUp 回看  ^U 清空"
             };
             lines.push(line(Tone::Heading, hint));
         }
@@ -713,12 +767,11 @@ impl View {
         }
         self.mode = Mode::Proposal;
         match client.exchange(action)? {
-            Response::History(mut page) if history => {
-                let review = self.review.as_mut().ok_or("unexpected history page")?;
-                review.cursor = page.cursor;
-                page.rows.append(&mut review.rows);
-                review.rows = page.rows;
-                review.offset = (review.offset + step).min(review.rows.len().saturating_sub(step));
+            Response::History(page) if history => {
+                self.review
+                    .as_mut()
+                    .ok_or("unexpected history page")?
+                    .older(page, step);
             }
             Response::Ok if !history => {
                 if self.screen != Screen::Mirror {
@@ -812,8 +865,9 @@ fn connected(
     let mut last_grid: Option<mirror::Grid> = None;
     let mut redraw = true;
     let local = matches!(client, Client::Local(_));
+    let scrolling = mirror && mirror::supports_scroll();
     let interval = |view: &View, active: Instant| {
-        if view.search.is_some() || view.info.is_some() {
+        if view.overlay() {
             return Duration::from_millis(220);
         }
         Duration::from_millis(match view.screen {
@@ -845,6 +899,9 @@ fn connected(
                     tty.discard_input()?;
                     view.info = None;
                     view.search = None;
+                    view.panel = None;
+                    view.review = None;
+                    view.left = 0;
                     view.paused = true;
                     if view.notice == WAITING || view.notice.is_empty() {
                         view.notice = "画面已恢复 · ^G 继续 · 暂停期间输入已丢弃".into();
@@ -886,12 +943,26 @@ fn connected(
                     {
                         return Err("shared session changed".into());
                     }
-                    redraw |= view.search.is_none()
-                        && (update.frame.is_some()
-                            || update.focus != state.focus
-                            || update.turn != state.turn
-                            || update.proposals != state.proposals
-                            || update.members != state.members);
+                    let changed = update
+                        .frame
+                        .as_ref()
+                        .is_some_and(|f| f.revision != frame.revision);
+                    let first_output = changed
+                        && view
+                            .review
+                            .as_mut()
+                            .is_some_and(|r| !std::mem::replace(&mut r.new_output, true));
+                    if view.search.is_none() {
+                        if view.frozen() {
+                            redraw |= first_output;
+                        } else {
+                            redraw |= update.frame.is_some()
+                                || update.focus != state.focus
+                                || update.turn != state.turn
+                                || update.proposals != state.proposals
+                                || update.members != state.members;
+                        }
+                    }
                     let next = update.frame.as_ref().unwrap_or(frame);
                     if update.frame.is_some() || update.turn != state.turn {
                         active = Instant::now();
@@ -907,6 +978,14 @@ fn connected(
                         pending = false;
                         expected = None;
                         if next.writable {
+                            // Make the explicit resume prompt visible even
+                            // if a local overlay was active at the time.
+                            view.info = None;
+                            view.panel = None;
+                            view.search = None;
+                            view.review = None;
+                            view.left = 0;
+                            redraw = true;
                             view.paused = true;
                             view.mode = Mode::Proposal;
                             view.notice = "输入已恢复 · ^G 核对后继续".into();
@@ -960,8 +1039,7 @@ fn connected(
             // A resize or a different page always invalidates this cache.
             if size != last_size
                 || view.screen != Screen::Mirror
-                || view.search.is_some()
-                || view.info.is_some()
+                || view.overlay()
                 || (waiting.is_some() && blocked)
             {
                 last_grid = None;
@@ -969,6 +1047,10 @@ fn connected(
             let header_only = last_grid
                 .as_ref()
                 .is_some_and(|grid| grid.revision == state.frame.as_ref().unwrap().revision);
+            let can_shift = scrolling
+                && last_grid.is_some()
+                && !header_only
+                && !state.frame.as_ref().unwrap().alternate;
             let lines = if header_only {
                 vec![view.mirror_bar(state, size.0.saturating_sub(1))]
             } else if waiting.is_some() && blocked {
@@ -988,6 +1070,10 @@ fn connected(
                 search.lines(size)
             } else if view.info.is_some() {
                 view.info_lines(state, size)
+            } else if let Some(panel) = &mut view.panel {
+                panel.lines(state, size)
+            } else if let Some(review) = view.review.as_ref().filter(|r| r.full) {
+                review.lines(size, view.left, &view.notice)
             } else if view.screen == Screen::Mirror {
                 let previous = last_grid
                     .as_ref()
@@ -1004,8 +1090,17 @@ fn connected(
                 last.clear();
                 output.push_str("\x1b[2J");
             }
+            let shift = if can_shift {
+                mirror::upward_shift(&last, &lines)
+            } else {
+                0
+            };
+            if shift > 0 {
+                let _ = write!(output, "\x1b[2;1H\x1b[{shift}M");
+            }
             for (i, line) in lines.iter().enumerate() {
-                if last.get(i) != Some(line) {
+                let old = if i == 0 { 0 } else { i + shift };
+                if last.get(old) != Some(line) {
                     let _ = write!(output, "\x1b[{};1H\x1b[2K{line}\x1b[0m", i + 1);
                 }
             }
@@ -1048,7 +1143,10 @@ fn connected(
         } else {
             None
         };
-        let step = size.1.saturating_sub(5).max(1);
+        let step = size
+            .1
+            .saturating_sub(if view.frozen() { 2 } else { 5 })
+            .max(1);
         while let Some(event) = single.take().or_else(|| keyboard.next()) {
             redraw = true;
             if waiting.is_some() {
@@ -1059,9 +1157,13 @@ fn connected(
                 }
                 continue;
             }
-            if view.info.is_some() {
-                view.info_key(state, event, size.1);
-                if view.info.is_none() || view.quit {
+            if view.info.is_some() || view.panel.is_some() {
+                if view.info.is_some() {
+                    view.info_key(state, event, size.1);
+                } else {
+                    view.panel_key(state, event, size);
+                }
+                if (view.info.is_none() && view.panel.is_none()) || view.quit {
                     keyboard = Keyboard::default();
                     tty.discard_input()?;
                     poll_at = Instant::now();
@@ -1073,6 +1175,17 @@ fn connected(
                 match event {
                     Event::Control('q' | '}') => {
                         view.quit = true;
+                        break;
+                    }
+                    Event::Control('y') => {
+                        if !search.quote(&mut view.draft) {
+                            continue;
+                        }
+                        view.show_board(None, false);
+                        view.notice = "已引用到草稿，尚未发布".into();
+                        keyboard = Keyboard::default();
+                        tty.discard_input()?;
+                        poll_at = Instant::now();
                         break;
                     }
                     Event::Control('f' | 'c') | Event::Key(Key::Escape) => {
@@ -1102,22 +1215,52 @@ fn connected(
                 view.search = Some(search::Search::new(
                     state.frame.as_ref().unwrap(),
                     view.review.as_ref(),
+                    state.role,
                 ));
-                if view.mode != Mode::Check {
-                    view.mode = Mode::Proposal;
-                    view.notice.clear();
-                }
+                view.disarm();
                 poll_at = Instant::now();
                 continue;
             }
-            if matches!(event, Event::Control('o')) && !view.paused {
-                view.info = Some(0);
-                if view.mode != Mode::Check {
-                    view.mode = Mode::Proposal;
-                    view.notice.clear();
+            if view.frozen() {
+                let key = match event {
+                    Event::Control('q' | '}') => {
+                        view.quit = true;
+                        break;
+                    }
+                    Event::Control('b' | 'c') => Key::Escape,
+                    Event::Key(k) => k,
+                    _ => continue,
+                };
+                if let Some(action) = view.review_key(state.frame.as_ref().unwrap(), key, step) {
+                    if let Err(error) = view.perform(&mut client, action, step) {
+                        if mirror {
+                            return Ok(Exit::Disconnected { uncertain: false });
+                        }
+                        return Err(error);
+                    }
+                    pending = !keyboard.bytes.is_empty();
+                    poll_at = Instant::now();
+                    break;
+                }
+                if !view.frozen() {
+                    keyboard = Keyboard::default();
+                    tty.discard_input()?;
+                    poll_at = Instant::now();
+                    break;
+                }
+                continue;
+            }
+            if let Event::Control(key @ ('o' | 'b' | 'p')) = event
+                && !view.paused
+            {
+                view.disarm();
+                match key {
+                    'o' => view.info = Some(0),
+                    'p' => view.panel = Some(proposals::Panel::new(state, view.selected)),
+                    _ => view.freeze(state.frame.as_ref().unwrap()),
                 }
                 poll_at = Instant::now();
-                continue;
+                break;
             }
             if mirror || view.paused {
                 match event {
@@ -1140,6 +1283,12 @@ fn connected(
                     Event::Control('g') => {
                         view.toggle_mirror();
                         poll_at = Instant::now();
+                        if view.screen == Screen::Mirror {
+                            // A return to direct input requires a fresh read.
+                            keyboard = Keyboard::default();
+                            tty.discard_input()?;
+                            break;
+                        }
                         continue;
                     }
                     _ => {}
@@ -1524,6 +1673,12 @@ mod tests {
         ));
         assert!(
             matches!(view.event(&state, Event::Key(Key::PageUp), 5), Some(Request::History { cursor }) if cursor == "older")
+        );
+        view.review.as_mut().unwrap().new_output = true;
+        assert!(
+            view.render(&state, (40, 10))
+                .join("")
+                .contains("回看 · 只读 · 新输出")
         );
         state.frame.as_mut().unwrap().rows[1].clear();
         for event in [

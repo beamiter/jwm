@@ -147,7 +147,11 @@ pub(super) struct Update {
 }
 
 impl Update {
-    fn restore(mut self, state: &mut State) -> RemoteResult<(State, Mapping)> {
+    fn restore(
+        mut self,
+        state: &mut State,
+        spare_rows: &mut Vec<Vec<wire::Run>>,
+    ) -> RemoteResult<(State, Mapping)> {
         let old = state.frame.as_mut().ok_or("missing session frame")?;
         if self.id != state.id || self.base != old.revision || self.turn < state.turn {
             return Err("session update does not match the previous snapshot".into());
@@ -165,8 +169,12 @@ impl Update {
             {
                 return Err("invalid grid transition".into());
             }
+            // Fill the previous poll's empty buffer. Reserve only after
+            // bounding slots, including on the first update or after growth.
             let mut used = [false; wire::MAX_ROWS];
-            let mut fresh = std::mem::take(&mut frame.rows).into_iter();
+            let mut fresh =
+                std::mem::replace(&mut frame.rows, std::mem::take(spare_rows)).into_iter();
+            frame.rows.reserve(self.slots.len());
             for &slot in &self.slots {
                 let row = if slot == FRESH {
                     fresh.next().ok_or("missing session row")?
@@ -182,7 +190,17 @@ impl Update {
             if fresh.next().is_some() {
                 return Err("extra session rows".into());
             }
+            // Retain only the outer allocation. Drop every unused row now.
+            old.rows.clear();
+            *spare_rows = std::mem::take(&mut old.rows);
         }
+        // Both readers compare old and new metadata before repainting or
+        // emitting JSON. Once another change guarantees an update, move
+        // unchanged proposals instead of copying up to 32 KiB of text.
+        let changed = self.frame.is_some()
+            || self.turn != state.turn
+            || self.focus != state.focus
+            || self.members != state.members;
         let update = State {
             id: self.id,
             role: state.role,
@@ -190,10 +208,8 @@ impl Update {
             members: self.members,
             focus: self.focus,
             turn: self.turn,
-            // Frame changes already force a repaint. On metadata-only polls
-            // keep the previous proposals available for change detection.
             proposals: self.proposals.unwrap_or_else(|| {
-                if self.frame.is_some() {
+                if changed {
                     std::mem::take(&mut state.proposals)
                 } else {
                     state.proposals.clone()
@@ -231,6 +247,7 @@ impl Mapping {
 #[derive(Default)]
 pub(super) struct Poller {
     legacy: bool,
+    spare_rows: Vec<Vec<wire::Run>>,
     pub mapping: Option<Mapping>,
 }
 
@@ -253,7 +270,7 @@ impl Poller {
         self.mapping = None;
         match client.exchange(Request::Poll { known })? {
             Response::Update(update) if !self.legacy => {
-                let (next, mapping) = update.restore(state)?;
+                let (next, mapping) = update.restore(state, &mut self.spare_rows)?;
                 self.mapping = Some(mapping);
                 Ok(Response::State(next))
             }
@@ -353,7 +370,7 @@ mod tests {
         let Response::Update(update) = serde_json::from_slice(&data).unwrap() else {
             panic!()
         };
-        let (next, mapping) = update.restore(&mut state).unwrap();
+        let (next, mapping) = update.restore(&mut state, &mut Vec::new()).unwrap();
         frame.revision = "b".repeat(16);
         assert_eq!(
             serde_json::to_value(next.frame.unwrap()).unwrap(),
@@ -363,6 +380,60 @@ mod tests {
         assert_eq!(mapping.previous_row(&"a".repeat(16), 0), Some(1));
         assert_eq!(mapping.previous_row(&"a".repeat(16), 2), None);
         assert_eq!(mapping.previous_row(&"b".repeat(16), 0), None);
+    }
+
+    #[test]
+    fn scrolling_alternates_empty_buffers_and_preserves_every_row() {
+        let mut current = state();
+        let row = |i| vec![Run(format!("编译第{i}项"), 7, -1, 0)];
+        current.frame.as_mut().unwrap().rows = (0..96).map(row).collect();
+        let mut spare = Vec::new();
+        for n in 96..128 {
+            let frame = current.frame.as_ref().unwrap();
+            let old_buffer = frame.rows.as_ptr();
+            let next_buffer = spare.as_ptr();
+            let mut expected = frame.clone();
+            expected.rows.remove(0);
+            expected.rows.push(row(n));
+            let mut update = patch(&current, expected.clone());
+            assert_eq!(update.frame.as_ref().unwrap().rows.len(), 1);
+            update.frame.as_mut().unwrap().revision = format!("{n:016x}");
+            expected.revision = format!("{n:016x}");
+            let (next, _) = update.restore(&mut current, &mut spare).unwrap();
+            assert!(spare.is_empty());
+            assert_eq!(spare.as_ptr(), old_buffer);
+            let restored = next.frame.as_ref().unwrap();
+            if n > 96 {
+                assert_eq!(restored.rows.as_ptr(), next_buffer);
+            }
+            assert_eq!(
+                serde_json::to_value(restored).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            current = next;
+        }
+    }
+
+    #[test]
+    fn metadata_moves_drafts_only_when_the_reader_already_has_a_change() {
+        let mut current = state();
+        let mut update = patch(&current, current.frame.clone().unwrap());
+        update.frame = None;
+        update.slots.clear();
+        update.members.push("Forge".into());
+        let text = current.proposals[0].text.as_ptr();
+        let (next, _) = update.restore(&mut current, &mut Vec::new()).unwrap();
+        assert_eq!(next.proposals[0].text.as_ptr(), text);
+        assert!(next.frame.is_none());
+
+        // An identical metadata-only reply must not manufacture a change.
+        let mut current = state();
+        let mut update = patch(&current, current.frame.clone().unwrap());
+        update.frame = None;
+        update.slots.clear();
+        let (next, _) = update.restore(&mut current, &mut Vec::new()).unwrap();
+        assert!(next.proposals == current.proposals);
+        assert_eq!(next.proposals[0].text, "方案");
     }
 
     #[test]
@@ -394,13 +465,13 @@ mod tests {
         let next = update.frame.as_mut().unwrap();
         next.revision.clone_from(&update.base);
         assert!(next.rows.is_empty());
-        let (mut state, _) = update.restore(&mut state).unwrap();
+        let (mut state, _) = update.restore(&mut state, &mut Vec::new()).unwrap();
         assert!(state.frame.as_ref().unwrap().writable);
         let mut update = patch(&state, state.frame.clone().unwrap());
         update.frame = None;
         update.slots.clear();
         update.proposals = Some(vec![]);
-        let (next, _) = update.restore(&mut state).unwrap();
+        let (next, _) = update.restore(&mut state, &mut Vec::new()).unwrap();
         assert!(next.proposals.is_empty() && next.frame.is_none());
         assert_eq!(state.proposals.len(), 1);
     }
@@ -411,7 +482,7 @@ mod tests {
             let mut state = state();
             let mut update = patch(&state, state.frame.clone().unwrap());
             change(&mut update);
-            assert!(update.restore(&mut state).is_err());
+            assert!(update.restore(&mut state, &mut Vec::new()).is_err());
         };
         reject(|p| p.slots[2] = 1);
         reject(|p| p.slots[2] = 200);

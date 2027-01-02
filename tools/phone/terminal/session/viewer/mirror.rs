@@ -155,3 +155,65 @@ impl View {
         (grid, lines)
     }
 }
+
+/// Delete-lines at row two keeps the room header pinned. Only use it
+/// for terminals advertising support for the usual full-screen controls.
+pub(super) fn supports_scroll() -> bool {
+    std::env::var("TERM").is_ok_and(|term| {
+        matches!(
+            term.split('-').next(),
+            Some("xterm" | "screen" | "tmux" | "foot" | "rxvt" | "alacritty")
+        )
+    })
+}
+
+/// Use a matching painted row to propose an upward shift, then compare the
+/// actual cost of both plans. Repeated lines can yield an imperfect guess,
+/// so every other row (including cursor and colour changes) is still diffed.
+pub(super) fn upward_shift(before: &[String], after: &[String]) -> usize {
+    if after.len() < 4 || after.len() != before.len() {
+        return 0;
+    }
+    let source = &before[1..];
+    let body = &after[1..];
+    let Some(i) = body
+        .iter()
+        .enumerate()
+        .find_map(|(i, row)| (!row.is_empty() && *row != source[i]).then_some(i))
+    else {
+        return 0;
+    };
+    let Some(n) = source[i + 1..]
+        .iter()
+        .position(|row| row == &body[i])
+        .map(|n| n + 1)
+    else {
+        return 0;
+    };
+    // Cost of the fixed cursor-position, erase and SGR reset around each
+    // redrawn line. Keep the simpler plan on marginal savings.
+    let cost = |shift| {
+        body.iter()
+            .enumerate()
+            .filter(|(i, line)| source.get(i + shift) != Some(*line))
+            .map(|(_, line)| line.len() + 14)
+            .sum::<usize>()
+    };
+    if cost(n) + 32 < cost(0) { n } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shift_is_worthwhile_only_for_a_moving_body() {
+        let grid = |rows: &str| rows.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let before = grid("title A B C D E F G H");
+        assert_eq!(upward_shift(&before, &grid("head B C D E F G H I")), 1);
+        assert_eq!(upward_shift(&before, &grid("head C D X F G H I J")), 2);
+        assert_eq!(upward_shift(&before, &grid("head A B C D E F G I")), 0);
+        assert_eq!(upward_shift(&before, &grid("head C B C D E F G H")), 0);
+        assert_eq!(upward_shift(&before, &grid("head B C D E")), 0);
+        assert_eq!(upward_shift(&[], &[]), 0);
+    }
+}
