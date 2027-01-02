@@ -172,18 +172,22 @@ async function checkGestures(page, host, control) {
     close(tap.x, .62);
     close(tap.y, .58);
   }
-  // A fresh two-finger stroke after a pinch scrolls the program under
-  // the midpoint. The zoomed viewport must stay still. Pan is explicit.
+  // A fresh two-finger parallel stroke while zoomed pans the local viewport
+  // without needing sticky pan mode, showing the overview map transiently.
   assert.equal(await page.isVisible('#pan-view'), control);
   if (control) {
-    const [response] = await Promise.all([page.waitForResponse('**/input'),
-      gesture(pair(x + 22, y + 14, 80), pair(x + 22, y + 38, 80))]);
-    const wheel = response.request().postDataJSON();
-    assert.equal(wheel.type, 'scroll');
-    assert.equal(wheel.dy, -1);
-    close(wheel.x, .62);
-    close(wheel.y, .58);
-    assert.deepEqual(await box(), rect);
+    await touch('touchStart', pair(x + 22, y + 14, 80));
+    await touch('touchMove', pair(x + 22, y + 38, 80));
+    await page.clock.runFor(32);
+    await page.locator('#pan-map').waitFor();
+    const panned = await box();
+    close(panned.y, rect.y + 24);
+    await touch('touchEnd');
+    assert.equal(await page.isVisible('#pan-map'), false);
+    assert.equal(host.inputs.length, initial + 1);
+    // Pan back so the sticky-pan assertions below start from the same rect.
+    await gesture(pair(x + 22, y + 38, 80), pair(x + 22, y + 14, 80));
+    close((await box()).y, rect.y);
     assert.equal(await page.innerText('#pan-view'), '平移');
     await page.tap('#pan-view');
     assert.equal(await page.innerText('#pan-view'), '平移中');
@@ -196,7 +200,7 @@ async function checkGestures(page, host, control) {
     close((await box()).x, rect.x);
     await page.touchscreen.tap(cx, cy);
     assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'true');
-    assert.equal(host.inputs.length, initial + 2);
+    assert.equal(host.inputs.length, initial + 1);
     await page.tap('#pan-view');
     assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
     assert.equal(await page.isDisabled('#pad-drag'), false);
@@ -234,7 +238,7 @@ async function checkGestures(page, host, control) {
   await gesture(pair(cx, cy, 70), pair(cx + 90, cy + 32, 70));
   if (control) {
     await Promise.all([page.waitForResponse('**/input'), swipe()]);
-    assert.deepEqual(host.inputs.slice(initial).map(input => input.type), ['tap', 'scroll', 'scroll', 'scroll']);
+    assert.deepEqual(host.inputs.slice(initial).map(input => input.type), ['tap', 'scroll', 'scroll']);
     assert.equal(host.inputs.at(-1).dy, 1);
     close(host.inputs.at(-1).x, .5);
     // A second finger during a drag releases the desktop button exactly
@@ -248,7 +252,7 @@ async function checkGestures(page, host, control) {
     await Promise.all([seen('release'), touch('touchStart', pair(cx, cy, 60))]);
     await touch('touchCancel');
     await page.touchscreen.tap(stage.x + 10, cy); // letterbox
-    assert.deepEqual(host.inputs.slice(initial + 4).map(input => input.type), ['down', 'move', 'release']);
+    assert.deepEqual(host.inputs.slice(initial + 3).map(input => input.type), ['down', 'move', 'release']);
 
     // A connection loss revokes the fingers on the last good view.
     // Moving those contacts must do nothing on recovery.
@@ -266,7 +270,7 @@ async function checkGestures(page, host, control) {
     await touch('touchMove', pair(cx, cy, 180));
     await touch('touchEnd');
     assert.equal(await page.innerText('#magnification'), '200%');
-    assert.equal(host.inputs.length, initial + 7);
+    assert.equal(host.inputs.length, initial + 6);
     await page.tap('#zoom');
   } else {
     await swipe();
@@ -2238,9 +2242,13 @@ async function checkClipboard(browser) {
   await page.tap('#devices-tab');
   release();
   await page.tap('#transfer-tab');
-  assert.equal(await page.inputValue('#clipboard-text'), '');
+  assert.equal(await page.inputValue('#clipboard-text'), '未发送的草稿');
   assert.equal(await preview.inputValue(), '');
   assert.equal((await writes()).length, 4);
+  await page.tap('#close-info');
+  await page.tap('#details');
+  await page.tap('#transfer-tab');
+  assert.equal(await page.inputValue('#clipboard-text'), '');
   assert.equal(await page.evaluate(() => copyTest.reads), 0);
   assert.deepEqual(requests, Array(9).fill({ op: 'read' }));
   assert.deepEqual(errors, []);
@@ -2355,6 +2363,7 @@ async function checkSharedLink(browser) {
   assert.equal(await page.inputValue('#link-address'), bookmark);
   assert(await page.isVisible('#link-address'));
   await page.tap('#close-info');
+  host.resendOnReset = true;
   host.frame = 'image';
   await page.reload();
   await page.locator('body[data-state=connected]').waitFor();
@@ -2919,6 +2928,328 @@ async function checkNativeKeys(browser) {
   console.log('Phone browser passed JWM shortcuts, keyboard focus, native Chinese IME, paste, editing and repeat');
 }
 
+async function checkMobileUxUpgrades(browser) {
+  const page = await browser.newPage({
+    isMobile: true, hasTouch: true, locale: 'zh-CN', viewport: { width: 390, height: 844 }, serviceWorkers: 'block',
+  });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const start = Date.UTC(2026, 0, 1);
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 10000);
+  await page.addInitScript(() => {
+    const ux = window.uxTest = { vibrates: [], wakeRequests: 0, wakeReleases: 0, activeWake: 0 };
+    navigator.vibrate = pattern => { ux.vibrates.push(pattern); return true; };
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: {
+        async request(type) {
+          ux.wakeRequests++;
+          ux.activeWake++;
+          const listeners = [];
+          return {
+            type,
+            released: false,
+            addEventListener(name, fn) { if (name === 'release') listeners.push(fn); },
+            async release() {
+              if (this.released) return;
+              this.released = true;
+              ux.wakeReleases++;
+              ux.activeWake--;
+              for (const fn of listeners) fn();
+            },
+          };
+        },
+      },
+    });
+  });
+  const host = await mockDesktop(page, true);
+  host.services = { clipboard: true, files: true };
+  host.textLimit = 128;
+  host.unicode = true;
+  host.horizontalScroll = true;
+
+  const fileOps = [];
+  let holdAppend, nextUploadId = 1;
+  const uploaded = new Map();
+  await page.route('**/files', async route => {
+    const req = route.request().postDataJSON();
+    fileOps.push(req.op);
+    if (req.op === 'begin') {
+      const id = 'up-' + nextUploadId++;
+      uploaded.set(id, { name: req.name, chunks: [] });
+      return route.fulfill({ json: { id, chunk: 4096 } });
+    }
+    if (req.op === 'append') {
+      if (holdAppend) await holdAppend;
+      uploaded.get(req.id).chunks.push(req.data);
+      return route.fulfill({ status: 204 });
+    }
+    if (req.op === 'finish' || req.op === 'cancel') return route.fulfill({ status: 204 });
+    if (req.op === 'list') {
+      return route.fulfill({ json: { files: [{ name: 'note.txt', size: 11, version: 'v1' }] } });
+    }
+    if (req.op === 'download') {
+      return route.fulfill({ json: { size: 11, data: Buffer.from('hello world').toString('base64') } });
+    }
+    return route.fulfill({ status: 400 });
+  });
+
+  await page.goto(origin);
+  // 1. Viewport anti-overscroll and format-detection meta.
+  const meta = await page.evaluate(() => ({
+    tel: document.querySelector('meta[name="format-detection"]')?.content,
+    htmlOverscroll: getComputedStyle(document.documentElement).overscrollBehavior,
+    bodyOverscroll: getComputedStyle(document.body).overscrollBehavior,
+    bodyOverflow: getComputedStyle(document.body).overflow,
+  }));
+  assert.equal(meta.tel, 'telephone=no');
+  assert.equal(meta.htmlOverscroll, 'none');
+  assert.equal(meta.bodyOverscroll, 'none');
+  assert.equal(meta.bodyOverflow, 'hidden');
+
+  await page.fill('#pin', '01234567');
+  await page.tap('#connect');
+  await page.locator('body[data-state=connected] #screen').waitFor();
+
+  // 2. Wake Lock acquired on connect, released on hidden, re-acquired on visible.
+  assert.equal(await page.evaluate(() => uxTest.activeWake), 1);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(await page.evaluate(() => uxTest.activeWake), 0);
+  host.frame = 'image';
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.locator('body[data-state=connected]').waitFor();
+  assert.equal(await page.evaluate(() => uxTest.activeWake), 1);
+
+  // 3. Keyboard overlay clears bottom safe-area inset and tolerates tiny scale drift (1.01).
+  await page.tap('#keyboard');
+  await page.evaluate(() => {
+    const view = visualViewport;
+    Object.defineProperty(view, 'scale', { value: 1.01, configurable: true });
+    Object.defineProperty(view, 'height', { value: 360, configurable: true });
+    Object.defineProperty(view, 'offsetTop', { value: 0, configurable: true });
+    view.dispatchEvent(new Event('resize'));
+  });
+  assert.equal(await page.evaluate(() => document.body.hasAttribute('data-keyboard-overlay')), true);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.getElementById('remote')).paddingBottom), '0px');
+  await page.evaluate(() => {
+    const view = visualViewport;
+    delete view.scale; delete view.height; delete view.offsetTop;
+    view.dispatchEvent(new Event('resize'));
+  });
+  await page.tap('#keyboard');
+
+  // 4. Hold-ring progress feedback + right-click haptic + distinct touch-mark kinds.
+  const client = await page.context().newCDPSession(page);
+  const touch = (type, points = []) => client.send('Input.dispatchTouchEvent', {
+    type, touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+  });
+  const picture = await page.locator('#picture').boundingBox();
+  const cx = Math.round(picture.x + picture.width / 2), cy = Math.round(picture.y + picture.height / 2);
+  await touch('touchStart', [[cx, cy]]);
+  await page.clock.runFor(160);
+  assert.equal(await page.isVisible('#hold-ring'), true);
+  const rightDone = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'right');
+  await page.clock.runFor(420);
+  await rightDone;
+  assert.equal(await page.isVisible('#hold-ring'), false);
+  assert.equal(await page.getAttribute('#touch-mark', 'data-kind'), 'right');
+  assert((await page.evaluate(() => uxTest.vibrates.length)) >= 1);
+  await touch('touchEnd');
+
+  // 5. Trackpad velocity acceleration & 2-finger tap right-click.
+  await page.tap('#pointer-mode');
+  const pad = await page.locator('#pad-area').boundingBox();
+  const px = Math.round(pad.x + 60), py = Math.round(pad.y + pad.height / 2);
+  const vibBefore = await page.evaluate(() => uxTest.vibrates.length);
+  const twoRight = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'right');
+  await touch('touchStart', [[px, py], [px + 70, py]]);
+  await page.clock.runFor(40);
+  await touch('touchEnd');
+  await twoRight;
+  assert.equal(await page.evaluate(() => uxTest.vibrates.length), vibBefore + 1);
+  // Fast swipe (>0.75 px/ms after 16px zone) accelerates past 1:1.
+  await touch('touchStart', [[px, py]]);
+  const firstResp = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'move');
+  await touch('touchMove', [[px + 20, py]]);
+  const firstMove = (await firstResp).request().postDataJSON().x;
+  await page.clock.runFor(16);
+  const accelResp = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'move');
+  await touch('touchMove', [[px + 60, py]]); // 40px in 16ms = 2.5 px/ms
+  const accelMove = (await accelResp).request().postDataJSON().x;
+  await touch('touchEnd');
+  assert((accelMove - firstMove) * picture.width > 55, 'Fast trackpad swipe should accelerate beyond 1:1');
+  // Double-click button sets data-kind="double".
+  const dblResp = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().type === 'double');
+  await page.tap('[data-pointer="double"]');
+  await dblResp;
+  assert.equal(await page.getAttribute('#touch-mark', 'data-kind'), 'double');
+  await page.tap('#pointer-mode');
+
+  // 6. Bounded flick scroll inertia & immediate cancellation on next touch.
+  const deliverMove = async y => {
+    await page.evaluate(() => {
+      window.moved = new Promise(resolve => addEventListener('pointermove', () => resolve(true), { once: true }));
+    });
+    await touch('touchMove', [[cx, y]]);
+    await page.waitForFunction(() => window.moved);
+  };
+  const scrollBefore = host.inputs.length;
+  await touch('touchStart', [[cx, cy + 80]]);
+  await page.clock.runFor(50);
+  await deliverMove(cy + 50);
+  await page.clock.runFor(16);
+  await deliverMove(cy);
+  await page.clock.runFor(16);
+  await deliverMove(cy - 60);
+  await touch('touchEnd');
+  const afterLift = host.inputs.length;
+  await page.clock.runFor(120);
+  assert(host.inputs.length > afterLift, 'Fast scroll flick should emit bounded inertia ticks');
+  assert(host.inputs.slice(scrollBefore).every(a => a.type === 'scroll' && a.dy > 0));
+  // Touching down immediately cancels remaining inertia.
+  await touch('touchStart', [[cx, cy]]);
+  const stoppedAt = host.inputs.length;
+  await page.clock.runFor(300);
+  assert.equal(host.inputs.length, stoppedAt);
+  await touch('touchCancel');
+
+  // 7. Zoomed pinch-zoom must not be hijacked by tiny settling jitter or an anchored thumb.
+  await page.tap('#zoom');
+  assert.equal(await page.innerText('#magnification'), '250%');
+  // 7a. 2px parallel settling drift followed by a pinch-out still zooms cleanly.
+  await touch('touchStart', [[cx - 40, cy], [cx + 40, cy]]);
+  await touch('touchMove', [[cx - 38, cy], [cx + 42, cy]]);
+  await page.clock.runFor(32);
+  assert.equal(await page.isVisible('#pan-map'), false);
+  await touch('touchMove', [[cx - 65, cy], [cx + 65, cy]]);
+  await page.clock.runFor(32);
+  await touch('touchEnd');
+  assert.equal(await page.isVisible('#pan-map'), false);
+  assert(parseInt(await page.innerText('#magnification'), 10) > 250, 'Settling jitter before pinch must still zoom');
+  // 7b. One-thumb-anchored pinch (span=20, drift=10 -> span=36, drift=18) still zooms cleanly.
+  const beforeAnchor = parseInt(await page.innerText('#magnification'), 10);
+  await touch('touchStart', [[cx - 40, cy], [cx + 40, cy]]);
+  await touch('touchMove', [[cx - 40, cy], [cx + 60, cy]]);
+  await page.clock.runFor(32);
+  assert.equal(await page.isVisible('#pan-map'), false);
+  await touch('touchMove', [[cx - 40, cy], [cx + 76, cy]]);
+  await page.clock.runFor(32);
+  await touch('touchEnd');
+  assert.equal(await page.isVisible('#pan-map'), false);
+  assert(parseInt(await page.innerText('#magnification'), 10) > beforeAnchor, 'Anchored-thumb pinch while zoomed must still zoom');
+  await page.tap('#zoom');
+  assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+
+  // 8. Mobile Back-gesture (popstate) dismisses layers cleanly without leaving session.
+  await page.tap('#zoom');
+  await page.tap('#pan-view');
+  await page.tap('#more-keys');
+  await page.tap('#details');
+  const back = () => page.evaluate(() => window.dispatchEvent(new PopStateEvent('popstate', { state: null })));
+  await back();
+  assert.equal(await page.evaluate(() => document.getElementById('session-info').open), false);
+  await back();
+  assert.equal(await page.isVisible('#typing-edit'), false);
+  await back();
+  assert.equal(await page.getAttribute('#pan-view', 'aria-pressed'), 'false');
+  await back();
+  assert.equal(await page.getAttribute('#zoom', 'aria-pressed'), 'false');
+  assert.equal(await page.getAttribute('body', 'data-state'), 'connected');
+
+  // 8. Expanded App & F1-F12 shortcut banks + external keyboard chords + checkLayout.
+  await page.tap('#more-keys');
+  for (const [bank, keys] of [
+    ['app', ['Ctrl+X', 'Ctrl+Y', 'Ctrl+Shift+Z', 'Ctrl+W', 'Ctrl+T', 'Ctrl+Tab', 'Ctrl+Shift+Tab', 'Alt+Left', 'Alt+Right', 'Ctrl+P', 'Ctrl+K', 'Ctrl+D']],
+    ['fn', ['F1', 'F5', 'F12']],
+  ]) {
+    await page.tap(`#typing-edit [data-bank="${bank}"]`);
+    await checkLayout(page);
+    for (const k of keys) {
+      const resp = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().key === k);
+      await page.tap(`#bank-keys [data-key="${k}"]`);
+      await resp;
+    }
+  }
+  for (const [width, height] of [[280, 568], [320, 568], [568, 320], [844, 390]]) {
+    await page.setViewportSize({ width, height });
+    await checkLayout(page);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.tap('#more-keys');
+  await page.tap('#keyboard');
+  for (const [press, expected] of [
+    ['Alt+ArrowLeft', 'Alt+Left'], ['Alt+ArrowRight', 'Alt+Right'], ['F5', 'F5'],
+    ['Control+Shift+Z', 'Ctrl+Shift+Z'], ['Control+w', 'Ctrl+W'],
+  ]) {
+    const resp = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().key === expected);
+    await page.keyboard.press(press);
+    await resp;
+  }
+
+  // 9. Line editor 附回车 toggle sends text followed by Enter on 204 confirmation.
+  const lineStart = host.inputs.length;
+  await page.tap('#typing-tools #edit-line');
+  await checkLayout(page);
+  await page.tap('#line-enter');
+  assert.equal(await page.getAttribute('#line-enter', 'aria-pressed'), 'true');
+  await page.keyboard.insertText('ls -la');
+  const enterAck = page.waitForResponse(r => r.url().endsWith('/input') && r.request().postDataJSON().key === 'Enter');
+  await page.tap('#send-line');
+  await enterAck;
+  assert.deepEqual(host.inputs.slice(lineStart), [{ type: 'text', text: 'ls -la' }, { type: 'key', key: 'Enter' }]);
+  await page.tap('#keyboard');
+
+  // 10. Multi-file upload survives tab switches inside #session-info + fast download decode.
+  await page.tap('#details');
+  await page.tap('#transfer-tab');
+  assert.equal(await page.getAttribute('#upload-picker', 'multiple'), '');
+  let resumeAppend;
+  holdAppend = new Promise(resolve => { resumeAppend = resolve; });
+  await page.setInputFiles('#upload-picker', [
+    { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('alpha') },
+    { name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from('beta') },
+  ]);
+  await page.locator('#transfer-tab[data-busy]').waitFor();
+  await page.tap('#devices-tab');
+  assert.equal(await page.evaluate(() => document.getElementById('transfer-tab').hasAttribute('data-busy')), true);
+  resumeAppend();
+  holdAppend = null;
+  await page.tap('#transfer-tab');
+  await page.locator('#transfer-message').filter({ hasText: '已上传 2 个文件' }).waitFor();
+  assert.equal(uploaded.size, 2);
+  await page.tap('#list-files');
+  await page.locator('#outbox button').first().tap();
+  await page.locator('#save-file:not([hidden])').waitFor();
+  assert.match(await page.innerText('#save-file'), /note\.txt/);
+  await page.tap('#close-info');
+
+  // 11. Ambient connection quality HUD (good -> weak) and resilient recovery past 12 failed polls.
+  assert.equal(await page.getAttribute('body', 'data-quality'), 'good');
+  host.frame = 'offline';
+  for (let i = 0; i < 14; i++) await page.clock.fastForward(4100);
+  // Still recovering inside the 90s idle window instead of permanently ended!
+  assert.equal(await page.getAttribute('body', 'data-state'), 'retrying');
+  assert.equal(await page.isVisible('#retry'), true);
+  host.frame = 'image';
+  await page.tap('#retry');
+  await page.locator('body[data-state=connected]').waitFor();
+
+  await Promise.all([page.waitForResponse('**/disconnect'), page.tap('#disconnect')]);
+  assert.equal(await page.evaluate(() => uxTest.activeWake), 0);
+  assert.deepEqual(errors, []);
+  await client.detach();
+  await page.close();
+  console.log('Mobile UX upgrades passed overscroll, wake lock, haptics, hold ring, accel, inertia, popstate, line-enter, multi-file, quality HUD and shortcuts');
+}
+
 (async () => {
   const onWebKit = process.argv.includes('--webkit');
   const browser = onWebKit ? await webkit.launch() : await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
@@ -2942,6 +3273,7 @@ async function checkNativeKeys(browser) {
     await checkZoomDetail(browser);
     await checkDisplays(browser);
     await checkNativeKeys(browser);
+    await checkMobileUxUpgrades(browser);
   } finally {
     await browser.close();
   }

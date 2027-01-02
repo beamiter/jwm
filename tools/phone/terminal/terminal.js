@@ -343,6 +343,27 @@
       el("p", null, "断开后保留浏览器配对。更换浏览器或清除网站数据后，可能需要重新扫码。"));
   }
   $("enroll-bookmark").onclick = $("bookmark").onclick = bookmark;
+  let wakeSentinel = null, wakeRequesting = false;
+  async function acquireWakeLock() {
+    if (!session || inactive() || wakeSentinel || wakeRequesting || !navigator.wakeLock?.request) return;
+    wakeRequesting = true;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      if (!session || inactive()) {
+        lock?.release?.().catch(() => {});
+        return;
+      }
+      wakeSentinel = lock;
+      lock?.addEventListener?.("release", () => { if (wakeSentinel === lock) wakeSentinel = null; });
+    } catch {} finally {
+      wakeRequesting = false;
+    }
+  }
+  function releaseWakeLock() {
+    const lock = wakeSentinel;
+    wakeSentinel = null;
+    lock?.release?.().catch(() => {});
+  }
   function connected(auth, first = false) {
     if (!auth.token) throw new Error();
     forgetInvitation();
@@ -351,6 +372,7 @@
     setSuspended(inactive());
     session = { ...auth, seq: 0, view: 0, expires: Date.now() + auth.lifetime * 1000, last: Date.now(),
       idleSince:performance.now(), saving:false };
+    acquireWakeLock();
     expiryTimer = setInterval(checkDeadline, 1000);
     pin.value = "";
     pin.blur();
@@ -378,6 +400,7 @@
     }
   }
   function leave(message) {
+    releaseWakeLock();
     clearInterval(expiryTimer);
     if (writing) message += " 有输入尚未确认，请核对终端后再操作。";
     if (session?.openJob) {
@@ -3270,6 +3293,7 @@
   };
   function pause() {
     if (suspended) return;
+    releaseWakeLock();
     setSuspended(true);
     losePageContact();
     if (!session) return;
@@ -3291,6 +3315,7 @@
     setSuspended(false);
     checkDeadline();
     if (!session) return;
+    acquireWakeLock();
     if (target) reconnect(target);
     refresh();
   }

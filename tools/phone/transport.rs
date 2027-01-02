@@ -240,7 +240,6 @@ fn serve_owner(
     };
     let terminal = matches!(session, Handler::Terminals(_));
     let desktop = !matches!(session, Handler::LockedTerminals(_));
-    let relayed = matches!(incoming, Incoming::Relay(_));
     if let Incoming::Local(listener) = &incoming {
         listener.set_nonblocking(true)?;
     }
@@ -261,11 +260,11 @@ fn serve_owner(
                 desktop,
                 shared,
                 relay: match source {
-                    Incoming::Relay(value) if shared.is_some() => Some(value),
-                    _ => None,
+                    Incoming::Relay(value) => Some(value),
+                    Incoming::Local(_) => None,
                 },
                 forwarded: &forwarded,
-                pool: (relayed || terminal).then_some(&reusable),
+                pool: Some(&reusable),
                 media: &media,
                 shared_workers: &shared_workers,
             };
@@ -342,7 +341,36 @@ fn dispatch(
 // indefinitely. Bound the complete handshake and request, then the response.
 const IO_LIMIT: Duration = Duration::from_secs(4);
 const BORROWED_IDLE: Duration = Duration::from_millis(1500);
-const MAX_REQUESTS: usize = 128;
+const MAX_REQUESTS: usize = 1024;
+// One warm idle TLS stream for a desktop document can serve the HTML plus
+// up to three immediate sub-assets (CSS, JS, manifest/module) before closing.
+const DESKTOP_STATIC_REUSE: usize = 4;
+
+fn is_desktop_subasset(path: &str) -> bool {
+    matches!(
+        path,
+        "/phone.css"
+            | "/phone.js"
+            | "/media.js"
+            | "/direct.js"
+            | "/transfer.js"
+            | "/offline.js"
+            | "/app.webmanifest"
+            | "/icon.svg"
+            | "/icon-192.png"
+            | "/icon-512.png"
+    )
+}
+
+fn can_continue_static(
+    static_remaining: usize,
+    terminal: bool,
+    method: &str,
+    path: &str,
+    keep_alive: bool,
+) -> bool {
+    !terminal && static_remaining > 1 && method == "GET" && keep_alive && is_desktop_subasset(path)
+}
 
 struct Socket<'a> {
     stream: TcpStream,
@@ -483,7 +511,8 @@ fn exchange(
 ) -> RemoteResult<()> {
     use std::io::BufRead;
 
-    let _active = worker.shared.map(|_| worker.shared_workers.enter());
+    let _active =
+        (worker.shared.is_some() || worker.relay.is_some()).then(|| worker.shared_workers.enter());
     socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;
     // StreamOwned implements BufRead. Keep the same TLS buffer throughout
@@ -497,7 +526,7 @@ fn exchange(
         },
     );
     let mut persistent = None;
-    let mut after_document = false;
+    let mut static_remaining = 0usize;
     let mut borrowed = false;
     for number in 1..=MAX_REQUESTS {
         // Reusing the first TLS connection saves a relay registration for
@@ -505,7 +534,7 @@ fn exchange(
         // request still passes through the full parser and origin checks.
         let started = Instant::now();
         stream.sock.deadline = started
-            + if after_document {
+            + if static_remaining > 0 {
                 Duration::from_secs(1)
             } else if borrowed {
                 BORROWED_IDLE
@@ -553,18 +582,32 @@ fn exchange(
             borrowed = persistent.is_some();
         } else if number == 1 && request.keep_alive && request.path != "/challenge" {
             persistent = match request.method.as_str() {
-                "GET" if worker.media.load(Ordering::Relaxed) == 0 => {
+                "GET"
+                    if matches!(request.path.as_str(), "/" | "/connect")
+                        && worker.media.load(Ordering::Relaxed) == 0 =>
+                {
                     worker.pool.and_then(Persistent::when_idle)
                 }
                 "GET" => None,
                 _ => worker.pool.and_then(Persistent::acquire),
             };
         }
-        let keep = !after_document
-            && persistent.is_some()
-            && number < MAX_REQUESTS
-            && request.keep_alive
-            && (!borrowed || terminal_api && worker.shared_workers.has_room());
+        let keep = if static_remaining > 0 {
+            persistent.is_some()
+                && number < MAX_REQUESTS
+                && can_continue_static(
+                    static_remaining,
+                    terminal,
+                    &request.method,
+                    &request.path,
+                    request.keep_alive,
+                )
+        } else {
+            persistent.is_some()
+                && number < MAX_REQUESTS
+                && request.keep_alive
+                && (!borrowed || terminal_api && worker.shared_workers.has_room())
+        };
         let reply;
         // Advertise only this connection's idle budget on a successful
         // authenticated terminal frame. No desktop or device details.
@@ -601,52 +644,46 @@ fn exchange(
                 request.accept_gzip,
                 keep && number == 1,
             )? {
-                after_document = true;
+                static_remaining = 1;
                 continue;
             }
             break;
         } else if request.method == "GET" {
-            match request.path.as_str() {
-                "/" | "/connect" => (
-                    200,
-                    "text/html; charset=utf-8",
-                    include_bytes!("index.html"),
-                ),
-                "/phone.css" => (200, "text/css; charset=utf-8", include_bytes!("phone.css")),
-                "/phone.js" => (
-                    200,
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("phone.js"),
-                ),
-                "/media.js" => (
-                    200,
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("media.js"),
-                ),
-                "/direct.js" => (
-                    200,
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("direct.js"),
-                ),
-                "/transfer.js" => (
-                    200,
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("transfer.js"),
-                ),
-                "/app.webmanifest" => (
-                    200,
-                    "application/manifest+json",
-                    include_bytes!("app.webmanifest"),
-                ),
-                "/offline.js" => (
-                    200,
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("offline.js"),
-                ),
-                "/icon-192.png" => (200, "image/png", include_bytes!("icon-192.png")),
-                "/icon-512.png" => (200, "image/png", include_bytes!("icon-512.png")),
-                _ => return Err("unrecognized phone asset".into()),
+            if let Some(relay) = worker.relay {
+                let latency = started.elapsed();
+                if number == 1 {
+                    relay.observe_page_request(latency);
+                }
+                if worker
+                    .shared_workers
+                    .can_wait_for_document(number, &request.path)
+                    && !relay.wait_for_page_refill(latency, stop)
+                {
+                    break;
+                }
             }
+            stream.sock.deadline = Instant::now() + IO_LIMIT;
+            let reuse = keep
+                && (number == 1 && matches!(request.path.as_str(), "/" | "/connect")
+                    || static_remaining > 1);
+            let Some(reused) = http::respond_desktop_asset(
+                &mut stream,
+                &request.path,
+                request.accept_gzip,
+                reuse,
+            )?
+            else {
+                return Err("unrecognized phone asset".into());
+            };
+            if reused {
+                static_remaining = if number == 1 {
+                    DESKTOP_STATIC_REUSE - 1
+                } else {
+                    static_remaining.saturating_sub(1)
+                };
+                continue;
+            }
+            break;
         } else {
             // Even two streaming clients must leave room for input and
             // revocation. Other clients can still poll JPEG.
@@ -944,5 +981,188 @@ mod tests {
             io::ErrorKind::WriteZero
         );
         assert_eq!((sink.calls, sink.flushed), (1, 0));
+    }
+
+    #[test]
+    fn desktop_static_reuse_is_bounded_to_subassets_and_never_extends_to_second_document() {
+        assert_eq!(MAX_REQUESTS, 1024);
+        assert!(can_continue_static(3, false, "GET", "/phone.css", true));
+        assert!(can_continue_static(2, false, "GET", "/phone.js", true));
+        assert!(!can_continue_static(1, false, "GET", "/phone.js", true));
+        assert!(!can_continue_static(3, false, "GET", "/connect", true));
+        assert!(!can_continue_static(3, false, "GET", "/", true));
+        assert!(!can_continue_static(3, false, "POST", "/phone.js", true));
+        assert!(!can_continue_static(3, false, "GET", "/phone.js", false));
+        assert!(!can_continue_static(3, true, "GET", "/phone.css", true));
+    }
+
+    #[test]
+    fn lan_exchange_reuses_tls_for_desktop_assets_and_api_posts_with_gzip() {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+        use rustls::{ClientConfig, ClientConnection, RootCertStore};
+        use std::io::BufRead;
+
+        let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let leaf = CertificateDer::from(identity.cert);
+        let mut roots = RootCertStore::empty();
+        roots.add(leaf.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let protocol = &[&rustls::version::TLS13];
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(protocol)
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf],
+                    PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+                )
+                .unwrap(),
+        );
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(protocol)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let authority = addr.to_string();
+        let stop = AtomicBool::new(false);
+        let pool = AtomicUsize::new(0);
+        let media = AtomicUsize::new(0);
+        let forwarded = AtomicUsize::new(0);
+        let shared_workers = SharedWorkers::default();
+
+        let read_response = |tls: &mut StreamOwned<ClientConnection, TcpStream>| {
+            let mut head = Vec::new();
+            loop {
+                let n = tls.read_until(b'\n', &mut head).unwrap();
+                assert!(n > 0);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8(head).unwrap();
+            let len = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("Content-Length")
+                        .then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            tls.read_exact(&mut body).unwrap();
+            (head, body)
+        };
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<Exchange>();
+            let responder = scope.spawn(move || {
+                while let Ok(ex) = rx.recv() {
+                    let _ = ex.reply.send(Reply::Status(204));
+                }
+            });
+
+            // 1. Desktop static asset sequence reuses 1 TLS stream for 4 assets and closes on the 4th.
+            let tx1 = tx.clone();
+            let worker = Worker {
+                terminal: false,
+                desktop: true,
+                shared: None,
+                relay: None,
+                forwarded: &forwarded,
+                pool: Some(&pool),
+                media: &media,
+                shared_workers: &shared_workers,
+            };
+            let listener = &listener;
+            let auth_ref = &authority;
+            let cfg_ref = server_cfg.clone();
+            let stop_ref = &stop;
+            let server_static = scope.spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                exchange(sock, cfg_ref, auth_ref, &tx1, &worker, stop_ref).unwrap();
+            });
+            let mut client = StreamOwned::new(
+                ClientConnection::new(
+                    client_cfg.clone(),
+                    ServerName::try_from("127.0.0.1").unwrap(),
+                )
+                .unwrap(),
+                TcpStream::connect(addr).unwrap(),
+            );
+            for (idx, path) in ["/connect", "/phone.css", "/phone.js", "/app.webmanifest"]
+                .into_iter()
+                .enumerate()
+            {
+                write!(
+                    client,
+                    "GET {path} HTTP/1.1\r\nHost: {authority}\r\n\
+                     Connection: keep-alive\r\nAccept-Encoding: gzip\r\n\r\n"
+                )
+                .unwrap();
+                client.flush().unwrap();
+                let (head, body) = read_response(&mut client);
+                assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{path}: {head}");
+                assert!(head.contains("Content-Encoding: gzip\r\n"), "{path}");
+                assert!(head.contains("Vary: Accept-Encoding\r\n"), "{path}");
+                assert!(!body.is_empty());
+                let expect = if idx < DESKTOP_STATIC_REUSE - 1 {
+                    "Connection: keep-alive\r\n"
+                } else {
+                    "Connection: close\r\n"
+                };
+                assert!(head.contains(expect), "{path}: {head}");
+            }
+            drop(client);
+            server_static.join().unwrap();
+            assert_eq!(pool.load(Ordering::Relaxed), 0);
+
+            // 2. LAN API POSTs reuse one keep-alive TLS stream cleanly.
+            let tx2 = tx.clone();
+            let worker2 = Worker {
+                terminal: false,
+                desktop: true,
+                shared: None,
+                relay: None,
+                forwarded: &forwarded,
+                pool: Some(&pool),
+                media: &media,
+                shared_workers: &shared_workers,
+            };
+            let cfg_ref2 = server_cfg.clone();
+            let server_api = scope.spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                exchange(sock, cfg_ref2, auth_ref, &tx2, &worker2, stop_ref).unwrap();
+            });
+            let mut api_client = StreamOwned::new(
+                ClientConnection::new(client_cfg, ServerName::try_from("127.0.0.1").unwrap())
+                    .unwrap(),
+                TcpStream::connect(addr).unwrap(),
+            );
+            for i in 0..3 {
+                let conn = if i < 2 { "keep-alive" } else { "close" };
+                write!(
+                    api_client,
+                    "POST /frame HTTP/1.1\r\nHost: {authority}\r\nOrigin: https://{authority}\r\n\
+                     Content-Type: application/json\r\nConnection: {conn}\r\n\r\n"
+                )
+                .unwrap();
+                api_client.flush().unwrap();
+                let (head, _) = read_response(&mut api_client);
+                assert!(head.starts_with("HTTP/1.1 204 No Content\r\n"));
+                assert!(head.contains(&format!("Connection: {conn}\r\n")));
+            }
+            drop(api_client);
+            server_api.join().unwrap();
+            assert_eq!(pool.load(Ordering::Relaxed), 0);
+
+            drop(tx);
+            responder.join().unwrap();
+        });
     }
 }

@@ -14,6 +14,7 @@ use super::x11_capture::{
     resolve_capture_area, scaled_dimensions,
 };
 use super::x11_input::{InputArea, InputEvent, InputInjector};
+#[cfg(not(feature = "remote-fast-jpeg"))]
 use image::codecs::jpeg::JpegEncoder;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -215,11 +216,39 @@ enum PhoneControl {
     Wayland(super::x11_input::DesktopInput),
 }
 
+#[derive(Default)]
+struct KeymapCache<K, M> {
+    keyboard: Option<K>,
+    modifiers: Option<M>,
+}
+
+impl<K, M> KeymapCache<K, M> {
+    fn invalidate(&mut self) {
+        self.keyboard = None;
+        self.modifiers = None;
+    }
+
+    fn keyboard_or_try_init<E>(&mut self, fetch: impl FnOnce() -> Result<K, E>) -> Result<&K, E> {
+        if self.keyboard.is_none() {
+            self.keyboard = Some(fetch()?);
+        }
+        Ok(self.keyboard.as_ref().unwrap())
+    }
+
+    fn modifiers_or_try_init<E>(&mut self, fetch: impl FnOnce() -> Result<M, E>) -> Result<&M, E> {
+        if self.modifiers.is_none() {
+            self.modifiers = Some(fetch()?);
+        }
+        Ok(self.modifiers.as_ref().unwrap())
+    }
+}
+
 struct Control {
     injector: InputInjector,
     metadata: RustConnection,
     root: Window,
     area: CaptureArea,
+    keymap: KeymapCache<(u8, GetKeyboardMappingReply), Vec<u8>>,
 }
 
 impl PhoneDesktop {
@@ -245,6 +274,7 @@ impl PhoneDesktop {
                 metadata,
                 root,
                 area,
+                keymap: KeymapCache::default(),
             })
         } else {
             None
@@ -579,11 +609,20 @@ fn encode_jpeg(image: &image::RgbImage, profile: PhoneQuality) -> RemoteResult<V
         PhoneQuality::Standard => 75,
         PhoneQuality::Detail => 92,
     };
-    JpegEncoder::new_with_quality(
-        BoundedPayloadWriter::new(&mut jpeg, MAX_PAYLOAD_LEN),
-        quality,
-    )
-    .encode_image(image)?;
+    let writer = BoundedPayloadWriter::new(&mut jpeg, MAX_PAYLOAD_LEN);
+    #[cfg(feature = "remote-fast-jpeg")]
+    {
+        let mut encoder = jpeg_encoder::Encoder::new(writer, quality);
+        if profile == PhoneQuality::Detail {
+            // Keep full chroma resolution when zoomed in on small text.
+            encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+        }
+        let width = u16::try_from(image.width())?;
+        let height = u16::try_from(image.height())?;
+        encoder.encode(image.as_raw(), width, height, jpeg_encoder::ColorType::Rgb)?;
+    }
+    #[cfg(not(feature = "remote-fast-jpeg"))]
+    JpegEncoder::new_with_quality(writer, quality).encode_image(image)?;
     Ok(jpeg)
 }
 
@@ -653,16 +692,23 @@ impl Control {
         area: InputArea,
         recheck: impl FnMut() -> bool,
     ) -> RemoteResult<()> {
-        self.injector.take_keymap_change()?;
+        if self.injector.take_keymap_change()? {
+            self.keymap.invalidate();
+        }
         let events = match input {
             PhoneInput::Key { key } => self.keystroke(&key)?,
             PhoneInput::Text { text } if !text.is_ascii() => {
-                return unicode::send(self, &text, size, area, recheck);
+                // Temporary Unicode slots emit MappingNotify; drop the cache
+                // so the next keystroke re-reads the settled server mapping.
+                self.keymap.invalidate();
+                let result = unicode::send(self, &text, size, area, recheck);
+                self.keymap.invalidate();
+                return result;
             }
             PhoneInput::Text { text } => {
-                let (min, map) = self.keyboard_mapping()?;
                 let caps = self.check_modifiers()?;
-                text_events(&text, min, map.keysyms_per_keycode, &map.keysyms, caps)
+                let (min, map) = self.cached_keyboard_mapping()?;
+                text_events(&text, *min, map.keysyms_per_keycode, &map.keysyms, caps)
                     .ok_or("unsupported phone text")?
             }
             other => pointer_events(other, size)?,
@@ -705,6 +751,16 @@ impl Control {
         ))
     }
 
+    fn cached_keyboard_mapping(&mut self) -> RemoteResult<&(u8, GetKeyboardMappingReply)> {
+        let metadata = &self.metadata;
+        self.keymap.keyboard_or_try_init(|| {
+            let setup = metadata.setup();
+            let min = setup.min_keycode;
+            let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+            Ok((min, metadata.get_keyboard_mapping(min, count)?.reply()?))
+        })
+    }
+
     // Never combine phone keys with a chord held at the desktop. Return
     // the lock bit from the same snapshot for printable letter mapping.
     fn check_modifiers(&self) -> RemoteResult<bool> {
@@ -722,19 +778,36 @@ impl Control {
         Ok(held.contains(KeyButMask::LOCK))
     }
 
-    fn keystroke(&self, key: &str) -> RemoteResult<Vec<InputEvent>> {
+    fn keystroke(&mut self, key: &str) -> RemoteResult<Vec<InputEvent>> {
         let shortcut = shortcut(key);
-        let (min, mapping) = self.keyboard_mapping()?;
+        let caps = self.check_modifiers()?;
+        let metadata = &self.metadata;
+        self.keymap.keyboard_or_try_init(|| {
+            let setup = metadata.setup();
+            let min = setup.min_keycode;
+            let count = setup.max_keycode.saturating_sub(min).saturating_add(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                min,
+                metadata.get_keyboard_mapping(min, count)?.reply()?,
+            ))
+        })?;
+        if shortcut.is_some() {
+            self.keymap.modifiers_or_try_init(|| {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    metadata.get_modifier_mapping()?.reply()?.keycodes,
+                )
+            })?;
+        }
+        let (min, mapping) = self.keymap.keyboard.as_ref().unwrap();
         let width = mapping.keysyms_per_keycode;
         let symbols = &mapping.keysyms;
-        let caps = self.check_modifiers()?;
         let events = if let Some(shortcut) = shortcut {
-            let modifiers = self.metadata.get_modifier_mapping()?.reply()?;
-            shortcut_events(shortcut, min, width, symbols, &modifiers.keycodes)
+            let modifiers = self.keymap.modifiers.as_ref().unwrap();
+            shortcut_events(shortcut, *min, width, symbols, modifiers)
         } else {
             key_events(
                 keysym(key).ok_or("unsupported phone key")?,
-                min,
+                *min,
                 width,
                 symbols,
                 caps,
@@ -840,6 +913,18 @@ fn keysym(key: &str) -> Option<u32> {
         "End" => KEY_End,
         "PageUp" => KEY_Page_Up,
         "PageDown" => KEY_Page_Down,
+        "F1" => KEY_F1,
+        "F2" => KEY_F2,
+        "F3" => KEY_F3,
+        "F4" => KEY_F4,
+        "F5" => KEY_F5,
+        "F6" => KEY_F6,
+        "F7" => KEY_F7,
+        "F8" => KEY_F8,
+        "F9" => KEY_F9,
+        "F10" => KEY_F10,
+        "F11" => KEY_F11,
+        "F12" => KEY_F12,
         _ => match key.as_bytes() {
             [byte @ b' '..=b'~'] => u32::from(*byte),
             _ => return None,
@@ -847,12 +932,13 @@ fn keysym(key: &str) -> Option<u32> {
     })
 }
 
-// Only these complete shortcuts are accepted. Control is never exposed as
-// a separate key and the desktop keeps its own clipboard.
+// Only these complete shortcuts are accepted. Control and Alt are never exposed
+// as separate held keys and the desktop keeps its own clipboard.
 #[derive(Clone, Copy)]
 enum Shortcut {
     Control(u32),
     ControlShift(u32),
+    Alt(u32),
     Shift(u32),
     ShiftTap,
 }
@@ -867,10 +953,18 @@ fn shortcut(key: &str) -> Option<Shortcut> {
         "Ctrl+A" => keysyms::KEY_a,
         "Ctrl+C" => keysyms::KEY_c,
         "Ctrl+V" => keysyms::KEY_v,
+        "Ctrl+X" => keysyms::KEY_x,
+        "Ctrl+Y" => keysyms::KEY_y,
         "Ctrl+Z" => keysyms::KEY_z,
         "Ctrl+F" => keysyms::KEY_f,
         "Ctrl+Space" => keysyms::KEY_space,
         "Ctrl+S" => keysyms::KEY_s,
+        "Ctrl+W" => keysyms::KEY_w,
+        "Ctrl+T" => keysyms::KEY_t,
+        "Ctrl+D" => keysyms::KEY_d,
+        "Ctrl+K" => keysyms::KEY_k,
+        "Ctrl+P" => keysyms::KEY_p,
+        "Ctrl+Tab" => keysyms::KEY_Tab,
         "Ctrl+ArrowLeft" => keysyms::KEY_Left,
         "Ctrl+ArrowRight" => keysyms::KEY_Right,
         "Ctrl+Backspace" => keysyms::KEY_BackSpace,
@@ -880,6 +974,10 @@ fn shortcut(key: &str) -> Option<Shortcut> {
         "Ctrl+U" => keysyms::KEY_u,
         "Ctrl+Shift+C" => return Some(Shortcut::ControlShift(keysyms::KEY_c)),
         "Ctrl+Shift+V" => return Some(Shortcut::ControlShift(keysyms::KEY_v)),
+        "Ctrl+Shift+Z" => return Some(Shortcut::ControlShift(keysyms::KEY_z)),
+        "Ctrl+Shift+Tab" => return Some(Shortcut::ControlShift(keysyms::KEY_Tab)),
+        "Alt+Left" | "Alt+ArrowLeft" => return Some(Shortcut::Alt(keysyms::KEY_Left)),
+        "Alt+Right" | "Alt+ArrowRight" => return Some(Shortcut::Alt(keysyms::KEY_Right)),
         _ => return None,
     };
     Some(Shortcut::Control(sym))
@@ -914,15 +1012,21 @@ fn shortcut_events(
             && !modifiers[(row + 1) * per..].contains(&code)
     };
     let mut control = None;
+    let mut alt = None;
     let mut shift = None;
     let mut target = None;
     for (index, row) in symbols.chunks_exact(usize::from(width)).enumerate() {
         let code = min.checked_add(u8::try_from(index).ok()?)?;
         let shifted = row.get(1).copied().unwrap_or_default();
         let matches_key = match shortcut {
-            Shortcut::Control(sym) => row[0] == sym,
+            Shortcut::Control(sym) | Shortcut::Alt(sym) => row[0] == sym,
             Shortcut::ControlShift(sym) => {
-                row[0] == sym && shifted == sym - keysyms::KEY_a + keysyms::KEY_A
+                row[0] == sym
+                    && if sym == keysyms::KEY_Tab {
+                        shifted == 0 || shifted == sym || shifted == keysyms::KEY_ISO_Left_Tab
+                    } else {
+                        shifted == sym - keysyms::KEY_a + keysyms::KEY_A
+                    }
             }
             Shortcut::Shift(sym) => {
                 row[0] == sym
@@ -938,6 +1042,10 @@ fn shortcut_events(
             && assigned_only(code, 2)
         {
             control.get_or_insert(code);
+        } else if matches!(row[0], keysyms::KEY_Alt_L | keysyms::KEY_Alt_R)
+            && assigned_only(code, 3)
+        {
+            alt.get_or_insert(code);
         } else if matches!(row[0], keysyms::KEY_Shift_L | keysyms::KEY_Shift_R)
             && assigned_only(code, 0)
         {
@@ -962,6 +1070,7 @@ fn shortcut_events(
         }
         Shortcut::Shift(_) => return Some(chord(shift?, target?)),
         Shortcut::Control(_) => return Some(chord(control?, target?)),
+        Shortcut::Alt(_) => return Some(chord(alt?, target?)),
         Shortcut::ControlShift(_) => {}
     }
     let control = control?;
@@ -1365,13 +1474,23 @@ mod tests {
         for invalid in [
             "Ctrl",
             "Control_L",
-            "Ctrl+X",
+            "Ctrl+Q",
             "Ctrl+c",
             "Ctrl+Shift+X",
             "Ctrl+C ",
             "Ctrl+V\n",
+            "Alt",
+            "Alt_L",
+            "Alt+F4",
+            "Alt+Tab",
+            "Super",
+            "F0",
+            "F13",
         ] {
-            assert!(shortcut(invalid).is_none() && keysym(invalid).is_none());
+            assert!(
+                shortcut(invalid).is_none() && keysym(invalid).is_none(),
+                "{invalid}"
+            );
         }
         for unavailable in [
             [0; 8],
@@ -1382,6 +1501,174 @@ mod tests {
         }
         assert!(shortcut_events(Shortcut::Control(KEY_A), 24, 2, &map, &mods).is_none());
         assert!(shortcut_events(Shortcut::Control(KEY_a), 24, 0, &map, &mods).is_none());
+    }
+
+    #[test]
+    fn expanded_shortcuts_and_function_keys_resolve_cleanly_and_fail_closed() {
+        use keysyms::*;
+        let key = |keycode, pressed| Key { keycode, pressed };
+        // Row 0 = Shift (24), Row 2 = Control (25), Row 3 = Mod1/Alt (26).
+        let mods = [24, 0, 25, 26, 0, 0, 0, 0];
+        let map = [
+            KEY_Shift_L,
+            0,
+            KEY_Control_L,
+            0,
+            KEY_Alt_L,
+            0,
+            KEY_x,
+            KEY_X,
+            KEY_y,
+            KEY_Y,
+            KEY_z,
+            KEY_Z,
+            KEY_w,
+            KEY_W,
+            KEY_t,
+            KEY_T,
+            KEY_d,
+            KEY_D,
+            KEY_k,
+            KEY_K,
+            KEY_p,
+            KEY_P,
+            KEY_Tab,
+            KEY_ISO_Left_Tab,
+            KEY_Left,
+            0,
+            KEY_Right,
+            0,
+        ];
+        for (name, code) in [
+            ("Ctrl+X", 27),
+            ("Ctrl+Y", 28),
+            ("Ctrl+W", 30),
+            ("Ctrl+T", 31),
+            ("Ctrl+D", 32),
+            ("Ctrl+K", 33),
+            ("Ctrl+P", 34),
+            ("Ctrl+Tab", 35),
+        ] {
+            assert_eq!(
+                shortcut_events(shortcut(name).unwrap(), 24, 2, &map, &mods).unwrap(),
+                chord(25, code),
+                "{name}"
+            );
+        }
+        for (name, code) in [("Ctrl+Shift+Z", 29), ("Ctrl+Shift+Tab", 35)] {
+            assert_eq!(
+                shortcut_events(shortcut(name).unwrap(), 24, 2, &map, &mods).unwrap(),
+                [
+                    key(25, true),
+                    key(24, true),
+                    key(code, true),
+                    key(code, false),
+                    key(24, false),
+                    key(25, false),
+                ],
+                "{name}"
+            );
+        }
+        for (name, code) in [
+            ("Alt+Left", 36),
+            ("Alt+ArrowLeft", 36),
+            ("Alt+Right", 37),
+            ("Alt+ArrowRight", 37),
+        ] {
+            let sc = shortcut(name).unwrap();
+            assert_eq!(
+                shortcut_events(sc, 24, 2, &map, &mods).unwrap(),
+                chord(26, code),
+                "{name}"
+            );
+            // Missing or ambiguous Mod1 row must fail closed.
+            assert!(shortcut_events(sc, 24, 2, &map, &[24, 0, 25, 0, 0, 0, 0, 0]).is_none());
+            assert!(shortcut_events(sc, 24, 2, &map, &[24, 0, 25, 26, 26, 0, 0, 0]).is_none());
+        }
+        // F1..F12 map to standard XKB keysyms and produce single press/release pairs.
+        let f_syms = [
+            ("F1", KEY_F1),
+            ("F2", KEY_F2),
+            ("F3", KEY_F3),
+            ("F4", KEY_F4),
+            ("F5", KEY_F5),
+            ("F6", KEY_F6),
+            ("F7", KEY_F7),
+            ("F8", KEY_F8),
+            ("F9", KEY_F9),
+            ("F10", KEY_F10),
+            ("F11", KEY_F11),
+            ("F12", KEY_F12),
+        ];
+        let mut f_map = Vec::new();
+        for &(_, sym) in &f_syms {
+            f_map.extend_from_slice(&[sym, 0]);
+        }
+        for (idx, &(name, sym)) in f_syms.iter().enumerate() {
+            assert_eq!(keysym(name), Some(sym));
+            let code = 67 + idx as u8;
+            assert_eq!(
+                key_events(sym, 67, 2, &f_map, false).unwrap(),
+                [key(code, true), key(code, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn keymap_cache_reuses_entries_until_invalidated() {
+        let mut cache = KeymapCache::<u32, Vec<u8>>::default();
+        let mut kb_fetches = 0;
+        let mut mod_fetches = 0;
+
+        let kb = *cache
+            .keyboard_or_try_init(|| -> Result<u32, ()> {
+                kb_fetches += 1;
+                Ok(10)
+            })
+            .unwrap();
+        assert_eq!((kb, kb_fetches), (10, 1));
+        let kb2 = *cache
+            .keyboard_or_try_init(|| -> Result<u32, ()> {
+                kb_fetches += 1;
+                Ok(20)
+            })
+            .unwrap();
+        assert_eq!((kb2, kb_fetches), (10, 1));
+
+        let m = cache
+            .modifiers_or_try_init(|| -> Result<Vec<u8>, ()> {
+                mod_fetches += 1;
+                Ok(vec![1, 2])
+            })
+            .unwrap()
+            .clone();
+        assert_eq!((m, mod_fetches), (vec![1, 2], 1));
+        let m2 = cache
+            .modifiers_or_try_init(|| -> Result<Vec<u8>, ()> {
+                mod_fetches += 1;
+                Ok(vec![3, 4])
+            })
+            .unwrap()
+            .clone();
+        assert_eq!((m2, mod_fetches), (vec![1, 2], 1));
+
+        // MappingNotify invalidates both cached tables.
+        cache.invalidate();
+        let kb3 = *cache
+            .keyboard_or_try_init(|| -> Result<u32, ()> {
+                kb_fetches += 1;
+                Ok(30)
+            })
+            .unwrap();
+        let m3 = cache
+            .modifiers_or_try_init(|| -> Result<Vec<u8>, ()> {
+                mod_fetches += 1;
+                Ok(vec![5, 6])
+            })
+            .unwrap()
+            .clone();
+        assert_eq!((kb3, kb_fetches), (30, 2));
+        assert_eq!((m3, mod_fetches), (vec![5, 6], 2));
     }
 
     #[test]

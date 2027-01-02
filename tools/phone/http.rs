@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Read, Write};
 
 mod assets;
-pub(super) use assets::respond_terminal_asset;
+pub(super) use assets::{respond_desktop_asset, respond_terminal_asset};
 
 const MAX_HEADERS: u64 = 8192;
 pub(super) const MAX_BODY: usize = 1024;
@@ -198,8 +198,8 @@ fn parse_request(
     } else {
         match path {
             "/" | "/connect" | "/phone.js" | "/media.js" | "/direct.js" | "/phone.css"
-            | "/app.webmanifest" | "/offline.js" | "/icon-192.png" | "/icon-512.png"
-            | "/transfer.js" => "GET",
+            | "/app.webmanifest" | "/offline.js" | "/icon.svg" | "/icon-192.png"
+            | "/icon-512.png" | "/transfer.js" => "GET",
             "/challenge" | "/pair" | "/lock-keys" | "/frame" | "/stream" | "/feedback"
             | "/input" | "/disconnect" | "/clipboard" | "/files" | "/audio" | "/wake" | "/join"
             | "/direct" => "POST",
@@ -390,15 +390,30 @@ fn parse_request(
         reading,
         check_layout,
         body,
-        accept_gzip: terminal
-            && method == "GET"
-            && header("Accept-Encoding").is_some_and(assets::accepts_gzip),
-        // Release static GETs promptly. Only a terminal landing page can
-        // offer its stream for one more request, on explicit browser opt-in.
+        accept_gzip: method == "GET" && header("Accept-Encoding").is_some_and(assets::accepts_gzip),
+        // Release static GETs promptly. Landing documents (and follow-up
+        // desktop sub-assets on a warm document connection) may opt in with
+        // an explicit keep-alive header; transport bounds total reuse.
         keep_alive: if method == "GET" {
-            terminal
-                && matches!(path, "/" | "/connect")
-                && header("Connection").is_some_and(|v| v.eq_ignore_ascii_case(b"keep-alive"))
+            header("Connection").is_some_and(|v| v.eq_ignore_ascii_case(b"keep-alive"))
+                && if terminal {
+                    matches!(path, "/" | "/connect")
+                } else {
+                    matches!(
+                        path,
+                        "/" | "/connect"
+                            | "/phone.css"
+                            | "/phone.js"
+                            | "/media.js"
+                            | "/direct.js"
+                            | "/transfer.js"
+                            | "/offline.js"
+                            | "/app.webmanifest"
+                            | "/icon.svg"
+                            | "/icon-192.png"
+                            | "/icon-512.png"
+                    )
+                }
         } else {
             !matches!(
                 path,
@@ -673,25 +688,33 @@ mod tests {
     }
 
     #[test]
-    fn only_a_terminal_document_can_offer_static_connection_reuse() {
+    fn static_connection_reuse_requires_explicit_keep_alive_and_bounded_paths() {
         let get = |path, extra| {
             let raw = format!("GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\n{extra}\r\n");
             shared(&raw, true).unwrap().0.keep_alive
         };
         let explicit = "Connection: Keep-Alive\r\n";
-        for path in ["/terminal/", "/terminal/connect"] {
-            assert!(get(path, explicit));
-            assert!(!get(path, ""));
-            assert!(!get(path, "Connection: close\r\n"));
+        for path in [
+            "/terminal/",
+            "/terminal/connect",
+            "/",
+            "/connect",
+            "/phone.css",
+            "/phone.js",
+            "/media.js",
+            "/icon.svg",
+        ] {
+            assert!(get(path, explicit), "{path}");
+            assert!(!get(path, ""), "{path}");
+            assert!(!get(path, "Connection: close\r\n"), "{path}");
         }
         for path in [
-            "/connect",
             "/terminal/connect/",
             "/terminal/terminal.js",
             "/terminal/terminal.css",
             "/terminal/icon.svg",
         ] {
-            assert!(!get(path, explicit));
+            assert!(!get(path, explicit), "{path}");
         }
     }
 

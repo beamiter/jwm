@@ -27,6 +27,8 @@
   const toolbar = remote.querySelector(".toolbar");
   const readHint = byId("read-hint");
   const mark = byId("touch-mark");
+  const holdRing = byId("hold-ring");
+  const audioIndicator = byId("audio-indicator");
   const aim = byId("aim");
   const panMap = byId("pan-map");
   const overview = byId("overview");
@@ -47,6 +49,44 @@
   const retry = byId("retry");
   let session = null;
   let pageVersion = 0;
+  let wakeSentinel = null, wakeRequesting = false;
+  function haptic(pattern) {
+    if (typeof navigator.vibrate === "function") {
+      try { navigator.vibrate(pattern); } catch {}
+    }
+  }
+  async function acquireWakeLock() {
+    if (!session || document.hidden || wakeSentinel || wakeRequesting || !navigator.wakeLock?.request) return;
+    wakeRequesting = true;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      if (!session || document.hidden) {
+        lock?.release?.().catch(() => {});
+        return;
+      }
+      wakeSentinel = lock;
+      lock?.addEventListener?.("release", () => { if (wakeSentinel === lock) wakeSentinel = null; });
+    } catch {} finally {
+      wakeRequesting = false;
+    }
+  }
+  function releaseWakeLock() {
+    const lock = wakeSentinel;
+    wakeSentinel = null;
+    lock?.release?.().catch(() => {});
+  }
+  function updateQuality(owner = session) {
+    if (!owner?.ready || document.body.dataset.state !== "connected") {
+      delete document.body.dataset.quality;
+      return;
+    }
+    const rtt = owner.requestMs || 0;
+    const quality = rtt > 450 ? "weak" : rtt > 150 ? "fair" : "good";
+    document.body.dataset.quality = quality;
+    const audio = owner.audio ? "，正在播放声音" : "";
+    const tag = quality === "weak" ? "，弱网" : quality === "fair" ? "，网络一般" : "";
+    byId("details").setAttribute("aria-label", status.textContent + tag + audio + "，会话详情");
+  }
   const standalone = () => navigator.standalone || matchMedia("(display-mode: standalone)").matches;
   let installPrompt;
   window.addEventListener("beforeinstallprompt", event => {
@@ -115,6 +155,7 @@
     byId("loading").hidden = name !== "connecting" || !recovery.hidden;
     status.textContent = name === "connected" && session?.remembered ? session.remembered : message;
     byId("details").setAttribute("aria-label", status.textContent + "，会话详情");
+    updateQuality();
   }
 
   function notice(message) {
@@ -144,6 +185,8 @@
   function end(message, disconnect = false) {
     const owner = session;
     if (!owner) return;
+    releaseWakeLock();
+    stopInertia();
     stopSound(owner);
     setDraft(null);
     session = null;
@@ -155,6 +198,7 @@
     clearTimeout(owner.noticeTimer);
     clearTimeout(owner.markTimer);
     mark.hidden = true;
+    hideHoldRing();
     setFocusMode(false);
     clearTimeout(owner.clock);
     info.close();
@@ -241,12 +285,13 @@
     if (seconds) session.clock = setTimeout(countdown, 1000);
   }
 
-  let clearTransfer, tabVersion = 0;
+  let transferTool, tabVersion = 0;
   const tabs = [...byId("session-tabs").querySelectorAll("button")];
   function closeTools() {
     tabVersion++;
-    clearTransfer?.();
-    clearTransfer = null;
+    transferTool?.destroy();
+    transferTool = null;
+    byId("transfer-tab").removeAttribute("data-busy");
   }
 
   function stopSound(owner, message = "播放系统输出，切到后台自动关闭") {
@@ -255,7 +300,9 @@
       owner.audio = null;
     }
     sound.checked = false;
+    audioIndicator.hidden = true;
     byId("sound-hint").textContent = message;
+    updateQuality(owner);
   }
 
   sound.addEventListener("change", async () => {
@@ -287,6 +334,8 @@
       if (response.status !== 200) throw new Error();
       const reader = response.body.getReader();
       byId("sound-hint").textContent = "正在播放系统输出";
+      audioIndicator.hidden = false;
+      updateQuality(owner);
       let next = 0, pending = null;
       while (!signal.aborted) {
         const { done, value } = await reader.read();
@@ -321,8 +370,7 @@
     }
   });
   async function selectTab(selected) {
-    closeTools();
-    const version = tabVersion;
+    const version = ++tabVersion;
     for (const button of tabs) {
       const active = selected === button;
       button.setAttribute("aria-pressed", String(active));
@@ -330,7 +378,10 @@
     }
     byId("session-pages").scrollTop = 0;
     const owner = session;
-    if (!owner || selected !== byId("transfer-tab")) return;
+    if (!owner || selected !== byId("transfer-tab")) {
+      transferTool?.hide();
+      return;
+    }
     const { files, clipboard } = owner.services;
     byId("file-tools").hidden = !files;
     byId("clipboard-tools").hidden = !clipboard;
@@ -338,11 +389,13 @@
     hint.textContent = files && clipboard ? "" : owner.browserId && owner.control
       ? "在电脑按 Alt+R → Ctrl+D → " + owner.browserId + " → Permissions 开通所需功能，保存后重连。"
       : "传输需要电脑端先为可控制的浏览器授权。";
-    if (!files && !clipboard) return;
+    if ((!files && !clipboard) || transferTool) return;
     try {
       const { mount } = await import("/transfer.js");
       if (version !== tabVersion || session !== owner || !info.open || !owner.ready) return;
-      clearTransfer = mount((path, data, signal) => post(path, owner, data, false, signal), imageSize);
+      transferTool = mount((path, data, signal) => post(path, owner, data, false, signal), imageSize, {
+        onBusy: active => byId("transfer-tab").toggleAttribute("data-busy", active),
+      });
     } catch {
       if (version === tabVersion) hint.textContent = "加载失败，请检查网络再打开传输。";
     }
@@ -475,7 +528,10 @@
     selectTab(tabs[0]);
     countdown();
   });
-  byId("close-info").addEventListener("click", () => info.close());
+  byId("close-info").addEventListener("click", () => {
+    if (transferTool?.isBusy() && !window.confirm("文件正在传输，关闭面板将取消传输。仍要关闭吗？")) return;
+    info.close();
+  });
   info.addEventListener("close", () => {
     closeTools();
     clearTimeout(session?.clock);
@@ -829,6 +885,7 @@
       onVideoFrame: refreshPreviews,
       videoRetry: 0, videoFailures: 0, directRetry: 0, baseRoute: data.relayed ? "公网中继" : "直连",
       services: data.allow_input ? data.services || {} : {}, browserId: data.browser_id,
+      idleSeconds: Number(data.idle_seconds) || 90, failedSince: 0,
       until: Date.now() + data.session_seconds * 1000,
     };
     byId("route").textContent = session.baseRoute;
@@ -848,6 +905,10 @@
     ready(false);
     byId("pair").hidden = true;
     byId("remote").hidden = false;
+    if (!history.state?.jwmPhone) {
+      try { history.pushState({ jwmPhone: true }, "", location.pathname); } catch {}
+    }
+    acquireWakeLock();
     state("connecting", "正在连接");
     poll(session);
   }
@@ -1077,6 +1138,7 @@
       if (code === 200) owner.frameId = frameId;
       owner.unchanged = code === 204 && owner.ready && owner.frameId ? owner.unchanged + 1 : 0;
       owner.failures = 0;
+      owner.failedSince = 0;
       // A 204 cannot tell us whether a frame was lost. Wait for a new image
       // before allowing gestures against a previously interrupted desktop.
       if (!owner.ready && code === 200) {
@@ -1100,15 +1162,22 @@
         }
       } else if (!owner.ready && !recovery.hidden) {
         byId("recovery-message").textContent = "网络已恢复，正在等待最新画面";
+      } else {
+        updateQuality(owner);
       }
     } catch {
       if (!current()) return;
       // If a large transfer fails, retry at the ordinary size. Keep the
       // zoom and the usual fresh-frame requirement before resuming input.
       if (detail) owner.detailRetry = performance.now() + 30000;
-      if (++owner.failures >= 12) return end("连接已中断，请检查电脑端服务", true);
+      owner.failedSince ||= performance.now();
+      owner.failures++;
+      const retryWindow = Math.max(90000, (owner.idleSeconds || 90) * 1000);
+      if (owner.failures >= 12 && performance.now() - owner.failedSince >= retryWindow) {
+        return end("连接已中断，请检查电脑端服务", true);
+      }
       recover();
-      backoff = Math.min(3000, 400 * owner.failures);
+      backoff = Math.min(4000, 400 * owner.failures);
     } finally {
       owner.polling = false;
       if (session === owner) retry.disabled = false;
@@ -1119,6 +1188,7 @@
 
   function retryNow() {
     if (!session || recovery.hidden || session.polling || document.hidden) return;
+    session.failures = Math.min(session.failures, 1);
     clearTimeout(session.timer);
     poll(session);
   }
@@ -1274,9 +1344,34 @@
   const fingers = new Map();
   const swipePreview = byId("swipe-preview");
   let gesture;
+  let inertia = null;
+  function stopInertia() {
+    clearTimeout(inertia?.timer);
+    inertia = null;
+  }
+  function hideHoldRing() {
+    clearTimeout(gesture?.holdRingTimer);
+    if (gesture) gesture.holdRingTimer = null;
+    holdRing.hidden = true;
+  }
+  function showHoldRing(target) {
+    hideHoldRing();
+    if (!target || reading) return;
+    const g = gesture;
+    g.holdRingTimer = setTimeout(() => {
+      if (gesture !== g || !session?.ready || reading) return;
+      const image = imageBounds();
+      const view = stage.getBoundingClientRect();
+      holdRing.style.left = image.left - view.left + target.x * image.width + "px";
+      holdRing.style.top = image.top - view.top + target.y * image.height + "px";
+      holdRing.hidden = false;
+    }, 120);
+  }
   function resetGesture() {
+    const wasZoomPan = gesture?.mode === "zoompan";
     finishLocate();
     hideLoupe();
+    hideHoldRing();
     mapDrag = null;
     swipePreview.hidden = true;
     if (dragArmed) armDrag(false);
@@ -1285,9 +1380,11 @@
     if (gesture?.frame != null) cancelAnimationFrame(gesture.frame);
     fingers.clear();
     gesture = null;
+    if (wasZoomPan && !panMode) clearOverview();
   }
 
   function interrupt() {
+    stopInertia();
     stopRepeat();
     resetGesture();
     // A live candidate waiting for the blur check is still unsent input.
@@ -1316,6 +1413,8 @@
   }
 
   function pause() {
+    releaseWakeLock();
+    stopInertia();
     stopSound(session);
     if (info.open) info.close();
     if (session.sending) session.uncertain = true;
@@ -1323,6 +1422,7 @@
     saveInterruptedLine();
     setFocusMode(false);
     mark.hidden = true;
+    hideHoldRing();
     session.generation++;
     session.unchanged = 0;
     session.frameRequest?.abort();
@@ -1754,6 +1854,7 @@
   // A stopped finger still needs a current picture. Coalesce decoded
   // frames and pointer moves, with no animation loop on a still desktop.
   function refreshPreviews() {
+    updateQuality();
     if (!panMap.hidden) overviewFrame ??= requestAnimationFrame(() => {
       overviewFrame = null;
       drawPreview(overview);
@@ -1859,6 +1960,7 @@
     const inside = target.x >= 0 && target.x <= 1 && target.y >= 0 && target.y <= 1;
     if (inside !== Boolean(pick.target)) {
       panMap.toggleAttribute("data-target", inside);
+      if (inside) haptic(8);
       if (!pick.compact) panMap.dataset.locate = (inside ? "松手定位 · " : "滑入定位图 · ") + pick.percent;
     }
     pick.target = inside ? target : null;
@@ -1950,11 +2052,12 @@
     });
   }
 
-  function showTarget({ x, y }) {
+  function showTarget({ x, y, type = "tap" }) {
     session.lastTarget = { x, y, time: performance.now() };
     if (keyboardView) keyboardView.target = session.lastTarget;
     const image = imageBounds();
     const view = stage.getBoundingClientRect();
+    mark.dataset.kind = type;
     mark.style.left = image.left - view.left + x * image.width + "px";
     mark.style.top = image.top - view.top + y * image.height + "px";
     mark.hidden = false;
@@ -2144,6 +2247,10 @@
   }
 
   function scrollStroke(g, x, y) {
+    const pos = g.axis === "dx" ? x : y;
+    const samples = g.samples ??= [];
+    samples.push({ t: performance.now(), pos });
+    if (samples.length > 4) samples.shift();
     const travel = g.axis === "dx" ? g.x - x : g.y - y;
     if (!g.sign || (g.peak - travel) * g.sign >= firstStep) {
       g.sign = Math.sign(travel - g.peak);
@@ -2160,6 +2267,36 @@
       if (!send({ type: "scroll", [g.axis]: g.sign * batch, ...g.target })) break;
       ticks -= batch;
     }
+  }
+
+  function startInertia(g) {
+    if (!g || !canControl() || !g.axis || !g.sign || !g.target || !g.samples || g.samples.length < 2) return;
+    const last = g.samples.at(-1), prev = g.samples.at(-2);
+    const now = performance.now(), dt = last.t - prev.t;
+    if (now - last.t > 60 || dt < 4 || dt > 100) return;
+    const velocity = (prev.pos - last.pos) / dt;
+    if (Math.sign(velocity) !== g.sign || Math.abs(velocity) < .75) return;
+    if (g.samples.length >= 3) {
+      const earlier = g.samples.at(-3);
+      if ((earlier.pos - prev.pos) * g.sign < 0) return;
+    }
+    stopInertia();
+    const glide = inertia = { axis: g.axis, target: g.target, v: velocity, carry: 0, steps: 0 };
+    const stepMs = 48;
+    const tick = () => {
+      if (inertia !== glide || !canControl()) return stopInertia();
+      glide.v *= .8;
+      if (Math.abs(glide.v) < .22 || ++glide.steps > 8) return stopInertia();
+      glide.carry += glide.v * stepMs;
+      const whole = Math.trunc(glide.carry / wheelStep);
+      if (whole) {
+        glide.carry -= whole * wheelStep;
+        const clamped = Math.max(-maxScroll, Math.min(maxScroll, whole));
+        if (!send({ type: "scroll", [glide.axis]: clamped, ...glide.target })) return stopInertia();
+      }
+      glide.timer = setTimeout(tick, stepMs);
+    };
+    glide.timer = setTimeout(tick, stepMs);
   }
 
   // Both pointers can move in one display tick. Sample them together so
@@ -2180,6 +2317,9 @@
       const parallel = both && ax * bx + ay * by >= .5 * a * b;
       if (!parallel && span >= Math.max(both ? 10 : 28, drift * 1.2)) {
         g.mode = "pinch";
+      } else if (g.zoomPan) {
+        if (!parallel || drift < firstStep) return;
+        g.mode = "zoompan";
       } else if (g.target) {
         // Lock only when both fingers are travelling along the same axis.
         if (!both) return;
@@ -2192,6 +2332,11 @@
       }
     }
     if (g.mode === "scroll") return scrollStroke(g, now.x, now.y);
+    if (g.mode === "zoompan") {
+      setZoom(factor, { x: g.panX + now.x - g.x, y: g.panY + now.y - g.y });
+      if (session?.ready) updateOverview();
+      return;
+    }
     // Keep the desktop point under the original midpoint attached to the
     // moving midpoint, even when scaling and panning in one gesture.
     const requested = g.mode === "pinch" ? g.factor * now.distance / Math.max(1, g.distance) : g.factor;
@@ -2259,6 +2404,7 @@
     }, { passive: false });
   }
   surface.addEventListener("pointerdown", event => {
+    stopInertia();
     if (!session?.ready || document.hidden || info.open || mapDrag || event.button !== 0) return;
     // After a cancelled pinch, a replacement finger is not a fresh tap.
     if (!fingers.size && !event.isPrimary) return;
@@ -2292,13 +2438,17 @@
         return;
       }
       if (reading) return;
+      showHoldRing(start);
       gesture.hold = setTimeout(() => {
+        hideHoldRing();
         gesture.mode = "done";
+        haptic(24);
         send({ type: "right", ...start });
       }, 550);
     } else if (fingers.size === 2) {
       readingTools(false);
       hideLoupe();
+      hideHoldRing();
       clearTimeout(gesture.hold);
       clearTimeout(gesture.settle);
       if (gesture.mode === "drag") send({ type: "release" });
@@ -2307,9 +2457,10 @@
       const rect = stage.getBoundingClientRect();
       const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
       const initial = pair();
-      // Zoom only changes the hit test. A fresh two-finger stroke still
-      // scrolls the program under the midpoint unless pan was explicit.
+      // Zoomed direct touch lets two parallel fingers pan the local viewport
+      // without toggling sticky pan mode; 100%, trackpad and reading keep scroll.
       const pan = gesture.mode === "pan";
+      const zoomPan = !pan && !cursor && !reading && factor > 1 && session.control;
       const target = (gesture.mode === "tap" || gesture.mode === "move" || gesture.mode === "scroll") && start
         && (cursor || point({ clientX: initial.x, clientY: initial.y }, false, !!reading));
       // Fingers below the picture are operating the pad. Magnify the
@@ -2321,7 +2472,8 @@
         screenY = image.top + cursor.y * image.height - cy;
       }
       gesture = {
-        mode: "pair", ...initial, factor, screenX, screenY, target, pan,
+        mode: "pair", ...initial, factor, screenX, screenY, target, pan, zoomPan,
+        panX, panY, pairTapUntil: performance.now() + 300, pairMoved: false,
         anchorX: (screenX - panX) / factor,
         anchorY: (screenY - panY) / factor,
       };
@@ -2338,12 +2490,17 @@
       if (gesture.choice === choice) return;
       gesture.choice = choice;
       swipePreview.hidden = !choice;
-      if (choice) swipePreview.textContent = "松手执行 · " + choice.label;
+      if (choice) {
+        haptic(10);
+        swipePreview.textContent = "松手执行 · " + choice.label;
+      }
       return;
     }
     if (fingers.size === 2) {
       const start = gesture.a.pointerId === event.pointerId ? gesture.a : gesture.b;
-      if (Math.hypot(start.clientX - event.clientX, start.clientY - event.clientY) >= firstStep) gesture.moved = true;
+      const dist = Math.hypot(start.clientX - event.clientX, start.clientY - event.clientY);
+      if (dist >= 10) gesture.pairMoved = true;
+      if (dist >= firstStep) gesture.moved = true;
       gesture.frame ??= requestAnimationFrame(updatePair);
       return;
     }
@@ -2375,6 +2532,7 @@
         return;
       }
       clearTimeout(gesture.hold);
+      hideHoldRing();
       // The first finger can travel a little before the second lands.
       // Buffer only that small initial movement, never a click or armed drag.
       const remaining = gesture.settleUntil - performance.now();
@@ -2390,6 +2548,7 @@
       gesture.pendingMove = null;
       if (dragArmed || (!reading && !cursor && event.pointerType !== "touch")) {
         gesture.mode = "drag";
+        if (event.pointerType === "touch") haptic(14);
         send({ type: "down", ...gesture.start });
       } else if (cursor) {
         gesture.mode = "move";
@@ -2409,10 +2568,25 @@
       return;
     }
     if (cursor && (gesture?.mode === "move" || gesture?.mode === "drag")) {
+      const now = performance.now();
       const previous = gesture.last;
+      const wasPrecision = Boolean(gesture.origin);
       const next = padPosition(gesture, event);
       gesture.last = next;
-      moveAim(next.clientX - previous.clientX, next.clientY - previous.clientY);
+      let dx = next.clientX - previous.clientX, dy = next.clientY - previous.clientY;
+      if (event.pointerType === "touch" && !wasPrecision && !gesture.origin && gesture.lastMoveAt != null) {
+        const dt = now - gesture.lastMoveAt;
+        if (dt >= 4 && dt <= 80) {
+          const speed = Math.hypot(dx, dy) / dt;
+          if (speed > .75) {
+            const boost = 1 + Math.min(1.4, (speed - .75) * 1.1);
+            dx *= boost;
+            dy *= boost;
+          }
+        }
+      }
+      gesture.lastMoveAt = now;
+      moveAim(dx, dy);
       if (event.pointerType === "touch" && factor < 2.5) showLoupe(cursor);
       send({ type: "move", ...cursor });
     } else if (gesture?.mode === "drag") {
@@ -2427,7 +2601,10 @@
     if (gesture.mode === "swipe") {
       const choice = swipeChoice();
       resetGesture();
-      if (choice) runShortcut(choice.action);
+      if (choice) {
+        haptic(18);
+        runShortcut(choice.action);
+      }
       return;
     }
     if (gesture.frame != null) {
@@ -2436,16 +2613,25 @@
     }
     if (gesture?.pendingMove) moveFinger(event, true);
     if (!gesture) return;
+    const padRightTap = cursor && !reading && gesture.mode === "pair" &&
+      !gesture.moved && !gesture.pairMoved && performance.now() <= gesture.pairTapUntil;
     const action = gesture.moved && gesture.mode === "tap" ? "wait" : gesture.mode;
     const start = gesture.start;
+    const scrollGesture = action === "scroll" ? gesture : null;
     const readTap = reading && fingers.size === 1 && !gesture.moved && performance.now() < gesture.tapUntil;
     resetGesture();
     if (reading) {
       if (readTap) toggleReadingTools();
       return;
     }
+    if (padRightTap) {
+      haptic(18);
+      send({ type: "right", ...cursor });
+      return;
+    }
     if (action === "tap" && (cursor || point(event))) send({ type: "tap", ...start });
     if (action === "drag") send({ type: "up", ...(cursor || point(event, true)) });
+    if (scrollGesture) startInertia(scrollGesture);
   });
 
   for (const name of ["pointercancel", "lostpointercapture"]) {
@@ -2538,6 +2724,17 @@
       ["Ctrl+R", "历史"], ["Ctrl+C", "中断"], ["Ctrl+A", "行首"], ["Ctrl+E", "行尾"],
       ["Ctrl+U", "删行首"], ["Tab", "补全"], ["Enter", "回车"],
     ],
+    app: [
+      ["Ctrl+X", "剪切"], ["Ctrl+Y", "重做"], ["Ctrl+Shift+Z", "重做", "⌃⇧Z"],
+      ["Ctrl+W", "关标签"], ["Ctrl+T", "新标签"], ["Ctrl+Tab", "下标签", "⌃Tab"],
+      ["Ctrl+Shift+Tab", "上标签", "⌃⇧Tab"], ["Alt+Left", "后退", "Alt+←"],
+      ["Alt+Right", "前进", "Alt+→"], ["Ctrl+P", "打开"],
+      ["Ctrl+K", "命令"], ["Ctrl+D", "多选/EOF"],
+    ],
+    fn: Array.from({ length: 12 }, (_, index) => {
+      const name = "F" + (index + 1);
+      return [name, name];
+    }),
     digits: Array.from("1234567890", key => [key, key]),
     symbols: Array.from("/-_.:~|\\=@", key => [key, key]),
   };
@@ -2800,9 +2997,12 @@
   const preedit = byId("preedit");
   const liveLabel = typing.getAttribute("aria-label");
   const lineMeta = byId("line-meta");
+  const lineEnter = byId("line-enter");
   const sendLine = byId("send-line");
   const cancelLine = byId("cancel-line");
   let pendingLine = null;
+  let pendingLineEnter = false;
+  let lineAppendEnter = false;
   let lineUnconfirmed = false;
   let composing = false;
   let beforeComposition = null;
@@ -2860,11 +3060,12 @@
     keyPage("basic");
     const draft = active && session.draft;
     pendingLine = draft?.pending || null;
+    if (!pendingLine) pendingLineEnter = false;
     lineUnconfirmed = !!draft?.uncertain;
     remote.toggleAttribute("data-line-open", active);
     controls.toggleAttribute("data-line", active);
     lineMeta.hidden = !active;
-    typing.setAttribute("aria-label", active ? "编辑单行文字，发送时不附加回车" : liveLabel);
+    typing.setAttribute("aria-label", active ? (lineAppendEnter ? "编辑单行文字，发送时附加回车" : "编辑单行文字，发送时不附加回车") : liveLabel);
     typing.placeholder = active ? "输入或粘贴一行文字" : "";
     typing.setAttribute("enterkeyhint", active ? "send" : "enter");
     resetTyping();
@@ -2915,7 +3116,10 @@
     const busy = !!pendingLine;
     byId("line-count").textContent = textLength(text) + "/" + session.textLimit;
     if (!error && lineUnconfirmed) error = "上次发送未确认，请先核对电脑画面";
-    byId("line-feedback").textContent = busy ? "等待电脑确认…" : composing ? "请在手机上选词" : invalid || error || "只发送文字，不按回车";
+    byId("line-feedback").textContent = busy ? "等待电脑确认…" : composing ? "请在手机上选词"
+      : invalid || error || (lineAppendEnter ? "发送文字并按回车" : "只发送文字，不按回车");
+    lineEnter.setAttribute("aria-pressed", String(lineAppendEnter));
+    lineEnter.disabled = busy;
     lineMeta.toggleAttribute("data-error", !busy && !!(invalid || error));
     typing.setAttribute("aria-invalid", String(!!invalid));
     sendLine.disabled = busy || composing || !text || !!invalid;
@@ -2923,11 +3127,14 @@
     fitLine();
   }
   function finishLine(action, code) {
+    const appendEnter = pendingLineEnter;
     pendingLine = null;
+    pendingLineEnter = false;
     lineUnconfirmed = !code || code >= 500;
     if (code === 204) {
       if (typing.value === action.text && !composing) lineMode(false);
       else updateLine();
+      if (appendEnter && canControl()) send({ type: "key", key: "Enter" });
     } else {
       updateLine(code === 422 ? "请核对电脑输入，检查键盘布局或分段发送" : "未确认发送，请检查电脑画面");
     }
@@ -2938,7 +3145,11 @@
     // Keep an explicit line distinct from live typing, even behind a slow
     // request. Only its own acknowledgement can clear the matching draft.
     pendingLine = { type: "text", text: typing.value };
-    if (!send(pendingLine)) pendingLine = null;
+    pendingLineEnter = lineAppendEnter;
+    if (!send(pendingLine)) {
+      pendingLine = null;
+      pendingLineEnter = false;
+    }
     updateLine();
   }
   function openEditor() {
@@ -2947,12 +3158,18 @@
     typing.focus({ preventScroll: true });
     lineMode(true);
   }
+  lineEnter.addEventListener("click", () => {
+    if (pendingLine || !controls.hasAttribute("data-line")) return;
+    lineAppendEnter = !lineAppendEnter;
+    typing.setAttribute("aria-label", lineAppendEnter ? "编辑单行文字，发送时附加回车" : "编辑单行文字，发送时不附加回车");
+    updateLine();
+  });
   editLine.addEventListener("click", openEditor);
   cancelLine.addEventListener("click", () => lineMode(false));
   sendLine.addEventListener("click", submitLine);
   function fitKeyboard() {
     const viewport = window.visualViewport;
-    if (!viewport || viewport.scale !== 1 || !viewport.height) return;
+    if (!viewport || Math.abs(viewport.scale - 1) >= .02 || !viewport.height) return;
     // Some mobile keyboards cover the layout viewport. Use the same
     // visible area for pairing, the session sheet and the remote IME.
     const body = document.body;
@@ -3005,11 +3222,13 @@
     keyboard.setAttribute("aria-pressed", "false");
   });
   const navigation = new Set(["Enter", "Backspace", "Delete", "Escape", "Tab",
-    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"]);
   typing.addEventListener("keydown", event => {
-    if (composing || event.isComposing || event.keyCode === 229 || event.metaKey || event.altKey) return;
+    if (composing || event.isComposing || event.keyCode === 229 || event.metaKey) return;
     let name = event.key;
     if (controls.hasAttribute("data-line")) {
+      if (event.altKey) return;
       if (name === "Escape" || name === "Enter") {
         event.preventDefault();
         if (name === "Escape" && !pendingLine) lineMode(false);
@@ -3017,12 +3236,22 @@
       }
       return;
     }
-    if (event.ctrlKey) {
-      if (event.shiftKey) return;
-      if (name === " ") name = "Space";
-      else if (/^[aczfs]$/i.test(name)) name = name.toUpperCase();
-      else if (!["ArrowLeft", "ArrowRight", "Backspace"].includes(name)) return;
-      name = "Ctrl+" + name;
+    if (event.altKey) {
+      if (event.ctrlKey || event.shiftKey) return;
+      if (name === "ArrowLeft") name = "Alt+Left";
+      else if (name === "ArrowRight") name = "Alt+Right";
+      else return;
+    } else if (event.ctrlKey) {
+      if (event.shiftKey) {
+        if (/^[cvz]$/i.test(name)) name = "Ctrl+Shift+" + name.toUpperCase();
+        else if (name === "Tab") name = "Ctrl+Shift+Tab";
+        else return;
+      } else {
+        if (name === " ") name = "Space";
+        else if (/^[acdefklprstuvwxyz]$/i.test(name)) name = name.toUpperCase();
+        else if (!["ArrowLeft", "ArrowRight", "Backspace", "Tab"].includes(name)) return;
+        name = "Ctrl+" + name;
+      }
     } else if (event.shiftKey) {
       name = "Shift+" + (name === " " ? "Space" : name);
       if (!banks.shift.some(([shortcut]) => shortcut === name)) return;
@@ -3126,6 +3355,48 @@
     if (!event.inputType?.startsWith("delete")) sendText(text);
   });
 
+  function dismissPhoneLayer() {
+    if (info.open) {
+      info.close();
+      return true;
+    }
+    if (locating) {
+      finishLocate();
+      return true;
+    }
+    if (remote.hasAttribute("data-typing")) {
+      typing.blur();
+      return true;
+    }
+    if (!toolTabs.hidden || !jwmGroups.hidden) {
+      selectKeyPage("basic");
+      return true;
+    }
+    if (remote.hasAttribute("data-focus")) {
+      setFocusMode(false);
+      return true;
+    }
+    if (dragArmed) {
+      armDrag(false);
+      return true;
+    }
+    if (panMode) {
+      setPanMode(false);
+      return true;
+    }
+    if (factor > 1) {
+      setZoom(1);
+      return true;
+    }
+    return false;
+  }
+  window.addEventListener("popstate", event => {
+    if (location.hash || !session) return;
+    if (!event.state?.jwmPhone && dismissPhoneLayer()) {
+      try { history.pushState({ jwmPhone: true }, "", location.pathname); } catch {}
+    }
+  });
+
   window.addEventListener("blur", interrupt);
   window.addEventListener("resize", () => {
     finishLocate();
@@ -3148,6 +3419,7 @@
       pause();
       state("paused", "已暂停");
     } else {
+      acquireWakeLock();
       state("connecting", "正在连接");
       poll(session);
     }

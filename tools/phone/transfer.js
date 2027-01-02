@@ -12,7 +12,14 @@ function encode(bytes) {
   return btoa(text);
 }
 
-export function mount(request, imageSize) {
+function decode(text) {
+  const raw = atob(text);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+export function mount(request, imageSize, hooks) {
   const panel = $("transfer-panel");
   const text = $("clipboard-text");
   const preview = $("clipboard-preview");
@@ -24,7 +31,7 @@ export function mount(request, imageSize) {
   const message = value => { $("transfer-message").textContent = value; };
   const handlers = new AbortController();
   const on = (id, event, handler) => $(id).addEventListener(event, handler, { signal: handlers.signal });
-  let task, fileUrl;
+  let task, taskKind = null, fileUrl;
   function cleanFile() {
     if (fileUrl) URL.revokeObjectURL(fileUrl);
     fileUrl = null;
@@ -38,6 +45,7 @@ export function mount(request, imageSize) {
     for (const button of panel.querySelectorAll("button:not(#stop-file)")) button.disabled = value;
     text.readOnly = value;
     if (!value) progress.hidden = true;
+    hooks?.onBusy?.(value && taskKind === "file");
   }
   function report(name, amount, size) {
     progress.hidden = false;
@@ -45,9 +53,10 @@ export function mount(request, imageSize) {
     message(name + " · " + imageSize(amount) + " / " + imageSize(size));
   }
 
-  async function run(action) {
+  async function run(action, kind = "file") {
     if (task || handlers.signal.aborted) return;
     const controller = task = new AbortController();
+    taskKind = kind;
     const { signal } = controller;
     busy(true);
     message("正在传输…");
@@ -74,6 +83,7 @@ export function mount(request, imageSize) {
     } finally {
       if (controller === task) {
         task = null;
+        taskKind = null;
         busy(false);
       }
     }
@@ -142,7 +152,7 @@ export function mount(request, imageSize) {
       else message("已取回，点“复制到手机”可在其他应用粘贴");
       // Keep the retry button above the sticky status on short screens.
       preview.scrollIntoView({ block: "nearest" });
-    });
+    }, "clipboard");
   }
   on("clipboard-receive", "click", () => receive(true));
   on("clipboard-get", "click", () => receive(false));
@@ -153,7 +163,7 @@ export function mount(request, imageSize) {
       if (!clipboardOpen()) return;
       if (copied) message("已复制到手机，可在其他应用粘贴");
       else manualCopy();
-    });
+    }, "clipboard");
   });
   on("clipboard-send", "click", () => {
     if (!clipboardOpen()) return;
@@ -163,39 +173,45 @@ export function mount(request, imageSize) {
     run(async api => {
       await api("/clipboard", { op: "write", text: value });
       message("已发送到电脑剪贴板，在电脑中粘贴即可");
-    });
+    }, "clipboard");
   });
   on("upload-file", "click", () => picker.click());
   on("upload-picker", "change", () => {
-    const file = picker.files[0];
+    const files = Array.from(picker.files || []);
     picker.value = "";
-    if (!file) return;
-    if (file.size > limit) return message("请选择不超过 64 MiB 的文件");
+    if (!files.length) return;
+    if (files.some(file => file.size > limit)) return message("请选择不超过 64 MiB 的文件");
     cleanFile();
     run(async api => {
-      const { name, size } = file;
-      const { id, chunk } = await api("/files", { op: "begin", name, size });
-      if (!Number.isInteger(chunk) || chunk < 1024 || chunk > 131072) throw new Error();
-      let done = false;
-      try {
-        report(name, 0, size);
-        let block = Math.min(chunk, 32768);
-        for (let offset = 0; offset < size;) {
-          const start = performance.now();
-          const bytes = new Uint8Array(await file.slice(offset, offset + block).arrayBuffer());
-          if (!bytes.length) throw new Error();
-          await api("/files", { op: "append", id, offset, data: encode(bytes) });
-          offset += bytes.length;
-          report(name, offset, size);
-          block = Math.min(chunk, Math.max(8192, Math.floor(bytes.length * 700 / Math.max(1, performance.now() - start))));
+      for (let index = 0; index < files.length; index++) {
+        const file = files[index];
+        const { name, size } = file;
+        const label = files.length > 1 ? `[${index + 1}/${files.length}] ${name}` : name;
+        const { id, chunk } = await api("/files", { op: "begin", name, size });
+        if (!Number.isInteger(chunk) || chunk < 1024 || chunk > 131072) throw new Error();
+        let done = false;
+        try {
+          report(label, 0, size);
+          let block = Math.min(chunk, 32768);
+          for (let offset = 0; offset < size;) {
+            const start = performance.now();
+            const bytes = new Uint8Array(await file.slice(offset, offset + block).arrayBuffer());
+            if (!bytes.length) throw new Error();
+            await api("/files", { op: "append", id, offset, data: encode(bytes) });
+            offset += bytes.length;
+            report(label, offset, size);
+            block = Math.min(chunk, Math.max(8192, Math.floor(bytes.length * 700 / Math.max(1, performance.now() - start))));
+          }
+          await api("/files", { op: "finish", id });
+          done = true;
+        } finally {
+          if (!done) request("/files", { op: "cancel", id }).catch(() => {});
         }
-        await api("/files", { op: "finish", id });
-        done = true;
-        message(name + " 已存入电脑的 JWM Remote/Inbox");
-      } finally {
-        if (!done) request("/files", { op: "cancel", id }).catch(() => {});
       }
-    });
+      message(files.length > 1
+        ? `已上传 ${files.length} 个文件到电脑的 JWM Remote/Inbox`
+        : files[0].name + " 已存入电脑的 JWM Remote/Inbox");
+    }, "file");
   });
   on("stop-file", "click", () => task?.abort());
 
@@ -209,7 +225,7 @@ export function mount(request, imageSize) {
       do {
         const part = await api("/files", { op: "download", name, version, offset });
         if (part.size !== size || part.data.length > 180000) throw new Error();
-        const bytes = Uint8Array.from(atob(part.data), c => c.charCodeAt(0));
+        const bytes = decode(part.data);
         if ((!bytes.length && size) || bytes.length > size - offset) throw new Error();
         parts.push(bytes);
         offset += bytes.length;
@@ -221,7 +237,7 @@ export function mount(request, imageSize) {
       save.textContent = "保存到手机 · " + name;
       save.hidden = false;
       message("下载完成，点上方链接保存文件");
-    });
+    }, "file");
   }
   on("list-files", "click", () => run(async api => {
     cleanFile();
@@ -235,17 +251,25 @@ export function mount(request, imageSize) {
       outbox.append(button);
     }
     message(files.length ? "点文件名下载" : "发件箱为空，把文件放到电脑的 JWM Remote/Outbox 即可");
-  }));
+  }, "file"));
 
-  return () => {
-    handlers.abort();
-    task?.abort();
-    task = null;
-    busy(false);
-    cleanFile();
-    clearPreview();
-    picker.value = text.value = "";
-    outbox.replaceChildren();
-    message("");
+  return {
+    isBusy: () => !!task && taskKind === "file",
+    hide() {
+      clearPreview();
+      if (task && taskKind === "clipboard") task.abort();
+    },
+    destroy() {
+      handlers.abort();
+      task?.abort();
+      task = null;
+      taskKind = null;
+      busy(false);
+      cleanFile();
+      clearPreview();
+      picker.value = text.value = "";
+      outbox.replaceChildren();
+      message("");
+    },
   };
 }

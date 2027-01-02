@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter, once } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
-const { chromium } = require("playwright");
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 
 const assets = path.resolve(__dirname, "../tools/phone/terminal");
 const origin = "https://jterm.invalid";
@@ -3282,9 +3282,53 @@ async function recovery(page, fixture) {
   console.log("ok  stale frame, retired view, network handoff, revoked session, unconfirmed disconnect");
 }
 
+async function wakeLock(page, fixture) {
+  await page.addInitScript(() => {
+    const state = window.wakeTest = { requests: 0, active: 0 };
+    Object.defineProperty(navigator, "wakeLock", {
+      configurable: true,
+      value: {
+        async request(type) {
+          state.requests++;
+          state.active++;
+          const listeners = [];
+          return {
+            type, released: false,
+            addEventListener(name, fn) { if (name === "release") listeners.push(fn); },
+            async release() {
+              if (this.released) return;
+              this.released = true;
+              state.active--;
+              for (const fn of listeners) fn();
+            },
+          };
+        },
+      },
+    });
+  });
+  await connect(page, fixture);
+  assert.equal(await page.evaluate(() => wakeTest.active), 1);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.equal(await page.evaluate(() => wakeTest.active), 0);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  assert.equal(await page.evaluate(() => wakeTest.active), 1);
+  await page.click("#exit");
+  await page.click("#sheet button.danger");
+  await page.locator("#login").waitFor();
+  assert.equal(await page.evaluate(() => wakeTest.active), 0);
+  console.log("ok  screen wake lock acquired on connect, released on pause/leave, re-acquired on resume");
+}
+
 async function run() {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
   try {
+    await new Fixture("/terminal", true).run(browser, wakeLock);
     await new Fixture("/terminal", true).run(browser, openFromEmpty);
     await new Fixture("/terminal", true).run(browser, nativeTabs);
     await new Fixture("/terminal", true).run(browser, backgroundTabReceipt);

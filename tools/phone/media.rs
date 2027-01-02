@@ -280,9 +280,17 @@ impl Video {
         let mut data = Vec::new();
         match sample(&self.subscription, self.revision)? {
             Reply::Pixels(revision, image) => {
-                if self.encoder.is_none() || self.preset != preset {
-                    self.encoder = Some(PhoneVideo::new(preset)?);
+                if self.preset != preset {
+                    if !self
+                        .encoder
+                        .as_mut()
+                        .is_some_and(|encoder| encoder.set_preset(preset))
+                    {
+                        self.encoder = Some(PhoneVideo::new(preset)?);
+                    }
                     self.preset = preset;
+                } else if self.encoder.is_none() {
+                    self.encoder = Some(PhoneVideo::new(preset)?);
                 }
                 let encoder = self.encoder.as_mut().unwrap();
                 // If rate control skipped the frame, keep requesting the
@@ -564,5 +572,58 @@ mod tests {
         }
         assert_eq!(budget.preset, VideoPreset::Normal);
         assert!(budget.pending.is_empty());
+    }
+
+    #[test]
+    fn same_dimension_preset_switch_emits_delta_while_resolution_change_emits_idr() {
+        let sub = Subscription::new(false);
+        let mut video = Video::new(sub.clone());
+        let mut image = image::RgbImage::from_pixel(320, 180, image::Rgb([16, 24, 32]));
+        let mut now = video.start;
+
+        let poll_frame = |video: &mut Video, now: Instant, rev: u64, img: &image::RgbImage| {
+            let shared = Arc::new(img.clone());
+            let packet = video
+                .poll_at(now, |_, _| Ok(Reply::Pixels(rev, shared.clone())))
+                .unwrap()
+                .unwrap();
+            let kind = u16::from_be_bytes([packet[16], packet[17]]);
+            let fps = u16::from_be_bytes([packet[18], packet[19]]);
+            let kbps = u32::from_be_bytes([packet[20], packet[21], packet[22], packet[23]]);
+            (kind, fps, kbps)
+        };
+
+        // Initial Normal frame must be an IDR (kind 1).
+        assert_eq!(poll_frame(&mut video, now, 1, &image), (1, 30, 3800));
+
+        // Promote to Smooth (same 1280x960 max bounds): must emit a delta (kind 2).
+        sub.budget.lock().unwrap().preset = VideoPreset::Smooth;
+        now += Duration::from_millis(60);
+        for x in 10..30 {
+            for y in 10..30 {
+                image.put_pixel(x, y, image::Rgb([220, 200, 180]));
+            }
+        }
+        assert_eq!(poll_frame(&mut video, now, 2, &image), (2, 60, 6000));
+
+        // Downgrade back to Normal (same bounds): must still emit a delta (kind 2).
+        sub.budget.lock().unwrap().preset = VideoPreset::Normal;
+        now += Duration::from_millis(60);
+        for x in 40..60 {
+            for y in 10..30 {
+                image.put_pixel(x, y, image::Rgb([40, 200, 120]));
+            }
+        }
+        assert_eq!(poll_frame(&mut video, now, 3, &image), (2, 30, 3800));
+
+        // Downgrade to Reduced (different bounds): must recreate encoder and emit IDR (kind 1).
+        sub.budget.lock().unwrap().preset = VideoPreset::Reduced;
+        now += Duration::from_millis(60);
+        for x in 70..90 {
+            for y in 10..30 {
+                image.put_pixel(x, y, image::Rgb([200, 60, 80]));
+            }
+        }
+        assert_eq!(poll_frame(&mut video, now, 4, &image), (1, 24, 1400));
     }
 }
