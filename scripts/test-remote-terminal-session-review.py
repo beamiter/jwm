@@ -102,6 +102,10 @@ class Source:
                                  revision=revision, history_cursor='older')
                     if version == 2:
                         frame.update(alternate=True, history=0, history_cursor='')
+                        frame['rows'][3] = [['宽' * 52 + 'FL', 5, -1, 0],
+                                            ['ASH 结果', 4, -1, 1]]
+                    if version in (3, 4):
+                        frame['rows'][25 - version] = [['持续输出', version, -1, 0]]
                     reply = (dict(status='unchanged') if req['known'] == revision
                              else dict(status='frame', frame=frame))
                 elif req['op'] == 'history':
@@ -160,6 +164,27 @@ def quotation(screen, source, call, sid):
     print('ok  ASCII case toggle, quote into unarmed draft, no automatic publication or write')
 
 
+def find_frames(screen, source, call, sid):
+    screen.see('本地只读', 'row-447', keys=REPLAY)
+    screen.see('跨帧搜索', '1/1', '持续输出', keys='/持续输出')
+    screen.see('本地只读', 'row-447', keys='\x1b')
+    screen.see('跨帧搜索', '无匹配', keys='/flash')
+    screen.see('1/1', '备用屏', 'FLASH 结果', keys='\t')
+    # Neither a queued End after jumping nor a Return after quoting may
+    # reach the live screen, a proposal, or a terminal write.
+    screen.see('本地只读', '行 4 列 105', '备用屏', 'FLASH 结果', keys='\r' + END + DISCARD)
+    screen.see('回放搜索', '1/1 行', 'FLASH 结果', keys=SEARCH + '结果')
+    screen.see('本地只读', '行 4', 'FLASH 结果', keys='\x1b')
+    screen.see('跨帧搜索', '1/1', 'FLASH 结果', keys='/结果')
+    screen.see('已引用到草稿', '返回镜像', keys=COPY + DISCARD)
+    assert 'FLASH 结果' in screen.lines[-2]
+    screen.see('返回镜像', keys='\x15', until=lambda _: 'FLASH 结果' not in screen.lines[-2])
+    screen.see('直接输入', 'row-547', keys=BOARD)
+    assert source.history == ['older'] and not source.writes
+    assert call('status', sid)['proposal_count'] == 2
+    print('ok  replay-wide search, scroll deduplication, alternate grid jump and safe quote')
+
+
 def replay(screen, source, call, sid):
     source.version = 2
     screen.see('直接输入', 'row-347')
@@ -178,6 +203,7 @@ def replay(screen, source, call, sid):
     assert 'EDGE' in screen.lines[-2]
     screen.see('返回镜像', keys='\x15', until=lambda _: 'EDGE' not in screen.lines[-2])
     screen.see('直接输入', 'row-547', keys=BOARD)
+    find_frames(screen, source, call, sid)
     screen.see('本地只读', 'row-447', keys=REPLAY)
     screen.see('本地只读', 'row-547', '1/1', keys='\x15')
     screen.see('直接输入', 'row-547', keys=END + DISCARD)

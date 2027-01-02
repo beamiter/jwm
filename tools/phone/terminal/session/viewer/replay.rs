@@ -4,7 +4,8 @@
 //! inputs, proposals, labels or extra network round trips are needed.
 use super::super::stream::Mapping;
 use super::*;
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use ui::Tone;
 
@@ -48,7 +49,225 @@ impl Snapshot {
     }
 }
 
+// The replay range is pinned throughout this overlay. Keep compact row
+// coordinates only, never another copy of the recording or extra Rc owners.
+const _: () = assert!(MAX_FRAMES <= 256 && wire::MAX_ROWS <= 256);
+
+#[derive(Clone, Copy)]
+struct Location {
+    frame: u8,
+    row: u8,
+}
+
+impl Location {
+    fn text(self, frames: &VecDeque<Snapshot>) -> Cow<'_, str> {
+        let row = &frames[self.frame as usize].rows[self.row as usize];
+        match row.as_ref() {
+            [] => Cow::Borrowed(""),
+            [run] => Cow::Borrowed(&run.0),
+            runs => Cow::Owned(runs.iter().map(|r| r.0.as_str()).collect()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    at: Location,
+    byte: usize,
+}
+
+#[derive(Default)]
+struct Finder {
+    query: search::Query,
+    candidates: Vec<Location>,
+    hits: Vec<Hit>,
+    selected: usize,
+    can_quote: bool,
+    message: String,
+}
+
+impl Finder {
+    fn new(frames: &VecDeque<Snapshot>, role: Role) -> Self {
+        // Count lines across just two adjacent screens. Collapse a row
+        // through cursor/colour changes and scrolling while preserving two
+        // identical lines in one frame, and a later reappearance after a gap.
+        let mut newer = HashMap::<Cow<'_, str>, usize>::new();
+        let mut current = HashMap::new();
+        let mut candidates = Vec::new();
+        for (frame, shot) in frames.iter().enumerate().rev() {
+            if frames
+                .get(frame + 1)
+                .is_some_and(|s| s.alternate != shot.alternate)
+            {
+                newer.clear();
+            }
+            for row in (0..shot.rows.len()).rev() {
+                let at = Location {
+                    frame: frame as u8,
+                    row: row as u8,
+                };
+                let text = at.text(frames);
+                if text.is_empty() {
+                    continue;
+                }
+                let seen = newer.get(&text).copied().unwrap_or(0);
+                let occurrences = current.entry(text).or_default();
+                *occurrences += 1;
+                if *occurrences > seen {
+                    candidates.push(at);
+                }
+            }
+            std::mem::swap(&mut newer, &mut current);
+            current.clear();
+        }
+        Self {
+            candidates,
+            can_quote: role != Role::View,
+            ..Self::default()
+        }
+    }
+
+    fn key(&mut self, frames: &VecDeque<Snapshot>, event: Event, height: usize) {
+        self.message.clear();
+        let last = self.hits.len().saturating_sub(1);
+        let page = height.saturating_sub(2).max(1);
+        self.selected = match event {
+            Event::Key(Key::Up) => (self.selected + 1).min(last),
+            Event::Key(Key::Down) => self.selected.saturating_sub(1),
+            Event::Key(Key::PageUp) => (self.selected + page).min(last),
+            Event::Key(Key::PageDown) => self.selected.saturating_sub(page),
+            Event::Key(Key::Home) => last,
+            Event::Key(Key::End) => 0,
+            other => {
+                let old_len = self.query.text.len();
+                if !self.query.edit(other, &mut self.message) {
+                    return;
+                }
+                if self.query.text.is_empty() {
+                    self.hits.clear();
+                } else {
+                    let mut matcher = self.query.matcher();
+                    let mut find =
+                        |at: Location| matcher(&at.text(frames)).map(|byte| Hit { at, byte });
+                    if old_len != 0 && self.query.text.len() > old_len {
+                        // Appending can only narrow the previous result set.
+                        self.hits.retain_mut(|hit| {
+                            if let Some(next) = find(hit.at) {
+                                *hit = next;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    } else {
+                        self.hits.clear();
+                        self.hits
+                            .extend(self.candidates.iter().copied().filter_map(find));
+                    }
+                }
+                0
+            }
+        };
+    }
+
+    fn lines(
+        &self,
+        frames: &VecDeque<Snapshot>,
+        cursor: &Cursor,
+        (cols, rows): (usize, usize),
+    ) -> Vec<String> {
+        let width = cols.saturating_sub(1);
+        let height = rows.saturating_sub(2);
+        let mut count = if self.query.text.is_empty() {
+            format!("{} 帧", frames.len())
+        } else if self.hits.is_empty() {
+            "无匹配".into()
+        } else {
+            format!("{}/{}", self.selected + 1, self.hits.len())
+        };
+        if cursor.new_output && width >= 46 {
+            count.push_str(" · 新输出");
+        }
+        let label = if width >= 32 {
+            "跨帧搜索"
+        } else {
+            "跨帧"
+        };
+        let mut lines = vec![self.query.header(width, label, count)];
+        if rows > 1 {
+            let start = self
+                .selected
+                .saturating_sub(height / 2)
+                .min(self.hits.len().saturating_sub(height));
+            for i in (start..(start + height).min(self.hits.len())).rev() {
+                let Hit { at, byte } = self.hits[i];
+                let shot = &frames[at.frame as usize];
+                let age = cursor.opened.duration_since(shot.at).as_secs_f32();
+                let n = usize::from(at.frame) + 1;
+                let row = usize::from(at.row) + 1;
+                let screen = if shot.alternate {
+                    "备用屏"
+                } else {
+                    "主屏"
+                };
+                let meta = match width {
+                    0..=17 => String::new(),
+                    18..=49 => format!("{n}:{row} "),
+                    _ => format!("帧 {n} · 行 {row}  −{age:.2}s  {screen}  "),
+                };
+                let text = at.text(frames);
+                let free = width.saturating_sub(meta.width() + 2);
+                let left = text[..byte].width().saturating_sub(free / 4);
+                let excerpt = slice(&text, left, free);
+                let (mark, tone) = if i == self.selected {
+                    ("›", Tone::Alert)
+                } else {
+                    (" ", Tone::Body)
+                };
+                lines.push(ui::style(
+                    tone,
+                    &ui::fit(&format!("{mark} {meta}{excerpt}"), width),
+                ));
+            }
+            if self.hits.is_empty() && height > 0 {
+                let hint = if self.query.text.is_empty() {
+                    " 输入关键词检索全部回放帧，连续重复的行只列一次"
+                } else {
+                    " 未找到匹配行，Tab 切换英文大小写匹配"
+                };
+                lines.push(ui::style(Tone::Hint, &ui::fit(hint, width)));
+            }
+            lines.resize(rows - 1, String::new());
+            let footer = if self.message.is_empty() {
+                ui::hints(
+                    width,
+                    &[
+                        "Enter 定位",
+                        "Esc 返回",
+                        "↑↓ 匹配",
+                        if self.can_quote && !self.hits.is_empty() {
+                            "^Y 引用"
+                        } else {
+                            ""
+                        },
+                        "Tab Aa",
+                        "^U 清空",
+                        "PgUp/PgDn 翻页",
+                    ],
+                )
+            } else {
+                ui::fit(&self.message, width)
+            };
+            lines.push(ui::style(Tone::Bar, &footer));
+        }
+        lines
+    }
+}
+
 struct Cursor {
+    finder: Option<Finder>,
+    // Keep the cell position, independent of the window size at selection.
+    landed: Option<(Location, usize)>,
     opened: Instant,
     index: usize,
     pan: Option<(usize, usize)>,
@@ -67,6 +286,10 @@ impl Replay {
         self.cursor.is_some()
     }
 
+    pub(super) fn searching(&self) -> bool {
+        self.cursor.as_ref().is_some_and(|c| c.finder.is_some())
+    }
+
     pub(super) fn close(&mut self) {
         self.cursor = None;
     }
@@ -74,6 +297,8 @@ impl Replay {
     pub(super) fn open(&mut self, frame: &wire::Frame, now: Instant) {
         self.observe(frame, None, now);
         self.cursor = Some(Cursor {
+            finder: None,
+            landed: None,
             opened: now,
             index: self.frames.len().saturating_sub(2),
             pan: None,
@@ -141,12 +366,17 @@ impl Replay {
     fn viewport(&self, (cols, rows): (usize, usize)) -> (usize, usize) {
         let shot = self.current();
         let height = rows.saturating_sub(2);
-        let (top, left) = self
-            .cursor
-            .as_ref()
-            .unwrap()
-            .pan
-            .unwrap_or_else(|| mirror::viewport(&shot.rows, cols, height, shot.alternate));
+        let cursor = self.cursor.as_ref().unwrap();
+        let (top, left) = if let Some((at, column)) = cursor.landed {
+            (
+                usize::from(at.row).saturating_sub(height / 2),
+                column.saturating_sub(cols / 4),
+            )
+        } else {
+            cursor
+                .pan
+                .unwrap_or_else(|| mirror::viewport(&shot.rows, cols, height, shot.alternate))
+        };
         (
             top.min(shot.rows.len().saturating_sub(height)),
             left.min(shot.cols.saturating_sub(cols)),
@@ -164,7 +394,9 @@ impl Replay {
             Key::Home => 0,
             Key::Up | Key::Down | Key::Tab | Key::BackTab => {
                 let (top, left) = self.viewport(size);
-                self.cursor.as_mut().unwrap().pan = Some(match key {
+                let cursor = self.cursor.as_mut().unwrap();
+                cursor.landed = None;
+                cursor.pan = Some(match key {
                     Key::Up => (top.saturating_sub(1), left),
                     Key::Down => (top + 1, left),
                     Key::Tab => (top, left + 8),
@@ -177,6 +409,7 @@ impl Replay {
         cursor.index = next.min(self.frames.len() - 1);
         if cursor.index != index {
             cursor.pan = None;
+            cursor.landed = None;
         }
     }
 
@@ -184,6 +417,9 @@ impl Replay {
         let width = cols.saturating_sub(1);
         let height = rows.saturating_sub(2);
         let cursor = self.cursor.as_ref().unwrap();
+        if let Some(finder) = &cursor.finder {
+            return finder.lines(&self.frames, cursor, size);
+        }
         let shot = self.current();
         let age = cursor.opened.duration_since(shot.at).as_secs_f32();
         let update = if cursor.new_output { "新输出  " } else { "" };
@@ -191,7 +427,10 @@ impl Replay {
         let crop = if shot.clipped { "  裁剪" } else { "" };
         let count = self.frames.len();
         let n = cursor.index + 1;
-        let text = format!(" {update}{n}/{count}  −{age:.2}s{screen}{crop}");
+        let line = cursor.landed.map_or_else(String::new, |(at, column)| {
+            format!(" · 行 {} 列 {}", usize::from(at.row) + 1, column + 1)
+        });
+        let text = format!(" {update}{n}/{count}{line}  −{age:.2}s{screen}{crop}");
         let mut lines = vec![chrome::bar(
             width,
             if cursor.new_output {
@@ -214,7 +453,18 @@ impl Replay {
                     .iter()
                     .skip(top)
                     .take(height)
-                    .map(|row| paint(row, left, cols)),
+                    .enumerate()
+                    .map(|(i, row)| {
+                        if let Some((at, _)) = cursor.landed
+                            && usize::from(at.row) == top + i
+                        {
+                            return ui::style(
+                                Tone::Alert,
+                                slice(&at.text(&self.frames), left, cols),
+                            );
+                        }
+                        paint(row, left, cols)
+                    }),
             );
             lines.resize(rows - 1, String::new());
             lines.push(ui::style(
@@ -223,6 +473,7 @@ impl Replay {
                     width,
                     &[
                         "←→ 逐帧",
+                        "/ 搜全部帧",
                         "^F 搜本帧",
                         "↑↓ 逐行",
                         "PgUp/PgDn 跳十帧",
@@ -239,7 +490,43 @@ impl Replay {
 
 impl View {
     pub(super) fn replay_key(&mut self, state: &State, event: Event, size: (usize, usize)) {
+        let cursor = self.replay.cursor.as_mut().unwrap();
+        let frames = &self.replay.frames;
+        if let Some(finder) = &mut cursor.finder {
+            match event {
+                Event::Control('q' | '}') => self.quit = true,
+                Event::Control('c') | Event::Key(Key::Escape) => cursor.finder = None,
+                Event::Key(Key::Enter) => {
+                    if let Some(&hit) = finder.hits.get(finder.selected) {
+                        cursor.index = usize::from(hit.at.frame);
+                        cursor.pan = None;
+                        let column = hit.at.text(frames)[..hit.byte].width();
+                        cursor.landed = Some((hit.at, column));
+                        cursor.finder = None;
+                    }
+                }
+                Event::Control('y') => {
+                    let line = finder.hits.get(finder.selected).map(|h| h.at.text(frames));
+                    if search::quote(
+                        line.as_deref(),
+                        finder.can_quote,
+                        &mut self.draft,
+                        &mut finder.message,
+                    ) {
+                        self.show_board(None, false);
+                        self.notice = "已引用到草稿，尚未发布".into();
+                    }
+                }
+                other => finder.key(frames, other, size.1),
+            }
+            return;
+        }
         match event {
+            Event::Text(text) if text.starts_with('/') => {
+                let mut finder = Finder::new(frames, state.role);
+                finder.key(frames, Event::Text(text[1..].into()), size.1);
+                cursor.finder = Some(finder);
+            }
             Event::Control('q' | '}') => self.quit = true,
             Event::Control('n' | 'c') | Event::Key(Key::Escape | Key::End) => self.replay.close(),
             Event::Control('f') => {
@@ -311,6 +598,7 @@ mod tests {
             id: session.id.clone(),
             base: before.revision.clone(),
             members: session.members.clone(),
+            presence: None,
             focus: None,
             turn: session.turn,
             proposals: None,
@@ -431,6 +719,156 @@ mod tests {
                 let lines = replay.lines((w, h));
                 assert_eq!(lines.len(), h);
                 assert!(lines.iter().all(|l| cells(l) <= w));
+            }
+        }
+    }
+
+    #[test]
+    fn search_counts_reappearances_but_collapses_repeated_scrolling_rows() {
+        let now = Instant::now();
+        let mut frame = state(Role::View).frame.unwrap();
+        let mut replay = Replay::default();
+        for (i, names) in [
+            ["A", "A", "B"],
+            ["C", "A", "A"],
+            ["B", "C", "A"],
+            ["A", "B", "C"],
+            ["D", "B", "C"],
+            ["D", "A", "C"],
+            ["D", "A", "C"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            frame.revision = format!("{i:016x}");
+            frame.history_cursor.clear();
+            frame.alternate = i == 6;
+            frame.rows = names
+                .iter()
+                .map(|name| {
+                    if i % 2 == 0 {
+                        vec![Run(format!("结果 {name}"), 5, -1, 0)]
+                    } else {
+                        vec![
+                            Run("结果 ".into(), 5, -1, 0),
+                            Run(name.to_string(), 3, -1, 16),
+                        ]
+                    }
+                })
+                .collect();
+            replay.observe(&frame, None, now);
+        }
+        let mut finder = Finder::new(&replay.frames, Role::View);
+        finder.key(&replay.frames, Event::Text("结果".into()), 4);
+        let all = finder.hits.len();
+        finder.key(&replay.frames, Event::Text(" a".into()), 4);
+        assert!(finder.hits.is_empty());
+        finder.key(&replay.frames, Event::Key(Key::Tab), 4);
+        let positions: Vec<_> = finder.hits.iter().map(|h| (h.at.frame, h.at.row)).collect();
+        assert_eq!(positions, [(6, 1), (5, 1), (3, 0), (1, 1)]);
+        for (key, selected) in [
+            (Key::Up, 1),
+            (Key::Down, 0),
+            (Key::PageUp, 2),
+            (Key::PageDown, 0),
+            (Key::Home, 3),
+            (Key::End, 0),
+        ] {
+            finder.key(&replay.frames, Event::Key(key), 4);
+            assert_eq!(finder.selected, selected);
+        }
+        finder.key(&replay.frames, Event::Key(Key::Backspace), 4);
+        assert_eq!(finder.hits.len(), all);
+        finder.key(&replay.frames, Event::Text("B".into()), 4);
+        assert_eq!(finder.hits.len(), 2);
+        finder.key(&replay.frames, Event::Control('u'), 4);
+        assert!(finder.hits.is_empty());
+        for text in ["line\nbreak".into(), "x".repeat(257), "\x1b[2J".into()] {
+            finder.key(&replay.frames, Event::Text(text), 4);
+            assert!(finder.query.text.is_empty() && !finder.message.is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_search_jumps_to_the_original_row_and_recenters_across_resize() {
+        let now = Instant::now();
+        let session = state(Role::View);
+        let mut view = View::default();
+        let frame = session.frame.as_ref().unwrap();
+        let mut old = frame.clone();
+        old.revision = "a".repeat(16);
+        old.alternate = true;
+        old.history_cursor.clear();
+        old.rows[23] = vec![
+            Run(format!("{}跨", "宽".repeat(28)), 13, -1, 2),
+            Run("行".into(), 3, -1, 16),
+        ];
+        view.replay.observe(&old, None, now);
+        view.replay.open(frame, now);
+        let size = (24, 6);
+        for event in [
+            Event::Key(Key::Right),
+            Event::Key(Key::Tab),
+            Event::Text("/跨行".into()),
+        ] {
+            view.replay_key(&session, event, size);
+        }
+        assert!(view.replay.searching());
+        assert_eq!(view.replay.viewport(size), (0, 8));
+        for w in 1..96 {
+            for h in 1..7 {
+                let lines = view.replay.lines((w, h));
+                assert_eq!(lines.len(), h);
+                assert!(lines.iter().all(|l| cells(l) <= w));
+            }
+        }
+        view.replay_key(&session, Event::Key(Key::Escape), size);
+        assert!(!view.replay.searching() && view.replay.active());
+        assert_eq!(view.replay.viewport(size), (0, 8));
+        assert_eq!(view.replay.current().revision, frame.revision);
+        view.replay_key(&session, Event::Text("/跨行".into()), size);
+        view.replay_key(&session, Event::Key(Key::Enter), size);
+        assert!(!view.replay.searching() && view.replay.active());
+        assert_eq!(view.replay.current().revision, old.revision);
+        assert_eq!(view.replay.viewport(size), (21, 50));
+        assert!(view.replay.lines((80, 8))[0].contains("行 24 列 57"));
+        for size in [(9, 3), (45, 17), (160, 40)] {
+            let lines = view.replay.lines(size);
+            assert!(lines.join("").contains("跨行"));
+            assert!(lines.iter().all(|l| cells(l) <= size.0));
+        }
+    }
+
+    #[test]
+    fn replay_search_quote_preserves_grants_and_drafts_and_never_arms_input() {
+        for role in [Role::View, Role::Edit, Role::Propose] {
+            let session = state(role);
+            let mut view = View {
+                screen: Screen::Mirror,
+                draft: "未发送".into(),
+                ..View::default()
+            };
+            view.replay
+                .open(session.frame.as_ref().unwrap(), Instant::now());
+            let send = |v: &mut View, e| v.replay_key(&session, e, (80, 8));
+            send(&mut view, Event::Text("/主机".into()));
+            for event in [
+                Event::Control('t'),
+                Event::Control('g'),
+                Event::Control('y'),
+            ] {
+                send(&mut view, event);
+            }
+            assert!(view.replay.searching() && view.draft == "未发送");
+            view.draft.clear();
+            send(&mut view, Event::Control('y'));
+            if role == Role::View {
+                assert!(view.replay.searching() && view.draft.is_empty());
+                assert!(view.replay.lines((80, 8)).join("").contains("只读成员"));
+            } else {
+                assert!(!view.overlay() && view.screen == Screen::MirrorBoard);
+                assert_eq!(view.draft, "> 主机提示");
+                assert!(view.mode == Mode::Proposal);
             }
         }
     }

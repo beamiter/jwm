@@ -92,7 +92,13 @@ fn routes(id: &str, count: usize) -> RemoteResult<Vec<Route>> {
     Ok(routes)
 }
 
-pub(super) fn mirrors(slot: &str) -> RemoteResult<Vec<Route>> {
+// A publication normally fills in order. The count is only a first guess:
+// participants may leave holes or join after discovery.
+pub(super) fn mirrors_near(slot: &str, preferred: Option<usize>) -> RemoteResult<relay::Routes> {
+    Ok(relay::Routes::new(mirrors(slot)?, preferred))
+}
+
+fn mirrors(slot: &str) -> RemoteResult<Vec<Route>> {
     if !valid_id(slot) {
         return Err("invalid pool slot".into());
     }

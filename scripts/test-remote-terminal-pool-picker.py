@@ -43,12 +43,76 @@ def exercise(binary, work):
                              env=dict(env, NO_COLOR="1") if plain else env, encoding="utf-8",
                              dimensions=(rows, cols), timeout=5)
 
+    def command(*args, denied=False):
+        run = sp.run([*cli[:-1], *args], env=env, cwd=work, text=True, stdin=sp.DEVNULL,
+                     capture_output=True, timeout=5)
+        assert bool(run.returncode) == denied, (args, run.stderr)
+        return run.stderr if denied else run.stdout
+
     with ExitStack() as stack:
         root = work / "jterm-remote-v1"
         root.mkdir()
         catalog = stack.enter_context(socketserver.UnixStreamServer(str(root / "forge.sessions"), Catalog))
         threading.Thread(target=catalog.serve_forever, daemon=True).start()
         stack.callback(catalog.shutdown)
+        term = "构建 APP:Forge role:edit is:free"
+        result = json.loads(command("probe", "--local", "--filter", term, "--json"))
+        assert [row["id"] for row in result["sessions"]] == [s["id"] for s in sessions[::2]]
+        assert result["remote_status"] == "local_only" and result["peer"] is None
+        assert all(not {"pid", "pane", "source", "members"} & set(row) for row in result["sessions"])
+        lines = command("probe", "--local", "--filter", "is:local id:0B").splitlines()
+        assert len(lines) == 2 and "0b0b0b0b" in lines[1]
+        assert not json.loads(command("probe", "--filter", "is:remote", "--json"))["sessions"]
+        for invalid in ("x\ny", "a" * 257, "x\u202ey"):
+            for sub in ("probe", "pool"):
+                assert "256" in command(sub, "--filter", invalid, denied=True)
+        original = sessions[1]["id"]
+        sessions[1]["id"] = sessions[0]["id"][:6] + original[6:]
+        assert "不唯一" in command("pool", "--filter", term, "--open", "010101", denied=True)
+        sessions[1]["id"] = original
+        assert "不符合筛选" in command("pool", "--filter", term, "--open", "010101,020202", denied=True)
+        assert "会话 ID" in command("pool", "--filter", term, "--open", "forge", denied=True)
+        assert not joins
+        with picker("--filter", term, "--open", "010101") as child:
+            child.expect_exact("joined test row")
+            child.sendline()
+            child.expect(pexpect.EOF)
+        assert joins == [sessions[0]["id"]]
+        joins.clear()
+        print("ok  text and JSON filters, full-directory ID checks and all-or-nothing selection")
+
+        with picker("--local", "--filter", "app:forge is:free") as child:
+            child.expect_exact("匹配 12 / 12")
+            child.send("m\r")
+            child.expect_exact("打开已选的 0 个会话")
+            child.send("1,2,3,4,5\r")
+            child.expect_exact("打开已选的 5 个会话")
+            child.send("r\r")
+            child.expect_exact("打开已选的 5 个会话")
+            # One removed, one republished under a new ID with the same
+            # title, one new grant and one replaced process. Only #5 survives.
+            previous = [s.copy() for s in sessions]
+            sessions.pop(0)
+            sessions[0]["id"] = "b" * 32
+            sessions[1]["role"] = "view"
+            panes[3]["pid"] += 1
+            child.send("r\r")
+            child.expect_exact("保留 1 · 取消 4")
+            child.expect_exact("✓ 05050505")
+            child.send("o\r")
+            child.expect_exact("请核对保留的会话")
+            child.expect_exact("✓ 05050505")
+            assert not joins
+            child.send("o\r")
+            child.expect_exact("joined test row")
+            child.sendline()
+            child.expect(pexpect.EOF)
+            assert joins == [previous[4]["id"]]
+            sessions[:] = previous
+            panes[3]["pid"] -= 1
+            joins.clear()
+        print("ok  refresh retains stable checks, removes changed sources and reviews partial results")
+
         line = sp.run([*cli, "--local"], env=dict(env, TERM="dumb"), cwd=work, text=True,
                       input="/id:0c\nq\n", capture_output=True, check=True, timeout=5)
         assert "匹配 1 / 12" in line.stdout and "0c0c0c0c" in line.stdout
@@ -123,8 +187,9 @@ def exercise(binary, work):
         for key in ["session-pool.key", "relay.key"]:
             sp.run([binary, "keygen", "--output", root / key], env=env, cwd=work, check=True,
                    capture_output=True, timeout=5)
-        with picker() as child:
+        with picker("--filter", term) as child:
             child.expect_exact("slow 查找中", timeout=1.5)
+            child.expect_exact("匹配 6 / 12")
             child.expect_exact("01010101")
             child.send("1\r")
             child.expect_exact("joined test row", timeout=1.5)

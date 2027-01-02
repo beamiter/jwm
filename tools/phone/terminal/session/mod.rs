@@ -71,6 +71,8 @@ struct Catalog {
     has_controls: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_admission: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_writer: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +88,8 @@ struct ConnectionInfo {
 #[serde(deny_unknown_fields)]
 struct Admission {
     sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<u64>,
     connections: Vec<ConnectionInfo>,
 }
 
@@ -126,6 +130,12 @@ impl Activity {
                                 || (c.role == Role::Edit && focus.replace(&c.name).is_none()))
                     })
                     && focus == self.focus.as_ref()
+                    && a.writer.is_none_or(|id| {
+                        a.connections
+                            .iter()
+                            .any(|c| c.member == id && c.role == Role::Edit)
+                            && a.connections.iter().all(|c| !c.focused || c.member == id)
+                    })
             })
             && self.proposal_count <= MAX_PROPOSALS
             && self.remaining_seconds.is_none_or(|n| n <= 86400)
@@ -150,6 +160,24 @@ struct Focus {
     mine: bool,
 }
 
+// A persistent client may opt in to its own connection number and the
+// current writer. Never send the owner's full roster to a participant.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Presence {
+    member: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<Writer>,
+    paused: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Writer {
+    member: u64,
+    name: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -160,6 +188,8 @@ struct State {
     proposals: Vec<Proposal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     focus: Option<Focus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    presence: Option<Presence>,
     // Optimistic concurrency for a whole input admission, independent of PTY output.
     turn: u64,
     frame: Option<wire::Frame>,
@@ -196,6 +226,20 @@ impl State {
             && self.focus.as_ref().is_none_or(|f| {
                 self.members.contains(&f.holder) && (!f.mine || self.role == Role::Edit)
             })
+            && self.presence.as_ref().is_none_or(|p| {
+                let writable = self.frame.as_ref().is_some_and(|f| f.writable);
+                p.member > 0
+                    && !(p.paused && writable)
+                    && p.writer.as_ref().is_none_or(|w| {
+                        w.member > 0
+                            && self.members.contains(&w.name)
+                            && if w.member == p.member {
+                                self.role == Role::Edit
+                            } else {
+                                !writable && !self.focus.as_ref().is_some_and(|f| f.mine)
+                            }
+                    })
+            })
             && self.proposals.len() <= MAX_PROPOSALS
             && self.proposals.iter().map(|p| p.text.len()).sum::<usize>() <= MAX_DRAFTS_BYTES
             && self
@@ -212,6 +256,8 @@ enum Control {
     Members,
     Seal { sealed: bool },
     Remove { member: u64 },
+    Assign { member: u64 },
+    ClearWriter,
     Pause,
     Resume,
     Extend { minutes: u64 },
@@ -230,6 +276,12 @@ enum Request {
         id: String,
     },
     Control {
+        id: String,
+        action: Control,
+    },
+    // Only sent after has_writer in Catalog. The original Control response
+    // remains byte-compatible with clients using a strict admission schema.
+    Manage {
         id: String,
         action: Control,
     },
@@ -489,6 +541,13 @@ mod tests {
             &["resolve", "--invite", "x", "1"],
             &["agent", "--invite", "x", "--name", "review"],
             &["manage", "0123456789abcdef0123456789abcdef"],
+            &[
+                "writer",
+                "0123456789abcdef0123456789abcdef",
+                "--member",
+                "1",
+            ],
+            &["writer", "0123456789abcdef0123456789abcdef", "--clear"],
             &["pause", "frost"],
             &["resume"],
             &["extend", "abcdef", "--minutes", "30"],
@@ -507,6 +566,9 @@ mod tests {
             &["mirror", "frost", "--invite", "x"],
             &["mirror", "--relay-key-file", "key"],
             &["manage"],
+            &["writer", "abcdef"],
+            &["writer", "abcdef", "--member", "0"],
+            &["writer", "abcdef", "--member", "1", "--clear"],
             &["extend", "--minutes", "0"],
             &["extend", "--minutes", "1441"],
             &["chord", "abcdef", "left", "--shift"],

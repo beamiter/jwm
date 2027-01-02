@@ -200,6 +200,32 @@ def exercise(h, lab):
             extra.expect(pexpect.EOF)
             assert sorted(cmd("status", one["id"])["members"]) == ["Aether", "Ember", "Forge", "Frost"]
 
+            def assign(name):
+                connections = cmd("status", one["id"])["admission"]["connections"]
+                member, = [c["member"] for c in connections if c["name"] == name]
+                report = cmd("writer", one["id"], "--member", str(member))
+                assert report["admission"]["writer"] == member
+                return f"主笔 #{member} {name}"
+
+            def confirm(peers):
+                for peer in peers:
+                    peer.expect_exact("输入已恢复")
+                    peer.send("before-confirm\r")
+                    peer.sendcontrol("g")
+                    peer.expect_exact("直接输入")
+
+            label = assign("Ember")
+            p.expect_exact("主笔 · 直接输入")
+            for peer in peers:
+                peer.expect_exact(label)
+                peer.send("not-the-writer\r")
+            p.send("lead\r")
+            expected = b"alpha\rlead\r"
+            wait(lambda: files["anvil"].read_bytes() == expected, "only assigned editor wrote")
+            cmd("writer", one["id"], "--clear")
+            confirm(peers)
+            assert files["anvil"].read_bytes() == expected
+
             p.sendcontrol("t")
             p.expect_exact("专注输入")
             for peer in peers:
@@ -220,10 +246,29 @@ def exercise(h, lab):
             vacancy = probe()[0]
             assert vacancy["connections"] == 3 and not vacancy["occupied"]
             assert not cmd("status", one["id"])["focus"]
-            peers[0] = attach("Forge")
+            # The three remaining viewers may occupy non-contiguous
+            # routes. Discovery's count is a preference, never a pin.
+            peers[0] = stack.enter_context(cli_tty("pool", "--open", one["id"], "--name", "Forge"))
             peers[0].expect_exact("直接输入")
             assert probe()[0]["connections"] == 4
-            assert files["anvil"].read_bytes() == b"alpha\r"
+            label = assign("Forge")
+            peers[0].expect_exact("主笔 · 直接输入")
+            remaining = [p, *peers[1:]]
+            for peer in remaining:
+                peer.expect_exact(label)
+            peers[0].sendcontrol("q")
+            peers[0].expect(pexpect.EOF)
+            for peer in remaining:
+                peer.expect_exact("输入已暂停")
+                peer.send("writer-left\r")
+            paused = cmd("status", one["id"])
+            assert paused["input_paused"] and not paused["admission"].get("writer")
+            cmd("resume", one["id"])
+            confirm(remaining)
+            peers[0] = attach("Forge")
+            peers[0].expect_exact("直接输入")
+            assert files["anvil"].read_bytes() == expected
+            print("ok  paired writer badge, exclusive input, explicit resume and pause on departure")
             cmd("withdraw", one["id"], raw=True)
             for peer in [p, *peers]:
                 peer.expect(pexpect.EOF)
@@ -243,14 +288,13 @@ def exercise(h, lab):
         p.expect(pexpect.EOF)
     with cli_tty("pool", "--open", one["id"]) as p, ExitStack() as stack:
         p.expect_exact("只读")
-        others = [
-            stack.enter_context(cli_tty(
-                "mirror", one["id"], "--pool-slot", replacement["slot"], "--name", name
-            ))
-            for name in ("Forge", "Frost", "Aether")
-        ]
-        for peer in others:
+        # Fresh discovery yields hints 1, 2, 3. Then make all four recover
+        # using only their already authenticated publication, without a probe.
+        others = []
+        for name in ("Forge", "Frost", "Aether"):
+            peer = stack.enter_context(cli_tty("pool", "--open", one["id"], "--name", name))
             peer.expect_exact("只读")
+            others.append(peer)
         lab["stop"](h.relay_server)
         for peer in [p, *others]:
             peer.expect_exact("正在重连")
@@ -263,7 +307,7 @@ def exercise(h, lab):
             peer.send("blocked\r")
         resumed = probe()[0]
         assert resumed["connections"] == 4 and resumed["slot"] == replacement["slot"]
-        assert files["anvil"].read_bytes() == b"alpha\r"
+        assert files["anvil"].read_bytes() == expected
         for peer in [p, *others]:
             peer.sendcontrol("q")
             peer.expect(pexpect.EOF)

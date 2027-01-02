@@ -233,7 +233,7 @@ def run(binary, work, expiry, legacy=None):
                     request('open', sid, '--to', 'ember', denied=True)
                     report = sp.check_output([*cli, 'extend', sid, '--minutes', '1'],
                                              cwd=work, env=env, text=True, timeout=6)
-                    assert 'session status' in report and 'session open' not in report
+                    assert 'session unseal' in report and 'session open' not in report
                     request('remove', sid[:8], '--member', str(a['member']), denied=True)
                     menu.sendline('1')
                     menu.expect_exact(f"移除连接 #{a['member']}")
@@ -287,6 +287,136 @@ def run(binary, work, expiry, legacy=None):
         assert not writes
         request('stop', sid)
         print('ok  seal, hidden directory, duplicate names, stable removal, focus release and unseal')
+
+    def writer_controls():
+        sid = share()
+
+        def assign(member, **kwargs):
+            return request('writer', sid, '--member', str(member), **kwargs)
+
+        with interactive('mirror', sid, '--name', 'Ember') as first:
+            first.expect_exact('直接输入')
+            first.sendcontrol('t')
+            first.expect_exact('专注输入')
+            with interactive('mirror', sid, '--name', 'Ember') as second:
+                second.expect_exact('Ember 专注中')
+                a, b = [m['member'] for m in request('status', sid)['admission']['connections']]
+                first.sendcontrol('o')
+                first.expect_exact(f'我的连接 #{a}')
+                first.sendcontrol('o')
+                first.expect_exact('专注输入')
+                request('writer', sid[:8], '--member', str(b), denied=True)
+                assign(99, denied=True)
+                with interactive('manage', pane['id']) as menu:
+                    menu.expect_exact('成员管理')
+                    menu.sendline('g')
+                    menu.expect_exact('仅此编辑者可输入')
+                    menu.sendline('w')
+                    menu.expect_exact('选择一位在线编辑者')
+                    menu.sendline('2')
+                    menu.expect_exact(f'指定主笔 #{b}')
+                    menu.sendline('no')
+                    menu.expect_exact('选择一位在线编辑者')
+                    assert 'writer' not in request('status', sid)['admission']
+                    menu.sendline('2')
+                    menu.expect_exact('输入 writer')
+                    menu.sendline('writer')
+                    menu.expect_exact('取消指定主笔')
+                    first.expect_exact(f'主笔 #{b}')
+                    second.expect_exact('主笔 · 直接输入')
+                    info = assign(b)
+                    assert info['admission']['writer'] == b and not info['focus']
+                    snapshot = request('snapshot', sid)
+                    assert snapshot['turn'] == 1 and not snapshot['frame']['writable']
+                    request('send', sid, 'blocked', '--turn', '1', denied=True)
+                    first.send('blocked\r\x14')
+                    request('propose', sid, 'review only')
+                    second.send('ok')
+                    wait(lambda: len(writes) == 1)
+                    assert writes.pop()['input']['text'] == 'ok'
+                    menu.sendline('a')
+                    menu.expect_exact('输入 edit')
+                    menu.sendline('edit')
+                    first.expect_exact('输入已恢复')
+                    first.send('blocked\r')
+                    first.sendcontrol('g')
+                    first.expect_exact('直接输入')
+                    menu.sendline('')
+                    menu.expect_exact('结束共享')
+                    menu.sendline('')
+                    menu.expect(pexpect.EOF)
+                assert not writes
+                assert request('pause', sid)['input_paused']
+                info = assign(a)
+                assert info['input_paused'] and info['admission']['writer'] == a
+                assert request('writer', sid, '--clear')['input_paused']
+                assert assign(b)['input_paused']
+                assert request('resume', sid)['admission']['writer'] == b
+                second.sendcontrol('q')
+                second.expect(pexpect.EOF)
+                wait(lambda: request('status', sid)['input_paused'])
+                assert 'writer' not in request('status', sid)['admission']
+                assert not request('snapshot', sid)['frame']['writable']
+                assign(b, denied=True)
+                request('resume', sid)
+                assert request('snapshot', sid)['frame']['writable']
+                assign(a)
+                request('seal', sid)
+                after = request('remove', sid, '--member', str(a))
+                assert after['input_paused'] and after['admission']['sealed']
+                assert not after['admission']['connections'] and 'writer' not in after['admission']
+                first.expect(pexpect.EOF)
+        assert not writes
+        request('stop', sid)
+        print('ok  named writer, focus retirement, rejected input, explicit clear, detach and removal pause input')
+
+    def writer_protocol():
+        sid = share()
+        with ExitStack() as stack:
+            def connect(role):
+                link = stack.enter_context(socket.socket(socket.AF_UNIX))
+                link.settimeout(4)
+                link.connect(str(work / 'jterm-remote-v1/forge.sessions'))
+                reader = stack.enter_context(link.makefile('rb'))
+
+                def exchange(op, **fields):
+                    data = json.dumps(dict(op=op, **fields)).encode()
+                    link.sendall(len(data).to_bytes(4, 'big') + data)
+                    return json.loads(reader.read(int.from_bytes(reader.read(4), 'big')))
+                state = exchange('join', id=sid, role=role, name='same')
+                assert state['role'] == role
+                return exchange, state['frame']['revision']
+
+            editor, rev = connect('edit')
+            other, _ = connect('edit')
+            viewer, _ = connect('view')
+            guest, _ = connect('propose')
+            a, b, c, d = [m['member'] for m in request('status', sid)['admission']['connections']]
+            for member in [c, d]:
+                request('writer', sid, '--member', str(member), denied=True)
+            assert editor('manage', id=sid, action=dict(kind='assign', member=a))['status'] == 'error'
+            old = editor('poll', known='jterm-sync-v2:' + rev)
+            assert old['status'] == 'update' and 'presence' not in old
+            assert guest('poll', known='jterm-sync-v3:' + rev)['presence']['member'] == d
+            assert viewer('poll', known='jterm-sync-v3:' + rev)['presence']['member'] == c
+            request('writer', sid, '--member', str(b))
+            assert guest('poll', known='jterm-sync-v3:' + rev)['presence']['writer']['member'] == b
+            assert guest('propose', text='idea', turn=1)['status'] == 'ok'
+            assert editor('focus', acquire=True)['status'] == 'error'
+            assert editor('write_sync', turn=1, generation=1, alternate=False, base=rev,
+                          input=dict(kind='key', key='enter'))['status'] == 'error'
+            request('writer', sid, '--member', str(a))
+            blocked = editor('poll', known='jterm-sync-v1:' + rev)
+            assert not blocked['frame']['writable'] and 'presence' not in blocked
+            assert editor('focus', acquire=True)['status'] == 'error'
+            restored = editor('poll', known='jterm-sync-v1:' + rev)
+            assert restored['frame']['writable'] and restored['turn'] == 2
+            assert not other('poll', known=rev)['frame']['writable']
+            assert other('write', turn=2, generation=1, alternate=False,
+                         input=dict(kind='key', key='enter'))['status'] == 'error'
+            assert not writes
+        request('stop', sid)
+        print('ok  restricted roles, no stale write or focus after rapid handoff, v2 state unchanged')
 
     def rapid_resume():
         # A participant may be rendering a local page when the owner pauses
@@ -512,6 +642,8 @@ def run(binary, work, expiry, legacy=None):
             owner_controls()
             rapid_resume()
             admission_controls()
+            writer_controls()
+            writer_protocol()
             if legacy:
                 mixed_versions()
             sleeping_display()

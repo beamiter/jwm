@@ -264,6 +264,8 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
             if sealed { Tone::Alert } else { Tone::Focus },
             if sealed {
                 "成员管理  ·  已锁定接入，移除成员或解锁"
+            } else if source.has_writer && room.role == Role::Edit {
+                "成员管理  ·  指定主笔、锁定接入与移除"
             } else {
                 "成员管理  ·  权限、锁定接入与移除"
             },
@@ -348,17 +350,25 @@ fn action_menu(source: &status::Source, activity: Option<&Activity>) -> Menu {
 fn members(source: &status::Source) -> RemoteResult<()> {
     let mut page = 0;
     let mut info = source.control(Control::Members)?;
+    let writer_available = source.has_writer && source.room.role == Role::Edit;
+    let mut assigning = false;
     loop {
         let access = info.admission.as_ref().ok_or("成员管理不可用")?;
         let mut menu = Menu::new("成员管理", source.room.title.clone());
         menu.note(Tone::Heading, info.summary());
         menu.note(Tone::Hint, "显示名由成员填写。连接编号只在本次共享中有效。");
-        let per_page = ui::size().1.saturating_sub(12).clamp(1, 8);
+        let per_page = ui::size().1.saturating_sub(14).clamp(1, 8);
         let pages = access.connections.len().div_ceil(per_page).max(1);
         page = page.min(pages - 1);
         let start = page * per_page;
         let rows = &access.connections[start..(start + per_page).min(access.connections.len())];
-        if access.sealed {
+        if assigning {
+            menu.note(
+                Tone::Focus,
+                "选择一位在线编辑者作为主笔，其余成员继续浏览和提案。",
+            );
+            menu.note(Tone::Alert, "主笔离开自动暂停输入。指定主笔不会解除暂停。");
+        } else if access.sealed {
             menu.note(
                 Tone::Alert,
                 "已拒绝新连接和重连。选择一位成员可移除该连接。",
@@ -371,13 +381,18 @@ fn members(source: &status::Source) -> RemoteResult<()> {
         }
         for (i, c) in rows.iter().enumerate() {
             let row = format!(
-                "#{}  ·  {}  ·  {}{}",
+                "#{}  ·  {}  ·  {}{}{}",
                 c.member,
                 ui::access(c.role),
+                if access.writer == Some(c.member) {
+                    "主笔  ·  "
+                } else {
+                    ""
+                },
                 if c.focused { "专注中  ·  " } else { "" },
                 c.name
             );
-            if access.sealed {
+            if (assigning && c.role == Role::Edit) || (!assigning && access.sealed) {
                 menu.choice((b'1' + i as u8) as char, Tone::Quiet, row);
             } else {
                 menu.note(Tone::Strong, row);
@@ -390,15 +405,38 @@ fn members(source: &status::Source) -> RemoteResult<()> {
                 format!("下一页  ·  {}/{}  ·  b 上一页", page + 1, pages),
             );
         }
-        if access.sealed {
+        if assigning {
+            menu.choice('q', Tone::Quiet, "返回成员管理");
+        } else if access.sealed {
             menu.choice('u', Tone::Alert, "解锁接入  ·  原有邀请和发布将重新生效");
         } else {
             menu.choice('l', Tone::Focus, "锁定接入  ·  暂时从共享池隐藏");
         }
+        if writer_available && !assigning {
+            menu.choice('w', Tone::Focus, "指定主笔  ·  仅此编辑者可输入");
+            if access.writer.is_some() {
+                menu.choice('a', Tone::Alert, "取消指定主笔  ·  恢复编辑者轮流输入");
+            }
+        }
         menu.choice('r', Tone::Quiet, "刷新成员");
         let choice = menu.choose("选择操作 · 回车返回", ask)?;
         info = match choice.as_str() {
+            "" | "q" if assigning => {
+                assigning = false;
+                continue;
+            }
             "" | "q" => return Ok(()),
+            "w" if writer_available && !assigning => {
+                assigning = true;
+                continue;
+            }
+            "a" if !assigning && access.writer.is_some() => {
+                if ask("允许所有编辑者轮流输入，保持现有暂停状态。输入 edit 确认")? != "edit"
+                {
+                    continue;
+                }
+                source.control(Control::ClearWriter)?
+            }
             "r" => source.control(Control::Members)?,
             "n" => {
                 page = (page + 1) % pages;
@@ -407,6 +445,32 @@ fn members(source: &status::Source) -> RemoteResult<()> {
             "b" => {
                 page = (page + pages - 1) % pages;
                 continue;
+            }
+            number if assigning => {
+                let Some(c) = number
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| rows.get(i))
+                    .filter(|c| c.role == Role::Edit)
+                else {
+                    continue;
+                };
+                if ask(&format!(
+                    "指定主笔 #{}（{}），输入 writer 确认",
+                    c.member, c.name
+                ))? != "writer"
+                {
+                    continue;
+                }
+                assigning = false;
+                match source.control(Control::Assign { member: c.member }) {
+                    Ok(info) => info,
+                    Err(error) => {
+                        ask(&format!("主笔未确认 · {error} · 回车刷新"))?;
+                        source.control(Control::Members)?
+                    }
+                }
             }
             "l" if !access.sealed => source.control(Control::Seal { sealed: true })?,
             "u" if access.sealed => {

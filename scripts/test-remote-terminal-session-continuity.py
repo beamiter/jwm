@@ -246,6 +246,41 @@ def run(binary, work, expiry):
             other.until(lambda s: s.get('focus', {}).get('mine') is True)
             print('ok  concurrent same-name claims have one winner, PTY loss allows handoff')
 
+    def writer(sid):
+        before = list(writes)
+        with start('agent', sid) as one, start('agent', sid) as two:
+            a, b = Agent(one), Agent(two)
+            for agent in (a, b):
+                agent.until(lambda s: 'presence' in s and len(s['members']) == 2)
+            leader, observer = [agent.state['presence']['member'] for agent in (a, b)]
+            assert leader != observer
+            call('writer', sid, '--member', str(leader))
+            for agent in (a, b):
+                agent.until(lambda s: s['presence'].get('writer', {}).get('member') == leader)
+                assert agent.state['presence']['writer']['name'] == 'Ember'
+                assert agent.state['frame']['writable'] == (agent is a)
+            b.command('manage', id=sid, action=dict(kind='clear_writer'), denied=True)
+            b.command('focus', acquire=True, denied=True)
+            b.write('blocked', denied=True)
+            a.write('assigned')
+            a.until(lambda s: s['turn'] > b.state['turn'])
+            assert a.state['presence']['member'] == leader
+            assert a.state['presence']['writer']['member'] == leader
+            call('writer', sid, '--member', str(observer))
+            for agent in (a, b):
+                agent.until(lambda s: s['presence']['writer']['member'] == observer)
+            a.write('blocked', denied=True)
+            b.write('next')
+            wait(lambda: len(writes) == len(before) + 2)
+            b.process.close()
+            a.until(lambda s: s['presence']['paused'] and len(s['members']) == 1)
+            assert 'writer' not in a.state['presence'] and not a.state['frame']['writable']
+            a.write('blocked', denied=True)
+            assert writes == before + [dict(kind='text', text=t, submit=False) for t in ('assigned', 'next')]
+            call('resume', sid)
+            a.until(lambda s: not s['presence']['paused'] and s['frame']['writable'])
+            print('ok  agent IDs, writer-only input, combined receipts, transfer and paused disconnect')
+
     def limited(sid, role):
         before = list(writes)
         with start('mirror', sid) as mirror, start('agent', sid) as proc:
@@ -282,6 +317,7 @@ def run(binary, work, expiry):
                 collaboration(sid)
                 race(sid)
                 gated(sid)
+                writer(sid)
             else:
                 limited(sid, role)
             call('stop', sid)

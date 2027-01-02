@@ -119,7 +119,11 @@ fn follow(
     commands: Option<Receiver<io::Result<Command>>>,
 ) -> RemoteResult<()> {
     let mut number = 0;
-    let mut poller = super::stream::Poller::default();
+    let mut poller = if commands.is_some() {
+        super::stream::Poller::with_presence()
+    } else {
+        super::stream::Poller::default()
+    };
     let mut changed = true;
     loop {
         if changed {
@@ -166,6 +170,7 @@ fn follow(
             || next.turn != state.turn
             || next.members != state.members
             || next.focus != state.focus
+            || next.presence != state.presence
             || next.proposals != state.proposals
             || next.role != state.role
             || next.title != state.title;

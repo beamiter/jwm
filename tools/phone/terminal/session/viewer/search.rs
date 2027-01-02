@@ -6,16 +6,113 @@ use ui::{Tone, fit, style};
 
 const MAX_QUERY: usize = 256;
 
+// Keep editing, case handling, header clipping and quoting identical for
+// historical rows, a single replay frame and replay-wide searches.
+#[derive(Default)]
+pub(super) struct Query {
+    pub text: String,
+    pub ignore_ascii_case: bool,
+}
+
+impl Query {
+    pub(super) fn edit(&mut self, event: Event, message: &mut String) -> bool {
+        match event {
+            Event::Text(text)
+                if self.text.len() + text.len() <= MAX_QUERY
+                    && !text.chars().any(wire::unsafe_character) =>
+            {
+                self.text.push_str(&text)
+            }
+            Event::Text(_) | Event::Invalid => {
+                *message = "只支持单行搜索，最多 256 字节".into();
+                return false;
+            }
+            Event::Control('u') => self.text.clear(),
+            Event::Key(Key::Tab) => self.ignore_ascii_case = !self.ignore_ascii_case,
+            Event::Key(Key::Backspace) => {
+                let Some((i, _)) = self.text.grapheme_indices(true).next_back() else {
+                    return false;
+                };
+                self.text.truncate(i);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ASCII folding preserves byte offsets into the original UTF-8.
+    pub(super) fn matcher(&self) -> impl FnMut(&str) -> Option<usize> + '_ {
+        let folded = self
+            .ignore_ascii_case
+            .then(|| self.text.to_ascii_lowercase());
+        let mut scratch = String::new();
+        move |line| {
+            if let Some(query) = &folded {
+                scratch.clear();
+                scratch.push_str(line);
+                scratch.make_ascii_lowercase();
+                scratch.find(query)
+            } else {
+                line.find(&self.text)
+            }
+        }
+    }
+
+    pub(super) fn header(&self, width: usize, label: &str, count: String) -> String {
+        let count = if self.ignore_ascii_case && width >= 52 {
+            format!("忽略大小写 · {count}")
+        } else if self.ignore_ascii_case {
+            format!("Aa·{count}")
+        } else {
+            count
+        };
+        let room = width.saturating_sub(7 + label.width() + count.width());
+        let query = slice(&self.text, self.text.width().saturating_sub(room), room);
+        chrome::bar(
+            width,
+            Tone::Focus,
+            label,
+            &format!("  {query}▏"),
+            &format!(" {count} "),
+        )
+    }
+}
+
+pub(super) fn quote(
+    line: Option<&str>,
+    can_quote: bool,
+    draft: &mut String,
+    message: &mut String,
+) -> bool {
+    *message = if !can_quote {
+        "只读成员不能起草提案"
+    } else if !draft.is_empty() {
+        "草稿不为空，已保留原稿"
+    } else if let Some(line) = line {
+        let line = line.trim_end();
+        if line.is_empty() || line.len() + 2 > wire::MAX_INPUT_TEXT {
+            "空行或超长行无法引用"
+        } else {
+            draft.push_str("> ");
+            draft.push_str(line);
+            return true;
+        }
+    } else {
+        "请先查找要引用的行"
+    }
+    .into();
+    false
+}
+
 #[derive(Default)]
 pub(super) struct Search {
     // Newest first, so that loading an older page preserves result indices.
     rows: Vec<String>,
     cursor: String,
-    query: String,
+    query: Query,
     hits: Vec<(usize, usize)>,
     selected: usize,
     message: String,
-    ignore_ascii_case: bool,
     can_quote: bool,
     replay: bool,
 }
@@ -60,48 +157,24 @@ impl Search {
     }
 
     fn match_rows(&mut self, start: usize) {
-        if self.query.is_empty() {
+        if self.query.text.is_empty() {
             return;
         }
         // One result per physical row, even across a colour or cursor boundary.
-        // ASCII folding preserves byte offsets into the original UTF-8.
-        let folded = self
-            .ignore_ascii_case
-            .then(|| self.query.to_ascii_lowercase());
-        let mut scratch = String::new();
+        let mut matcher = self.query.matcher();
         for (row, line) in self.rows.iter().enumerate().skip(start) {
-            let at = if let Some(query) = &folded {
-                scratch.clear();
-                scratch.push_str(line);
-                scratch.make_ascii_lowercase();
-                scratch.find(query)
-            } else {
-                line.find(&self.query)
-            };
-            if let Some(byte) = at {
+            if let Some(byte) = matcher(line) {
                 self.hits.push((row, byte));
             }
         }
     }
 
     pub(super) fn quote(&mut self, draft: &mut String) -> bool {
-        if !self.can_quote {
-            self.message = "只读成员不能起草提案".into();
-        } else if !draft.is_empty() {
-            self.message = "草稿不为空，已保留原稿".into();
-        } else if let Some(&(i, _)) = self.hits.get(self.selected) {
-            let line = self.rows[i].trim_end();
-            if line.is_empty() || line.len() + 2 > wire::MAX_INPUT_TEXT {
-                self.message = "空行或超长行无法引用".into();
-            } else {
-                draft.push_str("> ");
-                draft.push_str(line);
-                return true;
-            }
-        } else {
-            self.message = "请先查找要引用的行".into();
-        }
-        false
+        let line = self
+            .hits
+            .get(self.selected)
+            .map(|&(i, _)| self.rows[i].as_str());
+        quote(line, self.can_quote, draft, &mut self.message)
     }
 
     pub(super) fn older(&mut self, page: wire::HistoryPage) {
@@ -110,7 +183,7 @@ impl Search {
         if self.hits.len() > previous {
             self.selected = previous;
         } else {
-            self.message = if self.query.is_empty() {
+            self.message = if self.query.text.is_empty() {
                 "已载入更早的历史"
             } else {
                 "已载入 · 本页无匹配"
@@ -126,18 +199,6 @@ impl Search {
     pub(super) fn key(&mut self, event: Event) -> Option<Request> {
         self.message.clear();
         match event {
-            Event::Text(text)
-                if self.query.len() + text.len() <= MAX_QUERY
-                    && !text.chars().any(wire::unsafe_character) =>
-            {
-                self.query.push_str(&text)
-            }
-            Event::Text(_) | Event::Invalid => {
-                self.message = "只支持单行搜索，最多 256 字节".into();
-                return None;
-            }
-            Event::Control('u') => self.query.clear(),
-            Event::Key(Key::Tab) => self.ignore_ascii_case = !self.ignore_ascii_case,
             Event::Key(key @ (Key::Home | Key::End)) => {
                 self.selected = if matches!(key, Key::Home) {
                     self.hits.len().saturating_sub(1)
@@ -145,10 +206,6 @@ impl Search {
                     0
                 };
                 return None;
-            }
-            Event::Key(Key::Backspace) => {
-                let (i, _) = self.query.grapheme_indices(true).next_back()?;
-                self.query.truncate(i);
             }
             Event::Key(key @ (Key::Enter | Key::Up | Key::Down)) => {
                 let n = self.hits.len();
@@ -172,7 +229,11 @@ impl Search {
                 .into();
                 return None;
             }
-            _ => return None,
+            other => {
+                if !self.query.edit(other, &mut self.message) {
+                    return None;
+                }
+            }
         }
         self.selected = 0;
         self.hits.clear();
@@ -184,34 +245,19 @@ impl Search {
         let width = cols.saturating_sub(1);
         let height = rows.saturating_sub(2);
         let hit = self.hits.get(self.selected).copied();
-        let count = if self.query.is_empty() {
+        let count = if self.query.text.is_empty() {
             format!("{} 行", self.rows.len())
         } else if hit.is_none() {
             "无匹配".into()
         } else {
             format!("{}/{} 行", self.selected + 1, self.hits.len())
         };
-        let count = if self.ignore_ascii_case && width >= 52 {
-            format!("忽略大小写 · {count}")
-        } else if self.ignore_ascii_case {
-            format!("Aa·{count}")
-        } else {
-            count
-        };
         let label = if self.replay && width >= 32 {
             "回放搜索"
         } else {
             "搜索"
         };
-        let room = width.saturating_sub(7 + label.width() + count.width());
-        let query = slice(&self.query, self.query.width().saturating_sub(room), room);
-        let mut lines = vec![chrome::bar(
-            width,
-            Tone::Focus,
-            label,
-            &format!("  {query}▏"),
-            &format!(" {count} "),
-        )];
+        let mut lines = vec![self.query.header(width, label, count)];
         let (row, byte) = hit.unwrap_or_else(|| {
             let recent = self
                 .rows
@@ -260,7 +306,7 @@ impl Search {
                         },
                         if width < 52 {
                             "Tab Aa"
-                        } else if self.ignore_ascii_case {
+                        } else if self.query.ignore_ascii_case {
                             "Tab 区分大小写"
                         } else {
                             "Tab 忽略大小写"
@@ -364,10 +410,10 @@ mod tests {
         ] {
             assert!(s.key(event).is_none());
         }
-        assert!(s.query.is_empty());
+        assert!(s.query.text.is_empty());
         s.key(Event::Text("处理👩‍💻".into()));
         s.key(Event::Key(Key::Backspace));
-        assert_eq!(s.query, "处理");
+        assert_eq!(s.query.text, "处理");
         for _ in 0..15 {
             s.append(
                 &vec![vec![Run("处理".into(), -1, -1, 0)]; wire::PAGE_ROWS],

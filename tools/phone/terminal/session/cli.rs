@@ -72,6 +72,9 @@ pub(crate) enum Action {
         local: bool,
         #[arg(long)]
         json: bool,
+        /// Match all terms in session metadata, e.g. "app:frost role:edit is:free".
+        #[arg(long, value_parser = browser::filter)]
+        filter: Option<String>,
     },
     /// Browse local and paired sessions. Select several to control in separate windows.
     Pool {
@@ -83,6 +86,9 @@ pub(crate) enum Action {
         name: String,
         #[arg(long)]
         local: bool,
+        /// Initial search, e.g. "app:frost is:free". With --open every ID must also match.
+        #[arg(long, value_parser = browser::filter)]
+        filter: Option<String>,
     },
     /// Publish an existing session to the paired device. Defaults to view only.
     Publish {
@@ -174,6 +180,18 @@ pub(crate) enum OwnerAction {
         session: String,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         member: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reserve input for one online editor, or lift the restriction. Use the full session ID.
+    Writer {
+        session: String,
+        /// Connection number from session status. Never grants a higher role.
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear", value_parser = clap::value_parser!(u64).range(1..))]
+        member: Option<u64>,
+        /// Allow all editors to take turns again. Paused input remains paused.
+        #[arg(long)]
+        clear: bool,
         #[arg(long)]
         json: bool,
     },
@@ -338,7 +356,7 @@ fn list(json: bool) -> RemoteResult<()> {
 
 enum Destination {
     Local(wire::App),
-    Relay(Vec<jwm::remote::relay::terminal::Route>),
+    Relay(relay::Routes),
 }
 
 /// Pin the resolved UUID and route. An edited invitation, a new tab in the
@@ -366,6 +384,9 @@ impl Endpoint {
         if state.id != self.id || state.frame.is_none() {
             return Err("missing or mismatched initial frame".into());
         }
+        if let (Destination::Relay(routes), Client::Guest(guest)) = (&self.destination, &client) {
+            routes.remember(guest);
+        }
         Ok((client, state))
     }
 }
@@ -374,7 +395,10 @@ impl Target {
     fn resolve(self) -> RemoteResult<Endpoint> {
         let (id, destination) = if let Some(path) = self.invite {
             let (id, route) = relay::destination(&path, self.relay_key_file.as_deref())?;
-            (id, Destination::Relay(vec![route]))
+            (
+                id,
+                Destination::Relay(relay::Routes::new(vec![route], None)),
+            )
         } else {
             let (app, id) = find(self.session.as_deref().ok_or("missing session ID")?, true)?;
             (id, Destination::Local(app))
@@ -488,8 +512,20 @@ pub(in crate::phone::terminal) fn run(action: Option<Action>) -> RemoteResult<()
     match action.unwrap_or(Action::List { json: false }) {
         Action::Serve { apps, allow_input } => serve(apps, allow_input),
         Action::List { json } => list(json),
-        Action::Probe { local, json } => browser::probe(local, json),
-        Action::Pool { open, name, local } => browser::browse(&name, local, open.as_deref()),
+        Action::Probe {
+            local,
+            json,
+            filter,
+        } => browser::probe(local, json, filter.as_deref()),
+        Action::Pool {
+            open,
+            name,
+            local,
+            filter,
+        } => match open {
+            Some(ids) => browser::open_ids(&name, local, &ids, filter.as_deref()),
+            None => browser::browse(&name, local, filter),
+        },
         Action::Publish { session, role } => {
             let pair = pool::Pair::required()?;
             browser::publish(&session, role, &pair.peer)
@@ -614,6 +650,22 @@ impl OwnerAction {
                     Control::Remove { member },
                     json,
                 )
+            }
+            Self::Writer {
+                session,
+                member,
+                clear,
+                json,
+            } => {
+                if !wire::valid_pane(&session) {
+                    return Err("请用 session status --json 核对完整会话 ID 和连接编号".into());
+                }
+                let action = match (member, clear) {
+                    (Some(member), false) => Control::Assign { member },
+                    (None, true) => Control::ClearWriter,
+                    _ => return Err("请选择 --member 编号 或 --clear".into()),
+                };
+                status::report(&status::Source::find(Some(&session))?, action, json)
             }
             Self::Pause(target) => target.control(Control::Pause),
             Self::Resume(target) => target.control(Control::Resume),

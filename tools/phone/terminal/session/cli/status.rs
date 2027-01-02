@@ -12,6 +12,7 @@ pub(super) struct Source {
     pub has_activity: bool,
     pub has_controls: bool,
     pub has_admission: bool,
+    pub has_writer: bool,
 }
 
 impl Source {
@@ -42,6 +43,7 @@ impl Source {
                     has_activity: catalog.has_activity,
                     has_controls: catalog.has_controls,
                     has_admission: catalog.has_admission,
+                    has_writer: catalog.has_writer,
                 });
             }
         }
@@ -65,16 +67,20 @@ impl Source {
         if management && !self.has_admission {
             return Err("请先升级服务以管理成员接入".into());
         }
-        let response = Client::connect(self.broker)?
-            .exchange(Request::Control {
-                id: self.room.id.clone(),
-                action,
-            })?
-            .result()?;
+        let id = self.room.id.clone();
+        let request = if self.has_writer {
+            Request::Manage { id, action }
+        } else {
+            if matches!(action, Control::Assign { .. } | Control::ClearWriter) {
+                return Err("请先升级服务以指定主笔".into());
+            }
+            Request::Control { id, action }
+        };
+        let response = Client::connect(self.broker)?.exchange(request)?.result()?;
         if let Response::Activity(info) = response
             && info.id == self.room.id
             && info.input_paused.is_some()
-            && (!management || info.admission.is_some())
+            && (!(management || self.has_writer) || info.admission.is_some())
         {
             return Ok(info);
         }
@@ -174,6 +180,9 @@ impl Activity {
         if self.admission.as_ref().is_some_and(|a| a.sealed) {
             summary.push_str("  ·  已锁定接入");
         }
+        if let Some(id) = self.admission.as_ref().and_then(|a| a.writer) {
+            summary.push_str(&format!("  ·  主笔 #{id}"));
+        }
         if let Some(seconds) = self.remaining_seconds {
             summary.push_str(&format!("  ·  剩余 {} 分钟", seconds.div_ceil(60).max(1)));
         }
@@ -225,11 +234,22 @@ pub(super) fn report(source: &Source, action: Control, json: bool) -> RemoteResu
     if let Some(admission) = &activity.admission {
         for c in &admission.connections {
             println!(
-                "#{}  {}  ·  {}{}",
+                "#{}  {}  ·  {}{}{}",
                 c.member,
                 c.name,
                 ui::access(c.role),
+                if admission.writer == Some(c.member) {
+                    "  ·  主笔"
+                } else {
+                    ""
+                },
                 if c.focused { "  ·  专注中" } else { "" }
+            );
+        }
+        if admission.writer.is_some() {
+            println!(
+                "取消指定主笔  jterm-phone session writer {} --clear",
+                source.room.id
             );
         }
         if admission.sealed {

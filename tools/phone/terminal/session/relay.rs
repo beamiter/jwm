@@ -19,7 +19,7 @@ use signal_hook::{
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{thread, time::Duration};
 use zeroize::Zeroizing;
@@ -51,7 +51,28 @@ impl Invitation {
     }
 }
 
-pub(super) struct Guest(Link);
+// Private to one resolved endpoint. Never reuse this hint across sessions
+// or publications, and never cache a link, a grant or an input receipt.
+pub(super) struct Routes {
+    pinned: Vec<Route>,
+    preferred: AtomicUsize,
+}
+
+impl Routes {
+    pub(super) fn new(pinned: Vec<Route>, hint: Option<usize>) -> Self {
+        let preferred = AtomicUsize::new(hint.filter(|&n| n < pinned.len()).unwrap_or(0));
+        Self { pinned, preferred }
+    }
+
+    pub(super) fn remember(&self, guest: &Guest) {
+        self.preferred.store(guest.index, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct Guest {
+    index: usize,
+    link: Link,
+}
 
 pub(super) fn destination(invite: &Path, key: Option<&Path>) -> RemoteResult<(String, Route)> {
     let invitation: Invitation =
@@ -65,12 +86,14 @@ pub(super) fn destination(invite: &Path, key: Option<&Path>) -> RemoteResult<(St
 }
 
 impl Guest {
-    pub(super) fn connect(routes: &[Route]) -> RemoteResult<Self> {
-        Ok(Self(Route::connect_any(routes)?))
+    pub(super) fn connect(routes: &Routes) -> RemoteResult<Self> {
+        let preferred = routes.preferred.load(Ordering::Relaxed);
+        let (index, link) = Route::connect_preferred(&routes.pinned, preferred)?;
+        Ok(Self { index, link })
     }
 
     pub(super) fn exchange(&mut self, request: Request) -> RemoteResult<Response> {
-        self.0.exchange_record(&request)
+        self.link.exchange_record(&request)
     }
 }
 
@@ -243,6 +266,24 @@ mod tests {
                 assert!(
                     restrict(
                         Request::Pool {
+                            id: "tab".into(),
+                            action
+                        },
+                        "tab",
+                        Role::Edit,
+                        joined
+                    )
+                    .is_none()
+                );
+            }
+            for action in [
+                Control::Assign { member: 1 },
+                Control::ClearWriter,
+                Control::Members,
+            ] {
+                assert!(
+                    restrict(
+                        Request::Manage {
                             id: "tab".into(),
                             action
                         },

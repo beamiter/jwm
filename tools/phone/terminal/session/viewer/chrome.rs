@@ -33,6 +33,32 @@ impl View {
                 if compact { "只看" } else { "本地只看" }.into(),
             );
         }
+        if let Some(p) = &state.presence
+            && let Some(w) = &p.writer
+            && !p.paused
+        {
+            if w.member != p.member {
+                return (
+                    Tone::Quiet,
+                    if compact {
+                        "旁观".into()
+                    } else {
+                        format!("主笔 #{} {}", w.member, fit(&w.name, (width / 3).min(16)))
+                    },
+                );
+            }
+            if state.frame.as_ref().is_some_and(|f| f.writable) && state.focus.is_none() {
+                return (
+                    Tone::Live,
+                    if compact {
+                        "主笔"
+                    } else {
+                        "主笔 · 直接输入"
+                    }
+                    .into(),
+                );
+            }
+        }
         if state.role == Role::Edit && state.frame.as_ref().is_some_and(|f| !f.writable) {
             return (
                 Tone::Alert,
@@ -185,6 +211,12 @@ impl View {
         };
         let role = if self.protected {
             "本地只看"
+        } else if let Some(p) = &state.presence
+            && let Some(w) = &p.writer
+            && !p.paused
+            && w.member != p.member
+        {
+            "仅主笔可输入"
         } else if state.role == Role::Edit && state.frame.as_ref().is_some_and(|f| !f.writable) {
             "输入已暂停"
         } else {
@@ -254,8 +286,26 @@ impl View {
             add(Some(Tone::Strong), &state.title);
             add(None, &meta);
         }
+        let mut observing = false;
+        if let Some(p) = &state.presence {
+            if let Some(w) = &p.writer {
+                let mine = w.member == p.member;
+                observing = !mine && !p.paused;
+                let mark = if mine { "（你）" } else { "" };
+                add(
+                    Some(Tone::Focus),
+                    &format!(
+                        "我的连接 #{}  ·  主笔 #{} {}{mark}",
+                        p.member, w.member, w.name
+                    ),
+                );
+                add(None, "仅主笔可向终端输入  ·  主笔离开自动暂停");
+            } else {
+                add(None, &format!("我的连接 #{}", p.member));
+            }
+        }
         if state.role == Role::Edit {
-            if state.frame.as_ref().is_some_and(|f| !f.writable) {
+            if !observing && state.frame.as_ref().is_some_and(|f| !f.writable) {
                 add(Some(Tone::Alert), "共享输入已暂停  ·  仍可浏览和提案");
             }
             add(
@@ -285,7 +335,7 @@ impl View {
         );
         add(None, &members);
         add(None, "Ctrl+B   全屏回看  ·  ↑↓ 逐行  ·  End 实时");
-        add(None, "Ctrl+N   画面回放  ·  ←→ 逐帧  ·  Esc 实时");
+        add(None, "Ctrl+N   画面回放  ·  ←→ 逐帧  ·  / 搜全部帧");
         add(None, "         本机暂存最近两分钟  ·  回放中 Ctrl+U 清空");
         add(None, "Ctrl+F   本地搜索  ·  PgUp 载入更早的历史");
         add(None, "Tab      搜索时切换英文大小写匹配");

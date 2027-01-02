@@ -64,11 +64,30 @@ pub(super) fn publish(id: &str, role: Role, peer: &str) -> RemoteResult<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
+// A local session ID belongs to one broker and one source process. This
+// identity stays inside the picker, never in the published directory or JSON.
+#[derive(Clone, PartialEq)]
+struct Source {
+    broker: wire::App,
+    pane: String,
+    pid: u32,
+    writable: bool,
+}
+
+#[derive(Clone, Serialize)]
 struct Row {
     origin: String,
+    #[serde(skip)]
+    source: Option<Source>,
     #[serde(flatten)]
     entry: pool::Entry,
+}
+
+pub(super) fn filter(value: &str) -> Result<String, &'static str> {
+    if value.len() > QUERY_MAX || value.chars().any(wire::unsafe_character) {
+        return Err("只支持单行搜索，最多 256 字节");
+    }
+    Ok(value.trim().to_owned())
 }
 
 impl Row {
@@ -79,6 +98,21 @@ impl Row {
     fn order(&self, other: &Self) -> std::cmp::Ordering {
         let (a, b) = (&self.entry, &other.entry);
         (a.app, a.number, &a.id).cmp(&(b.app, b.number, &b.id))
+    }
+
+    // A republish has a fresh slot, even for an unchanged room ID and title.
+    // Expiry and participant count can change without changing the grant.
+    fn same_share(&self, other: &Self) -> bool {
+        let (a, b) = (&self.entry, &other.entry);
+        self.origin == other.origin
+            && self.source == other.source
+            && a.id == b.id
+            && a.slot == b.slot
+            && a.app == b.app
+            && a.number == b.number
+            && a.title == b.title
+            && a.role == b.role
+            && a.paused == b.paused
     }
 
     fn matches(&self, query: &str) -> bool {
@@ -243,6 +277,12 @@ fn discover(local_only: bool, interactive: bool) -> RemoteResult<Snapshot> {
             }
             snap.sessions.push(Row {
                 origin: "local".into(),
+                source: Some(Source {
+                    broker: *app,
+                    pane: pane.id.clone(),
+                    pid: pane.pid,
+                    writable: pane.writable,
+                }),
                 entry: pool::Entry {
                     id: room.id.clone(),
                     slot: String::new(),
@@ -281,6 +321,7 @@ impl Snapshot {
                 for entry in rows {
                     self.sessions.push(Row {
                         origin: self.peer.clone().unwrap(),
+                        source: None,
                         entry,
                     });
                 }
@@ -312,8 +353,12 @@ impl Snapshot {
     }
 }
 
-pub(super) fn probe(local: bool, json: bool) -> RemoteResult<()> {
-    let snap = discover(local, false)?;
+pub(super) fn probe(local: bool, json: bool, query: Option<&str>) -> RemoteResult<()> {
+    let mut snap = discover(local, false)?;
+    if let Some(query) = query {
+        let term = query.to_lowercase();
+        snap.sessions.retain(|row| row.matches(&term));
+    }
     if json {
         return line(&snap);
     }
@@ -325,12 +370,16 @@ pub(super) fn probe(local: bool, json: bool) -> RemoteResult<()> {
 }
 
 pub(super) fn remote(id: &str, slot: &str, name: &str) -> RemoteResult<()> {
+    remote_near(id, slot, name, None)
+}
+
+fn remote_near(id: &str, slot: &str, name: &str, preferred: Option<usize>) -> RemoteResult<()> {
     if !wire::valid_pane(id) {
         return Err("需要完整的会话 ID".into());
     }
     pool::Pair::required()?;
     let endpoint = Endpoint {
-        destination: Destination::Relay(pool::mirrors(slot)?),
+        destination: Destination::Relay(pool::mirrors_near(slot, preferred)?),
         id: id.into(),
         name: name.into(),
     };
@@ -369,7 +418,7 @@ fn open(rows: &[Row], selected: &BTreeSet<usize>, name: &str) -> RemoteResult<()
         picker::ask("回车继续")?;
     }
     match first.slot() {
-        Some(slot) => remote(&first.entry.id, slot, name),
+        Some(slot) => remote_near(&first.entry.id, slot, name, first.entry.connections),
         None => Target {
             session: Some(first.entry.id.clone()),
             invite: None,
@@ -399,6 +448,25 @@ fn by_id(rows: &[Row], ids: &str) -> RemoteResult<BTreeSet<usize>> {
         .collect()
 }
 
+pub(super) fn open_ids(
+    name: &str,
+    local: bool,
+    ids: &str,
+    query: Option<&str>,
+) -> RemoteResult<()> {
+    let rows = discover(local, false)?.sessions;
+    // Filtering must never turn an ambiguous prefix into a unique match.
+    // Reject the whole request before launching even one window.
+    let selected = by_id(&rows, ids)?;
+    if let Some(query) = query {
+        let term = query.to_lowercase();
+        if selected.iter().any(|&i| !rows[i].matches(&term)) {
+            return Err("所选会话不符合筛选条件，未打开任何镜像".into());
+        }
+    }
+    open(&rows, &selected, name)
+}
+
 fn numbers(value: &str, len: usize) -> Option<BTreeSet<usize>> {
     value
         .split(',')
@@ -413,10 +481,20 @@ fn numbers(value: &str, len: usize) -> Option<BTreeSet<usize>> {
 }
 
 #[derive(Default)]
+struct Refresh {
+    // At most eight original rows. Remote selections are reserved until
+    // the peer replies or times out. They cannot be opened in the meantime.
+    waiting: Vec<Row>,
+    kept: usize,
+    removed: usize,
+}
+
+#[derive(Default)]
 struct Picker {
     // All indices here refer to Snapshot.sessions. Page-relative numbers
     // are translated exactly once through the page the user saw.
     selected: BTreeSet<usize>,
+    refresh: Refresh,
     multi: bool,
     only_selected: bool,
     query: String,
@@ -432,6 +510,64 @@ struct Page {
 }
 
 impl Picker {
+    fn begin_refresh(&mut self, rows: &[Row]) {
+        self.refresh = Refresh {
+            waiting: std::mem::take(&mut self.selected)
+                .into_iter()
+                .map(|i| rows[i].clone())
+                .collect(),
+            ..Refresh::default()
+        };
+        self.only_selected = false;
+        self.page = 0;
+    }
+
+    fn reconcile(&mut self, snap: &Snapshot) {
+        let progress = &mut self.refresh;
+        if !progress.waiting.is_empty() {
+            self.notice = "";
+        }
+        progress.waiting.retain(|old| {
+            if old.slot().is_some() && snap.pending.is_some() {
+                return true;
+            }
+            let mut candidates = snap.sessions.iter().enumerate().filter(|(_, row)| {
+                row.slot().is_some() == old.slot().is_some() && row.entry.id == old.entry.id
+            });
+            if let (Some((i, current)), None) = (candidates.next(), candidates.next())
+                && current.same_share(old)
+                && !current.entry.occupied
+                && self.selected.insert(i)
+            {
+                progress.kept += 1;
+            } else {
+                progress.removed += 1;
+            }
+            false
+        });
+    }
+
+    fn ready_to_open(&mut self, visible: &[usize]) -> bool {
+        if !self.refresh.waiting.is_empty() {
+            self.notice = "正在核对配对会话，按 m 可取消多选";
+        } else if self.selected.is_empty() {
+            self.notice = "请先勾选可接入的会话";
+        } else if !self.only_selected
+            && (self.refresh.removed > 0 || self.selected.iter().any(|i| !visible.contains(i)))
+        {
+            self.only_selected = true;
+            self.page = 0;
+            self.notice = if self.refresh.removed > 0 {
+                "请核对保留的会话，再按 o 打开"
+            } else {
+                "请核对跨页已选，再按 o 打开"
+            };
+        } else {
+            return true;
+        }
+        false
+    }
+
     fn page(&self, rows: &[Row], query: Option<&str>, per_page: usize) -> Page {
         let term = query.unwrap_or(&self.query).to_lowercase();
         let indices: Vec<_> = if self.only_selected && query.is_none() {
@@ -489,6 +625,24 @@ impl Picker {
                 Tone::Heading,
                 format!("核对已选 {} / 8   ·   点击取消", self.selected.len()),
             );
+        } else if query.is_none() && !self.refresh.waiting.is_empty() {
+            menu.note(
+                Tone::Hint,
+                format!(
+                    "已选 {} · 取消 {} · 待核对 {}",
+                    self.selected.len(),
+                    self.refresh.removed,
+                    self.refresh.waiting.len()
+                ),
+            );
+        } else if query.is_none() && self.refresh.removed > 0 {
+            menu.note(
+                Tone::Alert,
+                format!(
+                    "保留 {} · 取消 {} · 已失效、已满或变更",
+                    self.refresh.kept, self.refresh.removed
+                ),
+            );
         } else if !filter.is_empty() || query.is_some() {
             let count = if self.multi {
                 format!("已选 {} · ", self.selected.len())
@@ -511,6 +665,11 @@ impl Picker {
                 } else {
                     "暂无可加入的会话，请在源标签右键选择 Share to Pool。"
                 },
+            );
+        } else if self.multi && self.refresh.kept > 0 {
+            menu.note(
+                Tone::Heading,
+                format!("刷新后保留 {} 个勾选", self.refresh.kept),
             );
         } else if self.multi {
             menu.note(
@@ -555,10 +714,17 @@ impl Picker {
             );
         }
         if self.multi {
+            let pending = !self.refresh.waiting.is_empty();
             menu.choice(
                 'o',
-                Tone::Live,
-                format!("打开已选的 {} 个会话  ·  独立输入", self.selected.len()),
+                if pending { Tone::Quiet } else { Tone::Live },
+                if pending {
+                    "核对完成后可打开已选会话".into()
+                } else if self.only_selected && page.pages > 1 {
+                    format!("打开全部 {} 个会话  ·  包含其他页", self.selected.len())
+                } else {
+                    format!("打开已选的 {} 个会话  ·  独立输入", self.selected.len())
+                },
             );
             if !compact {
                 menu.choice('a', Tone::Focus, "选中本页可接入的会话");
@@ -573,7 +739,7 @@ impl Picker {
                 );
             }
         }
-        if !snap.sessions.is_empty() {
+        if self.multi || !snap.sessions.is_empty() {
             menu.choice(
                 'm',
                 Tone::Focus,
@@ -594,7 +760,7 @@ impl Picker {
             );
         }
         if height > 10 || !self.multi {
-            menu.choice('r', Tone::Quiet, "重新发现  ·  清空选择");
+            menu.choice('r', Tone::Quiet, "重新发现  ·  保留仍可接入的勾选");
         }
         if !compact {
             menu.choice('i', Tone::Quiet, "用邀请文件连接");
@@ -603,10 +769,17 @@ impl Picker {
     }
 
     fn select(&mut self, next: BTreeSet<usize>) {
-        if next.len() > 8 {
-            self.notice = "一次最多打开 8 个镜像";
+        if next.len() + self.refresh.waiting.len() > 8 {
+            self.notice = "含待核对的会话，最多选择 8 个";
         } else {
             self.selected = next;
+            if self.refresh.waiting.is_empty() {
+                self.refresh = Refresh::default();
+            } else {
+                // A manual change to the local subset can race a slow peer.
+                // Count only the checks still active when its reply lands.
+                self.refresh.kept = self.selected.len();
+            }
             if self.selected.is_empty() {
                 self.only_selected = false;
             }
@@ -614,31 +787,33 @@ impl Picker {
     }
 
     fn apply_query(&mut self, query: &str) {
-        if query.len() > QUERY_MAX || query.chars().any(wire::unsafe_character) {
-            self.notice = "只支持单行搜索，最多 256 字节";
-            return;
-        }
-        self.query = query.trim().to_owned();
+        self.query = match filter(query) {
+            Ok(value) => value,
+            Err(message) => {
+                self.notice = message;
+                return;
+            }
+        };
         self.only_selected = false;
         self.page = 0;
     }
 }
 
-pub(super) fn browse(name: &str, local: bool, ids: Option<&str>) -> RemoteResult<()> {
-    let mut picker = Picker::default();
-    let interactive = ids.is_none() && Menu::interactive();
+pub(super) fn browse(name: &str, local: bool, query: Option<String>) -> RemoteResult<()> {
+    let mut picker = Picker {
+        query: query.unwrap_or_default(),
+        ..Picker::default()
+    };
+    let interactive = Menu::interactive();
     loop {
-        if ids.is_none() && io::stdout().is_terminal() {
+        if io::stdout().is_terminal() {
             println!("正在查找共享会话…");
         }
         let mut snap = discover(
             local,
             interactive && ui::size().0 >= 38 && ui::size().1 >= 10,
         )?;
-        if let Some(ids) = ids {
-            let rows = &snap.sessions;
-            return open(rows, &by_id(rows, ids)?, name);
-        }
+        picker.reconcile(&snap);
         loop {
             let (menu, mut page) = picker.draw(&snap, None, ui::size());
             let prompt = if ui::size().1 < 14 {
@@ -650,7 +825,9 @@ pub(super) fn browse(name: &str, local: bool, ids: Option<&str>) -> RemoteResult
                 prompt,
                 picker::ask,
                 Some(&mut |query, size, dirty| {
-                    if !snap.receive(false) && !dirty {
+                    if snap.receive(false) {
+                        picker.reconcile(&snap);
+                    } else if !dirty {
                         return None;
                     }
                     let (menu, next) = picker.draw(&snap, query, size);
@@ -668,15 +845,16 @@ pub(super) fn browse(name: &str, local: bool, ids: Option<&str>) -> RemoteResult
             }
             match choice.to_ascii_lowercase().as_str() {
                 "" | "q" => return Ok(()),
+                "r" | "s" if !picker.refresh.waiting.is_empty() => {
+                    picker.notice = "正在核对配对会话，按 m 可取消多选";
+                }
                 "r" => {
-                    picker = Picker {
-                        query: picker.query,
-                        ..Picker::default()
-                    };
+                    picker.begin_refresh(rows);
                     break;
                 }
                 "m" => {
                     picker.multi = !picker.multi;
+                    picker.refresh = Refresh::default();
                     picker.select(BTreeSet::new());
                 }
                 "n" => picker.page = (page.number + 1) % page.pages,
@@ -690,13 +868,8 @@ pub(super) fn browse(name: &str, local: bool, ids: Option<&str>) -> RemoteResult
                     next.extend(visible.iter().copied().filter(|&i| !rows[i].entry.occupied));
                     picker.select(next)
                 }
-                "o" if picker.multi && !picker.selected.is_empty() => {
-                    if !picker.only_selected && picker.selected.iter().any(|i| !visible.contains(i))
-                    {
-                        picker.only_selected = true;
-                        picker.page = 0;
-                        picker.notice = "请核对跨页已选，再按 o 打开";
-                    } else {
+                "o" if picker.multi => {
+                    if picker.ready_to_open(visible) {
                         return open(rows, &picker.selected, name);
                     }
                 }
@@ -754,6 +927,12 @@ mod tests {
     fn row(id: &str, slot: &str) -> Row {
         Row {
             origin: if slot.is_empty() { "local" } else { "studio" }.into(),
+            source: slot.is_empty().then(|| Source {
+                broker: wire::App::Anvil,
+                pane: "a".repeat(32),
+                pid: 1,
+                writable: true,
+            }),
             entry: pool::Entry {
                 id: id.into(),
                 slot: slot.into(),
@@ -766,6 +945,107 @@ mod tests {
                 paused: false,
                 remaining_seconds: None,
             },
+        }
+    }
+
+    #[test]
+    fn refresh_requires_a_unique_unchanged_source_and_grant() {
+        let local = row("abc00100", "");
+        let remote = row("abc00100", "slot");
+        let mut snap = Snapshot {
+            sessions: vec![],
+            peer: Some("studio".into()),
+            remote_status: "online",
+            pending: None,
+        };
+        let mut picker = Picker::default();
+        let mut check = |previous: &Row, next: Vec<Row>, keep: bool| {
+            picker.select(BTreeSet::from([0]));
+            picker.begin_refresh(std::slice::from_ref(previous));
+            snap.sessions = next;
+            picker.reconcile(&snap);
+            assert_eq!(picker.selected.len(), usize::from(keep));
+            assert_eq!(picker.refresh.removed, usize::from(!keep));
+        };
+        for previous in [&local, &remote] {
+            check(previous, vec![], false);
+            check(previous, vec![previous.clone(), previous.clone()], false);
+            let mut other = previous.clone();
+            other.entry.connections = Some(2);
+            other.entry.remaining_seconds = Some(600);
+            check(previous, vec![other], true);
+            for change in [
+                |r: &mut Row| r.entry.id.push('1'),
+                |r: &mut Row| r.entry.occupied = true,
+                |r: &mut Row| r.entry.role = Role::View,
+                |r: &mut Row| r.entry.paused = true,
+                |r: &mut Row| r.entry.slot.push('2'),
+                |r: &mut Row| r.origin.push('x'),
+                |r: &mut Row| r.entry.number += 1,
+                |r: &mut Row| r.entry.app = wire::App::Ember,
+            ] {
+                let mut next = previous.clone();
+                change(&mut next);
+                check(previous, vec![next], false);
+            }
+        }
+        check(&local, vec![remote], false);
+        for change in [
+            |s: &mut Source| s.pid += 1,
+            |s: &mut Source| s.broker = wire::App::Forge,
+            |s: &mut Source| s.pane.push('1'),
+            |s: &mut Source| s.writable = false,
+        ] {
+            let mut next = local.clone();
+            change(next.source.as_mut().unwrap());
+            check(&local, vec![next], false);
+        }
+    }
+
+    #[test]
+    fn refresh_waits_for_selected_peer_and_never_opens_a_partial_set_silently() {
+        let local = row("abc00100", "");
+        let old = [local.clone(), row("abc00200", "slot")];
+        for slot in [Some("slot"), Some("replacement"), None] {
+            let (tx, rx) = mpsc::channel();
+            let mut snap = Snapshot {
+                sessions: vec![row("abc00000", ""), local.clone()],
+                peer: Some("studio".into()),
+                remote_status: "probing",
+                pending: Some(Pending {
+                    rx,
+                    deadline: Instant::now() + Duration::from_secs(2),
+                }),
+            };
+            let mut picker = Picker {
+                multi: true,
+                ..Picker::default()
+            };
+            picker.select(BTreeSet::from([0, 1]));
+            picker.begin_refresh(&old);
+            picker.reconcile(&snap);
+            assert_eq!(picker.selected, BTreeSet::from([1]));
+            assert!(!picker.ready_to_open(&[1]));
+            assert_eq!(picker.refresh.waiting.len(), 1);
+            picker.select((0..8).collect());
+            assert_eq!(picker.selected, BTreeSet::from([1]));
+            if let Some(slot) = slot {
+                tx.send(Ok(vec![row("abc00200", slot).entry])).unwrap();
+            }
+            drop(tx);
+            assert!(snap.receive(false));
+            picker.reconcile(&snap);
+            assert!(picker.refresh.waiting.is_empty());
+            if slot == Some("slot") {
+                assert_eq!(picker.selected, BTreeSet::from([1, 2]));
+                assert!(!picker.ready_to_open(&[1]));
+                assert!(picker.ready_to_open(&[1, 2]));
+            } else {
+                assert_eq!(picker.selected, BTreeSet::from([1]));
+                assert!(!picker.ready_to_open(&[1]));
+                assert!(picker.only_selected);
+                assert!(picker.ready_to_open(&[1]));
+            }
         }
     }
 

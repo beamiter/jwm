@@ -593,7 +593,10 @@ Keep the source tab open. To join, choose **Probe Session Pool…** on another t
 Press **/** to filter by title, app, access or availability. For example,
 `app:frost role:edit is:free` finds Frost shares with editing access and room
 for another connection. Use **m** to select across pages, **s** to review
-and **o** to open up to eight sessions in separate windows.
+and **o** to open up to eight sessions in separate windows. **r** keeps
+available selections with the same source, publication and permissions.
+Use `jterm-phone session probe --filter 'app:frost is:free' --json` in
+scripts or apply the same filter to `session pool`.
 
 With a paired desktop, publish for viewing (**v**), proposals (**t**) or
 editing (**w**). Check the device name before confirming. One publication
@@ -653,9 +656,11 @@ Mirrors try to rejoin for 15 seconds after a connection loss. Check the
 recovered screen and press Ctrl+G to resume.
 
 **Ctrl+N** replays recent screens, including full-screen programs that have
-already exited. Step with ← and →, search one frame with Ctrl+F and return
-with Esc. Each window keeps up to two minutes or 256 frames in memory with
-a budget of about 8 MiB. Replay pauses capture. Ctrl+U clears older frames.
+already exited. Step with ← and → or use **/** to search across all retained
+frames. Press Enter to jump to the original row and column. Ctrl+F searches
+just the current frame. Esc returns from replay to live output. Each window
+keeps up to two minutes or 256 frames in memory with a budget of about 8 MiB.
+Replay pauses capture. Ctrl+U clears older frames outside search.
 
 **Ctrl+B** freezes the local viewport while the source and other mirrors
 keep running. Use the arrows to scroll, PgUp to load older history and
@@ -670,6 +675,12 @@ sends terminal input. Esc closes the list. When returning to direct input,
 wait for the live header before typing. Keys buffered during the transition
 are discarded. Editable mirrors support modified arrows such as Shift+Left,
 function keys and Alt+letter on current terminal builds.
+
+To reserve input for one connected editor, open **g** then **w** on the
+source management page. Check their connection number against **Ctrl+O**
+on the mirror and confirm with `writer`. Choose **a** and type `edit` on
+the members page to let editors take turns again. Disconnecting the writer
+automatically pauses shared input. Assigning a writer keeps a pause in force.
 
 From the source management page, choose **g** then **l** to block new joins
 and reconnects. Existing members keep their permissions. Select a connection

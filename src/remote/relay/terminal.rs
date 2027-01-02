@@ -90,26 +90,55 @@ impl Route {
     /// Only an authenticated offline/busy reply permits trying another
     /// route. A peer handshake, let alone a request, is never replayed.
     pub fn connect_any(routes: &[Self]) -> RemoteResult<Link> {
+        Self::connect_preferred(routes, 0).map(|(_, link)| link)
+    }
+
+    /// Try a previously selected index first. A stale preference may point
+    /// at a busy or no longer registered route, so visit the remaining ones
+    /// in their original order, including the legacy route at index zero.
+    pub fn connect_preferred(routes: &[Self], preferred: usize) -> RemoteResult<(usize, Link)> {
+        Self::connect_using(routes, preferred, Self::join_relay)
+    }
+
+    fn join_relay(&self) -> RemoteResult<TcpStream> {
+        let socket = connect_with_timeout(self.target.address(), CONNECT_TIMEOUT)?;
+        self.access().join(socket)
+    }
+
+    fn connect_using(
+        routes: &[Self],
+        preferred: usize,
+        mut join: impl FnMut(&Self) -> RemoteResult<TcpStream>,
+    ) -> RemoteResult<(usize, Link)> {
         if routes.is_empty() {
             return Err("missing terminal route".into());
         }
+        let first = if preferred < routes.len() {
+            preferred
+        } else {
+            0
+        };
         let mut delays = [150, 300, 450].into_iter();
         loop {
-            for (index, route) in routes.iter().enumerate() {
-                let socket = connect_with_timeout(route.target.address(), CONNECT_TIMEOUT)?;
-                match route.access().join(socket) {
+            let order = std::iter::once(first).chain((0..routes.len()).filter(|&i| i != first));
+            for (attempt, index) in order.enumerate() {
+                let route = &routes[index];
+                match join(route) {
                     Err(error)
                         if route.target.id().starts_with(SESSION_PREFIX)
                             && error.is::<super::Unpaired>() =>
                     {
-                        if index + 1 == routes.len() {
+                        if attempt + 1 == routes.len() {
                             let Some(delay) = delays.next() else {
                                 return Err(error);
                             };
                             std::thread::sleep(Duration::from_millis(delay));
                         }
                     }
-                    result => return Link::start(result?, &route.key, route.target.id(), false),
+                    result => {
+                        let link = Link::start(result?, &route.key, route.target.id(), false)?;
+                        return Ok((index, link));
+                    }
                 }
             }
         }
@@ -313,6 +342,99 @@ impl Link {
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn four_mirrors_prefer_their_own_route_and_can_fill_a_hole() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes: Vec<_> = (0..4)
+            .map(|index| {
+                let target = format!("tab-{index}@{address}").parse().unwrap();
+                Route::session(&target, &[1; 32], &[2; 32]).unwrap()
+            })
+            .collect();
+        let stop = AtomicBool::new(false);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let stop = &stop;
+        thread::scope(|scope| {
+            scope.spawn(|| super::super::server::serve(listener, &[1; 32], stop).unwrap());
+            for (index, route) in routes.iter().enumerate() {
+                let ready = &ready;
+                scope.spawn(move || {
+                    route
+                        .serve_with_progress(
+                            stop,
+                            |progress| {
+                                if progress == super::super::ShareProgress::Waiting {
+                                    ready.send(()).unwrap();
+                                }
+                            },
+                            || move |_: ()| Ok(index),
+                        )
+                        .unwrap()
+                });
+            }
+            // Count real authenticated relay attempts, not elapsed time. Wait
+            // for the registration gap between batches so the comparison only
+            // measures route selection. Keep successful links simultaneously.
+            let batch = |hints: &[usize]| -> RemoteResult<_> {
+                for _ in hints {
+                    waiting.recv_timeout(Duration::from_secs(5))?;
+                }
+                let mut links = Vec::new();
+                let mut chosen = Vec::new();
+                let mut attempts = 0;
+                for &hint in hints {
+                    let (index, mut link) = Route::connect_using(&routes, hint, |route| {
+                        attempts += 1;
+                        route.join_relay()
+                    })?;
+                    let host: usize = link.exchange_record(&())?;
+                    if host != index {
+                        return Err("wrong session route".into());
+                    }
+                    links.push(link);
+                    chosen.push(index);
+                }
+                Ok((attempts, chosen, links))
+            };
+            let run = || -> RemoteResult<_> {
+                let (baseline, slots, links) = batch(&[0; 4])?;
+                drop(links);
+                let (hinted, _, mut links) = batch(&[0, 1, 2, 3])?;
+                drop(links.remove(0));
+                // Three viewers remain, but the count now points at a busy
+                // route. Route zero must be tried immediately afterwards.
+                let (hole, filled, replacement) = batch(&[3])?;
+                drop((links, replacement));
+                let (rejoin, selected, _) = batch(&slots)?;
+                Ok((baseline, hinted, hole, filled, rejoin, selected))
+            };
+            let counts = run();
+            stop.store(true, Ordering::Release);
+            assert_eq!(counts.unwrap(), (10, 4, 2, vec![0], 4, vec![0, 1, 2, 3]));
+        });
+    }
+
+    #[test]
+    fn failed_peer_handshake_never_visits_a_second_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = ["tab", "tab-1"].map(|name| {
+            let target = format!("{name}@{address}").parse().unwrap();
+            Route::session(&target, &[1; 32], &[2; 32]).unwrap()
+        });
+        let mut attempts = vec![];
+        let result = Route::connect_using(&routes, 1, |route| {
+            attempts.push(route.target.id().to_owned());
+            let socket = TcpStream::connect(address)?;
+            // The chosen peer disappears just after relay pairing.
+            drop(listener.accept()?);
+            Ok(socket)
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, ["sess-tab-1"]);
+    }
 
     #[test]
     fn successive_cli_calls_wait_for_registration_and_get_fresh_state() {

@@ -11,7 +11,7 @@
 
 **查找会话**　按 **/** 或 **Ctrl+F** 输入关键词，用空格组合多个条件。例如 `app:frost role:edit is:free` 可筛出有空位的 Frost 编辑会话。还可以用 `from:office`、`id:012345`、`is:local`、`is:remote`、`is:paused` 或 `is:full`。Enter 应用，Esc 取消，Ctrl+U 清空后回车可恢复全部会话。可接入的会话也可能已暂停输入。
 
-**跨页核对**　多选时用 **a** 选本页可接入项，**n** 和 **b** 翻页。切换筛选保留勾选，**s** 核对全部已选。有选择项不在当前页时，第一次按 **o** 先进入核对页，再次按 **o** 才会打开。**r** 重新发现，保留筛选并清空选择。配对端没有发布时可能和离线显示相同。本机列表仍可用。
+**跨页核对**　多选时用 **a** 选本页可接入项，**n** 和 **b** 翻页。切换筛选保留勾选，**s** 核对全部已选。有选择项不在当前页时，第一次按 **o** 先进入核对页，再次按 **o** 才会打开。**r** 重新发现，保留筛选及仍可接入的原有勾选。来源、权限、暂停状态或发布入口变化的勾选会被取消，已满、下线或撤回重发的会话也需重新选择。核对配对端期间可以继续选择，待结果到齐后再按 **o**。有勾选失效时先核对保留项。配对端没有发布时可能和离线显示相同。本机列表仍可用。
 
 本机的 `2/32` 表示该会话共有两个参与连接。配对端的 `2/4` 只统计该发布的公网镜像，也占用源会话的总名额。两端升级后，一条发布最多支持四个并发镜像。可用名额以接入时为准。与旧版共享池混用时，旧端只能使用首个入口，可能不显示人数。单独签发的邀请仍限一条并发连接。
 
@@ -26,11 +26,15 @@
 ```bash
 jterm-phone session probe              # 发现本机和配对端
 jterm-phone session probe --local      # 仅查看本机
+jterm-phone session probe --filter 'app:frost role:edit is:free' --json
+jterm-phone session pool --filter 'is:remote 构建'
 jterm-phone session pool               # 交互选择
 jterm-phone session pool --open 01234567,89abcdef --name Frost
 jterm-phone session publish 01234567 --role propose  # 只允许浏览和提案
 jterm-phone session withdraw 01234567
 ```
+
+`probe --filter` 筛选文本或 JSON 列表，`pool --filter` 用同一组条件打开选择页。与 `--open` 合用时，先在完整目录检查每个 ID 是否唯一，再检查筛选条件，任一项不符都不会开窗。配对镜像接入时会参考当前连接数选择入口，断线时优先尝试上次成功接入的入口。只有同一次发布中的入口可互相替换。
 
 ### 从源端打开其余四个终端
 
@@ -40,11 +44,11 @@ jterm-phone session withdraw 01234567
 
 | 操作 | 效果 |
 | --- | --- |
-| Ctrl+N | 回放本机近期收到的画面，←→ 逐帧，Ctrl+F 搜索本帧，Esc 返回实时画面 |
+| Ctrl+N | 回放本机近期收到的画面，←→ 逐帧，/ 搜全部帧，Ctrl+F 搜本帧，Esc 返回实时画面 |
 | Ctrl+B | 固定当前输出，进入本地全屏回看。↑↓ 逐行，PgUp/PgDn 翻页，←→ 平移，End 或 Esc 返回实时画面 |
 | Ctrl+F | 搜索当前画面或回看的历史。Tab 切换英文大小写匹配。按 Ctrl+Y 把选中行引用到空提案草稿 |
 | Ctrl+P | 查看全部提案。↑↓ 选择，Enter 打开详情，Ctrl+Y 复制到空草稿，Esc 返回 |
-| Ctrl+O | 打开会话信息，查看在线成员、专注输入者和可用按键。↑↓ 或 PgUp/PgDn 滚动，Esc 或 Ctrl+O 返回 |
+| Ctrl+O | 打开会话信息，查看自己的连接编号、主笔、在线成员和可用按键。↑↓ 或 PgUp/PgDn 滚动，Esc 或 Ctrl+O 返回 |
 | 信息页按 Tab | 有编辑权限时开启或关闭「本地只看」。可继续提案和回看。若正在专注输入，先返回镜像按 Ctrl+T 释放 |
 | Ctrl+T | 申请或释放专注输入。编辑者可临时保留镜像和 agent 的输入权 |
 | Ctrl+G | 在镜像和提案界面之间切换。可先写草稿、听取其他 agent 的方案，再回到镜像。草稿不会随切换发出 |
@@ -58,6 +62,10 @@ jterm-phone session withdraw 01234567
 ### 回放被覆盖的画面
 
 全屏编辑器退出、进度条被覆盖或上一屏报错一闪而过时，在镜像或提案板按 **Ctrl+N**。默认定位到上一帧，顶栏时间以打开回放时为基准。←→ 逐帧，PgUp/PgDn 每次跳十帧，Home 到最早一帧。小窗口可用 ↑↓ 逐行移动，Tab 和 Shift+Tab 左右平移。**Ctrl+F** 只查当前帧，具有提案权限时可用 **Ctrl+Y** 引用到空草稿。
+
+**查找消失的输出**　在回放里按 **/** 搜索全部保留帧，包括已退出的备用屏。新结果排在底部，↑↓ 选择更早或更新的结果，PgUp/PgDn 翻页，Home/End 到最早或最新。Enter 定位到当时的画面并显示行列号，Esc 取消，Tab 切换英文大小写匹配。搜索中 Ctrl+U 只清关键词，Ctrl+Y 将命中行引用到空提案草稿，权限与单帧搜索相同。
+
+同一行在相邻帧里只移动位置或变色时，只列最近一次。行消失后再次出现、同屏有多行相同文本、主屏和备用屏之间的切换都会分别计数。搜索在本机完成。
 
 每个窗口只在内存中暂存自己收到的可见画面，包括备用屏。按最近两分钟、256 帧和约 8 MiB 的预算淘汰旧帧，无法还原接入前或刷新之间遗漏的内容。回放期间固定这段画面，继续接收实时状态，暂不追加帧。按 **Ctrl+U** 清到当前实时画面，断线或退出时清除本窗口的回放。按 **Esc**、**End** 或 **Ctrl+N** 回到实时画面。回放中的按键不会补发给源进程。
 
@@ -80,6 +88,15 @@ jterm-phone session withdraw 01234567
 按 **Ctrl+P** 打开提案列表。新提案排在前面，列表显示编号、作者、提出时的输入轮次和摘要。空间足够时，下方显示选中项的正文预览。↑↓ 选择，PgUp/PgDn 翻页，Home 到最新一条，End 到最早一条。列表更新时按提案编号保持选择。如果其他成员移除了当前提案，请先按方向键重新选择。
 
 **Enter** 在提案板打开详情，**Ctrl+Y** 把选中的提案复制到空草稿。两种操作都不会发布、移除或执行提案。按 **Esc** 或再次按 **Ctrl+P** 直接返回。离开本地页面或从提案板切回镜像时，会丢弃同一批剩余按键，请在看清顶栏后再输入。
+
+### 指定一位主笔
+
+多人一起排查问题时，源端可把共享输入限制给一条已具备编辑权的连接。先让目标成员在镜像按 **Ctrl+O** 核对「我的连接」编号。源端打开 **Share to Pool / Manage…**，选 **g 成员管理**，再选 **w 指定主笔**。按列表编号选编辑者，核对实际连接编号后输入 `writer` 确认。其他成员仍按原权限看画面和提案。显示名可重复，连接编号只在本次共享中有效。
+
+- 在成员页再按 **w** 可以换人。按 **a** 并输入 `edit` 取消指定，允许编辑者轮流输入。变更主笔不会解除已有暂停。恢复输入时，原来被限制的镜像看到「输入已恢复」后要按 **Ctrl+G** 核对。
+- 主笔离开、被移除或服务检测到断线时，自动清除指定并暂停共享输入。重新连接会分配新编号。需要继续限制输入时，先在成员页指定主笔，再回管理主页用 **u** 和 `edit` 恢复。
+- 指定主笔不会提高只读或提案权限。源端键盘和手机不受影响。单次 `send`、`key` 和 `chord` 每次都会新建连接，无法占用主笔的输入权。自动化请用持续运行的 `agent`。
+- 主笔限制持续到源端变更或该连接离开。**Ctrl+T** 申请的临时专注仍有 30 秒空闲期限，释放专注不会取消主笔。原有客户端仍受服务端限制，可能只显示「输入已暂停」。新版镜像与服务协商成功后才显示连接编号与主笔。
 
 ### 锁定接入或移除单个连接
 
@@ -104,6 +121,8 @@ jterm-phone session withdraw 01234567
 ```bash
 jterm-phone session                 # 选择源标签并共享
 jterm-phone session status          # 查看唯一共享的状态，不输出终端内容
+jterm-phone session writer FULL_SESSION_ID --member 7  # 请替换完整会话 ID 和编辑者连接编号
+jterm-phone session writer FULL_SESSION_ID --clear     # 取消指定，保持原有暂停状态
 jterm-phone session seal frost      # 拒绝新接入，保留已有成员
 jterm-phone session status frost --json  # 核对 id 和 admission.connections
 jterm-phone session remove FULL_SESSION_ID --member 7  # 需已锁定，用完整的 32 位会话 ID 和连接编号
@@ -165,7 +184,7 @@ jterm-phone session status "$sid" --json
 
 核对 `id` 与 `sid` 一致，`members` 中有 Anvil、Forge、Ember 和 Aether。对照源标签自然产生的新输出，四个镜像应同时更新。缺少任意一端可再次运行 `jterm-phone session open "$sid"`。显式指定 `--to ember` 会另开一个 Ember，`--to all` 会另开四个窗口。
 
-新版服务的 `status` 只查询元数据，不占成员名额。输出包含 `focus`、`proposal_count`、`remaining_seconds` 等字段，支持暂停时还会返回 `input_paused`，不含终端画面或提案正文。支持成员管理时，`admission.sealed` 表示是否锁定，`admission.connections` 列出每个连接的 `member`、`name`、`role` 和 `focused`。连接旧版服务时会临时以「状态查询」只读加入，剩余时间不可用，管理页需手动刷新。
+新版服务的 `status` 只查询元数据，不占成员名额。输出包含 `focus`、`proposal_count`、`remaining_seconds` 等字段，支持暂停时还会返回 `input_paused`，不含终端画面或提案正文。支持成员管理时，`admission.sealed` 表示是否锁定，`admission.connections` 列出每个连接的 `member`、`name`、`role` 和 `focused`。指定主笔后，`admission.writer` 是其连接编号。连接旧版服务时会临时以「状态查询」只读加入，剩余时间不可用，管理页需手动刷新。
 
 在镜像中按 `Ctrl+Q` 可单独离开。要断开所有镜像并保留原来的 Codex，运行 `jterm-phone session stop "$sid"`。
 
@@ -230,7 +249,7 @@ jterm-phone session status "$sid" --json
 | Ctrl+U、Ctrl+Q | 清空草稿、退出 |
 | PgUp、PgDn、End、←→ | 回看、向下翻页、回到实时、左右平移。回看时 ↑↓ 逐行移动，禁止输入 |
 
-文字输入限一行，最多 4000 个 UTF-8 字节。提案可以包含换行和制表符。遇到不确定的回执，先核对原终端，程序不会自动重发。每次共享写入和已配对手机向该窗格的写入都会推进输入轮次 `turn`。每次实际暂停或恢复共享输入也会推进一轮，重复设置同一状态不会推进。两位协作者同时按同一轮写入，最多接受一次。桌面键盘和程序自身输出仍可能随时改变画面。一次提交是一段输入或一个按键，连续多次输入不会独占终端。
+文字输入限一行，最多 4000 个 UTF-8 字节。提案可以包含换行和制表符。遇到不确定的回执，先核对原终端，程序不会自动重发。每次共享写入和已配对手机向该窗格的写入都会推进输入轮次 `turn`。每次实际变更主笔、暂停或恢复共享输入也会推进一轮，重复设置同一状态不会推进。两位协作者同时按同一轮写入，最多接受一次。桌面键盘和程序自身输出仍可能随时改变画面。一次提交是一段输入或一个按键，连续多次输入不会独占终端。
 
 ## 通过单独的中继邀请加入
 
@@ -304,6 +323,8 @@ jterm-phone session agent "$sid" --name reviewer
 {"op":"write","turn":2,"generation":1,"alternate":false,"input":{"kind":"chord","key":"left","shift":true}}
 {"op":"focus","acquire":false}
 ```
+
+新版 `agent` 首次同步后可从 `presence.member` 读取自身的连接编号。指定主笔时，`presence.writer` 包含主笔的 `member` 和 `name`。`presence.paused` 表示源端是否全局暂停。初始快照与旧版本可能不含 `presence`。发送操作前始终核对当前的 `frame.writable`、`focus` 和 `turn`，主笔变更后请重新读取状态。只有源端管理者可以指定主笔。
 
 编辑会话暂停时，已有和新接入的编辑者仍为 `role=edit`，快照中的 `frame.writable` 变为 `false`。恢复后要读取新快照并按需重新申请专注，禁止重放先前的写入。agent 不能暂停、恢复或续时。
 

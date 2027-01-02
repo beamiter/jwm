@@ -117,6 +117,8 @@ struct Room {
 }
 
 struct Member {
+    // The latest transition that disabled input for this connection.
+    suspended_at: u64,
     name: String,
     role: Role,
 }
@@ -137,7 +139,7 @@ struct Board {
     next_member: u64,
     focus: InputFocus,
     input_paused: bool,
-    last_pause: u64,
+    writer: Option<u64>,
     revision: u64,
     turn: u64,
 }
@@ -228,6 +230,7 @@ struct Participant {
     published: Option<Published>,
     // Independent of the input lease. Writes and history invalidate Seen
     // but do not invalidate a previously delivered set of proposals.
+    presence: bool,
     sent_proposals: u64,
     index: Option<Arc<stream::Index>>,
     cursors: VecDeque<String>,
@@ -262,7 +265,7 @@ struct Seen {
 impl Drop for Participant {
     fn drop(&mut self) {
         let mut board = self.room.board.lock().unwrap();
-        board.remove(self.member);
+        board.remove(self.member, &self.room.input);
     }
 }
 
@@ -295,7 +298,7 @@ impl Hub {
 
     fn pool(&self, id: &str, action: pool::Action) -> Response {
         if let pool::Action::Publish { role, peer } = action {
-            let Response::Activity(info) = self.control(id, Some(Control::Members)) else {
+            let Response::Activity(info) = self.control(id, Some(Control::Members), false) else {
                 return Response::error(ENDED);
             };
             if info.admission.is_none_or(|a| a.sealed) {
@@ -340,10 +343,11 @@ impl Hub {
             has_activity: true,
             has_controls: true,
             has_admission: true,
+            has_writer: true,
         }
     }
 
-    fn control(&self, id: &str, action: Option<Control>) -> Response {
+    fn control(&self, id: &str, action: Option<Control>, detailed: bool) -> Response {
         let Some(room) = self.rooms.lock().unwrap().get(id).cloned() else {
             return Response::error(ENDED);
         };
@@ -363,18 +367,28 @@ impl Hub {
                     return Response::error("only edit sessions can pause or resume input");
                 }
                 let paused = matches!(action, Some(Control::Pause));
-                if paused != board.input_paused {
-                    // Serialize with admitted writes. Retire even a one-shot CLI
-                    // command prepared before a pause/resume between two polls.
-                    let turn = room.input.fetch_add(1, Ordering::Release) + 1;
-                    if paused {
-                        board.last_pause = turn;
-                    }
-                    board.input_paused = paused;
-                    if let Some(member) = board.focus.holder() {
-                        board.focus.release(member);
-                    }
+                let writer = board.writer;
+                board.set_input(&room.input, paused, writer);
+            }
+            Some(Control::Assign { member }) => {
+                if !detailed
+                    || room.summary.role != Role::Edit
+                    || board
+                        .members
+                        .get(&member)
+                        .is_none_or(|m| m.role != Role::Edit)
+                {
+                    return Response::error("只能指定当前在线且有编辑权限的连接");
                 }
+                let paused = board.input_paused;
+                board.set_input(&room.input, paused, Some(member));
+            }
+            Some(Control::ClearWriter) => {
+                if !detailed || room.summary.role != Role::Edit {
+                    return Response::error("仅编辑会话可取消指定主笔");
+                }
+                let paused = board.input_paused;
+                board.set_input(&room.input, paused, None);
             }
             Some(Control::Extend { minutes }) => {
                 if !(1..=1440).contains(&minutes)
@@ -390,7 +404,7 @@ impl Hub {
                 if !board.sealed {
                     return Response::error("请先锁定接入，防止成员自动重连");
                 }
-                if !board.remove(member) {
+                if !board.remove(member, &room.input) {
                     return Response::error("此连接已离开，请刷新成员列表");
                 }
             }
@@ -406,12 +420,14 @@ impl Hub {
             proposal_count: board.proposals.len(),
             remaining_seconds: Some(expires.saturating_duration_since(now).as_secs()),
             input_paused: action.is_some().then_some(board.input_paused),
-            admission: matches!(
-                action,
-                Some(Control::Members | Control::Seal { .. } | Control::Remove { .. })
-            )
+            admission: (detailed
+                || matches!(
+                    action,
+                    Some(Control::Members | Control::Seal { .. } | Control::Remove { .. })
+                ))
             .then(|| Admission {
                 sealed: board.sealed,
+                writer: if detailed { board.writer } else { None },
                 connections: board
                     .members
                     .iter()
@@ -484,7 +500,7 @@ impl Hub {
                 next_member: 1,
                 focus: InputFocus::default(),
                 input_paused: false,
-                last_pause: 0,
+                writer: None,
                 revision: 0,
                 turn: 0,
             }),
@@ -537,7 +553,14 @@ impl Hub {
             }
             let member = board.next_member;
             board.next_member += 1;
-            board.members.insert(member, Member { name, role });
+            board.members.insert(
+                member,
+                Member {
+                    name,
+                    role,
+                    suspended_at: 0,
+                },
+            );
             board.revision += 1;
             member
         };
@@ -547,6 +570,7 @@ impl Hub {
             room,
             seen: None,
             published: None,
+            presence: false,
             sent_proposals: 0,
             index: None,
             cursors: VecDeque::new(),
@@ -566,8 +590,9 @@ impl Hub {
                 match request {
                     Request::List => Response::Catalog(self.list()),
                     Request::Pool { id, action } => self.pool(&id, action),
-                    Request::Activity { id } => self.control(&id, None),
-                    Request::Control { id, action } => self.control(&id, Some(action)),
+                    Request::Activity { id } => self.control(&id, None, false),
+                    Request::Control { id, action } => self.control(&id, Some(action), false),
+                    Request::Manage { id, action } => self.control(&id, Some(action), true),
                     Request::Preview { pane } => self.preview(&pane),
                     // The local owner can clear a proposal even on a
                     // propose-only board, without enabling PTY input.
@@ -623,13 +648,43 @@ enum RefreshError {
 impl Board {
     // Match only the monotonically allocated number in this room. Removal
     // and ordinary disconnect can race, and must release focus exactly once.
-    fn remove(&mut self, member: u64) -> bool {
+    fn remove(&mut self, member: u64, input: &AtomicU64) -> bool {
         if self.members.remove(&member).is_none() {
             return false;
         }
         self.focus.release(member);
+        if self.writer == Some(member) {
+            // A reconnect has a new member number. Never hand input to
+            // another editor (even one with the same name) on disconnect.
+            self.set_input(input, true, None);
+        }
         self.revision += 1;
         true
+    }
+
+    fn set_input(&mut self, input: &AtomicU64, paused: bool, writer: Option<u64>) {
+        if self.input_paused == paused && self.writer == writer {
+            return;
+        }
+        // Retire one-shot commands and displayed grants under the same board
+        // lock as writes. A handoff between two polls must still be visible.
+        let turn = input.fetch_add(1, Ordering::Release) + 1;
+        self.input_paused = paused;
+        self.writer = writer;
+        self.poll = None;
+        self.checked = None;
+        for (&id, member) in &mut self.members {
+            if paused || writer.is_some_and(|w| id != w) {
+                member.suspended_at = turn;
+            }
+        }
+        if let Some(id) = self.focus.holder() {
+            self.focus.release(id);
+        }
+    }
+
+    fn allows_input(&self, id: u64) -> bool {
+        !self.input_paused && self.writer.is_none_or(|w| w == id)
     }
 
     fn unlocked(&mut self, room: &Room) -> bool {
@@ -726,8 +781,8 @@ impl Participant {
         let published = Published::next(
             self.published.as_ref(),
             board.turn,
-            board.last_pause,
-            self.role == Role::Edit && board.frame.writable && !board.input_paused,
+            board.members[&self.member].suspended_at,
+            self.role == Role::Edit && board.frame.writable && board.allows_input(self.member),
         );
         let writable = published.writable;
         let send_frame = known != board.frame.revision
@@ -786,6 +841,14 @@ impl Participant {
             return Response::Update(stream::Update {
                 id: room.summary.id.clone(),
                 base: known.to_owned(),
+                presence: self.presence.then(|| Presence {
+                    member: self.member,
+                    writer: board.writer.map(|member| Writer {
+                        member,
+                        name: board.members[&member].name.clone(),
+                    }),
+                    paused: board.input_paused,
+                }),
                 members,
                 focus,
                 turn: board.turn,
@@ -802,6 +865,7 @@ impl Participant {
         Response::State(State {
             id: room.summary.id.clone(),
             title: room.summary.title.clone(),
+            presence: None,
             role: self.role,
             members,
             focus,
@@ -865,7 +929,8 @@ impl Participant {
         };
         match request {
             Request::Poll { known } => {
-                let probe = stream::sync_probe(&known);
+                let presence = stream::presence_probe(&known);
+                let probe = stream::sync_probe(&known) || (presence && !self.presence);
                 let base = stream::local_base(&known);
                 let known = base.unwrap_or(&known);
                 let refreshed = match batch {
@@ -891,6 +956,7 @@ impl Participant {
                         RefreshError::Ended => Response::error(ENDED),
                     };
                 }
+                self.presence = presence;
                 self.project(&mut board, &room, known, base.is_some(), probe)
             }
             Request::History { cursor } => {
@@ -939,10 +1005,16 @@ impl Participant {
             Request::Resolve { id } if self.role == Role::Edit => board.resolve(id),
             Request::Focus { acquire: true } | Request::Write { .. }
                 if self.role == Role::Edit
-                    && (board.input_paused
-                        || self.published.as_ref().is_none_or(|p| !p.writable)) =>
+                    && (!board.allows_input(self.member)
+                        || self.published.as_ref().is_none_or(|p| {
+                            !p.writable || p.turn < board.members[&self.member].suspended_at
+                        })) =>
             {
-                Response::error("源端已暂停共享输入")
+                if !board.input_paused && board.writer.is_some_and(|w| w != self.member) {
+                    Response::error("当前仅指定主笔可以输入")
+                } else {
+                    Response::error("源端已暂停共享输入")
+                }
             }
             Request::Focus { acquire } if self.role == Role::Edit => {
                 if acquire {

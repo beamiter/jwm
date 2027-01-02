@@ -907,7 +907,7 @@ fn connected(
     let mut active = Instant::now();
     view.replay
         .observe(state.frame.as_ref().unwrap(), None, active);
-    let mut poller = super::stream::Poller::default();
+    let mut poller = super::stream::Poller::with_presence();
     let mut poll_at = active + interval(view, active);
     let mut pending = false;
     let mut expected = None;
@@ -984,6 +984,7 @@ fn connected(
                         } else {
                             redraw |= update.frame.is_some()
                                 || update.focus != state.focus
+                                || update.presence != state.presence
                                 || update.turn != state.turn
                                 || update.proposals != state.proposals
                                 || update.members != state.members;
@@ -1245,8 +1246,9 @@ fn connected(
                 continue;
             }
             if view.replay.active() {
+                let searching = view.replay.searching();
                 view.replay_key(state, event, size);
-                if !view.replay.active() || view.quit {
+                if !view.replay.active() || view.quit || (searching && !view.replay.searching()) {
                     keyboard = Keyboard::default();
                     tty.discard_input()?;
                     poll_at = Instant::now();
@@ -1427,6 +1429,7 @@ mod tests {
             role,
             turn: 7,
             members: vec!["alice".into()],
+            presence: None,
             proposals: vec![Proposal {
                 id: 8,
                 turn: 6,
@@ -1663,6 +1666,7 @@ mod tests {
                 id: current.id.clone(),
                 base: old.revision.clone(),
                 members: current.members.clone(),
+                presence: None,
                 focus: None,
                 turn: current.turn,
                 proposals: None,

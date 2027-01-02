@@ -10,6 +10,10 @@ const GUEST: &str = "invite-sync-v1:";
 // combined input receipt. A cache miss is retried as v1 on the next poll.
 const LOCAL_SYNC: &str = "jterm-sync-v2:";
 const GUEST_SYNC: &str = "invite-sync-v2:";
+// Only v3 peers may receive writer metadata. Older brokers treat the
+// marker as a cache miss, then independently negotiate v2/v1 as before.
+const LOCAL_PRESENCE: &str = "jterm-sync-v3:";
+const GUEST_PRESENCE: &str = "invite-sync-v3:";
 const FRESH: u8 = u8::MAX;
 const _: () = assert!(wire::MAX_ROWS <= FRESH as usize);
 
@@ -22,11 +26,17 @@ fn revision<'a>(known: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 pub(super) fn local_base(known: &str) -> Option<&str> {
-    revision(known, LOCAL).or_else(|| revision(known, LOCAL_SYNC))
+    revision(known, LOCAL)
+        .or_else(|| revision(known, LOCAL_SYNC))
+        .or_else(|| revision(known, LOCAL_PRESENCE))
 }
 
 pub(super) fn sync_probe(known: &str) -> bool {
     revision(known, LOCAL_SYNC).is_some()
+}
+
+pub(super) fn presence_probe(known: &str) -> bool {
+    revision(known, LOCAL_PRESENCE).is_some()
 }
 
 pub(super) fn negotiated(known: &str, client: &Client) -> bool {
@@ -34,6 +44,7 @@ pub(super) fn negotiated(known: &str, client: &Client) -> bool {
         Client::Local(_) => local_base(known).is_some(),
         Client::Guest(_) => revision(known, GUEST)
             .or_else(|| revision(known, GUEST_SYNC))
+            .or_else(|| revision(known, GUEST_PRESENCE))
             .is_some(),
     }
 }
@@ -41,6 +52,9 @@ pub(super) fn negotiated(known: &str, client: &Client) -> bool {
 // An older host passes the guest marker through verbatim. Even a new broker
 // then returns an ordinary State, which the older host knows how to decode.
 pub(super) fn forwarded(known: String) -> String {
+    if let Some(rev) = revision(&known, GUEST_PRESENCE) {
+        return format!("{LOCAL_PRESENCE}{rev}");
+    }
     if let Some(rev) = revision(&known, GUEST_SYNC) {
         return format!("{LOCAL_SYNC}{rev}");
     }
@@ -149,6 +163,8 @@ pub(super) struct Update {
     pub id: String,
     pub base: String,
     pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<super::Presence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus: Option<Focus>,
     pub turn: u64,
@@ -176,6 +192,16 @@ impl Update {
             && (frame.generation != old.generation || (frame.writable && state.role != Role::Edit))
         {
             return Err("invalid session target or grant".into());
+        }
+        if let Some(p) = &self.presence
+            && (state
+                .presence
+                .as_ref()
+                .is_some_and(|old| old.member != p.member)
+                || (self.frame.as_ref().unwrap_or(old).writable
+                    && (p.paused || p.writer.as_ref().is_some_and(|w| w.member != p.member))))
+        {
+            return Err("inconsistent session input grant".into());
         }
         if !self.slots.is_empty() {
             let frame = self.frame.as_mut().ok_or("missing session update rows")?;
@@ -222,6 +248,7 @@ impl Update {
             role: state.role,
             title: state.title.clone(),
             members: self.members,
+            presence: self.presence,
             focus: self.focus,
             turn: self.turn,
             proposals: self.proposals.unwrap_or_else(|| {
@@ -264,6 +291,8 @@ impl Mapping {
 enum Protocol {
     #[default]
     Probe,
+    PresenceProbe,
+    Presence,
     Combined,
     Incremental,
     Full,
@@ -278,6 +307,13 @@ pub(super) struct Poller {
 }
 
 impl Poller {
+    pub(super) fn with_presence() -> Self {
+        Self {
+            protocol: Protocol::PresenceProbe,
+            ..Self::default()
+        }
+    }
+
     // The viewer and the agent always call poll immediately after an
     // action. Feed a combined receipt through the same reconstruction,
     // validation and input barriers as a separate poll.
@@ -299,7 +335,7 @@ impl Poller {
         else {
             return client.exchange(action);
         };
-        if self.protocol != Protocol::Combined {
+        if !matches!(self.protocol, Protocol::Combined | Protocol::Presence) {
             return client.exchange(Request::Write {
                 input,
                 turn,
@@ -320,7 +356,9 @@ impl Poller {
             alternate,
         })? {
             Response::Update(update) => {
-                if update.turn <= turn {
+                if update.turn <= turn
+                    || (self.protocol == Protocol::Presence && update.presence.is_none())
+                {
                     return Err("input receipt does not match the live pane".into());
                 }
                 // Do not acknowledge a malformed delta. The agent must stop
@@ -343,6 +381,7 @@ impl Poller {
             .ok_or("missing session frame")?
             .revision;
         let probe = state.role == Role::Edit && self.protocol == Protocol::Probe;
+        let presence = matches!(self.protocol, Protocol::PresenceProbe | Protocol::Presence);
         self.mapping = None;
         if let Some((next, mapping)) = self.pending.take() {
             self.mapping = Some(mapping);
@@ -350,6 +389,8 @@ impl Poller {
         }
         let prefix = match client {
             _ if self.protocol == Protocol::Full => "",
+            Client::Local(_) if presence => LOCAL_PRESENCE,
+            Client::Guest(_) if presence => GUEST_PRESENCE,
             Client::Local(_) if probe => LOCAL_SYNC,
             Client::Guest(_) if probe => GUEST_SYNC,
             Client::Local(_) => LOCAL,
@@ -362,8 +403,13 @@ impl Poller {
         }
         match reply {
             Response::Update(update) if self.protocol != Protocol::Full => {
+                if presence != update.presence.is_some() {
+                    return Err("unexpected session presence response".into());
+                }
                 let (next, mapping) = update.restore(state, &mut self.spare_rows)?;
-                if probe {
+                if presence {
+                    self.protocol = Protocol::Presence;
+                } else if probe {
                     self.protocol = Protocol::Combined;
                 }
                 self.mapping = Some(mapping);
@@ -383,7 +429,11 @@ impl Poller {
                 {
                     next.frame = None;
                 }
-                if !probe {
+                if self.protocol == Protocol::PresenceProbe {
+                    self.protocol = Protocol::Probe;
+                } else if self.protocol == Protocol::Presence {
+                    return Err("session presence was lost".into());
+                } else if !probe {
                     self.protocol = Protocol::Full;
                 }
                 Ok(Response::State(next))
@@ -407,6 +457,7 @@ mod tests {
             role: Role::View,
             turn: 8,
             members: vec!["Ember".into()],
+            presence: None,
             focus: None,
             proposals: vec![Proposal {
                 id: 2,
@@ -445,6 +496,7 @@ mod tests {
             base: old.revision.clone(),
             turn: state.turn,
             members: state.members.clone(),
+            presence: None,
             focus: None,
             frame: Some(frame),
             proposals: None,
@@ -614,6 +666,72 @@ mod tests {
             assert_eq!(forwarded(known.to_owned()), known);
             assert_eq!(local_base(known), None);
         }
+    }
+
+    #[test]
+    fn v3_miss_falls_back_to_combined_receipts_on_a_v2_broker() {
+        let mut current = state();
+        current.role = Role::Edit;
+        let (reader, mut broker) = UnixStream::pair().unwrap();
+        let mut client = Client::Local(reader);
+        let mut poller = Poller::with_presence();
+        let rev = current.frame.as_ref().unwrap().revision.clone();
+        let guest = format!("{GUEST_PRESENCE}{rev}");
+        assert!(!presence_probe(&guest));
+        assert!(presence_probe(&forwarded(guest)));
+        let v2 = patch(&current, current.frame.clone().unwrap());
+        for (prefix, reply) in [
+            (LOCAL_PRESENCE, Response::Busy),
+            (LOCAL_PRESENCE, Response::State(current.clone())),
+            (LOCAL_SYNC, Response::Update(v2)),
+        ] {
+            wire::send(&mut broker, &reply, wire::MAX_REPLY).unwrap();
+            let response = poller.poll(&mut client, &mut current).unwrap();
+            if prefix == LOCAL_PRESENCE {
+                assert!(matches!(
+                    response,
+                    Response::Busy | Response::State(State { frame: None, .. })
+                ));
+            }
+            let Request::Poll { known } = wire::receive(&mut broker, wire::MAX_REQUEST).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(known, format!("{prefix}{rev}"));
+        }
+        assert!(poller.protocol == Protocol::Combined);
+    }
+
+    #[test]
+    fn writer_updates_cannot_change_seats_or_reuse_a_revoked_input_grant() {
+        use super::super::{Presence, Writer};
+        let mut current = state();
+        current.role = Role::Edit;
+        current.frame.as_mut().unwrap().writable = true;
+        current.presence = Some(Presence {
+            member: 2,
+            paused: false,
+            writer: None,
+        });
+        let mut update = patch(&current, current.frame.clone().unwrap());
+        update.frame = None;
+        update.slots.clear();
+        update.presence = Some(Presence {
+            member: 2,
+            paused: false,
+            writer: Some(Writer {
+                member: 1,
+                name: "Ember".into(),
+            }),
+        });
+        assert!(update.restore(&mut current, &mut vec![]).is_err());
+        let mut update = patch(&current, current.frame.clone().unwrap());
+        update.presence = Some(Presence {
+            member: 1,
+            paused: false,
+            writer: None,
+        });
+        assert!(update.restore(&mut current, &mut vec![]).is_err());
     }
 
     #[test]
