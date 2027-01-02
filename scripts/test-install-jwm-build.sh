@@ -214,6 +214,39 @@ if [[ $SCENARIO == reload-failure ]]; then exit 124; fi
 STUB
 chmod +x "$TEST_ROOT/bin/"*
 fail() { printf 'test-install-jwm-build: FAIL: %s\n' "$*" >&2; exit 1; }
+
+check_no_new_privs() {
+    local -x CASE_DIR="$TEST_ROOT/restricted" SCENARIO=success JWM_BAR_NAME=winit_softbuffer_bar
+    local -x PATH="$TEST_ROOT/bin:$TEST_HOST_PATH" HOME="$CASE_DIR/home"
+    local -x CARGO_HOME="$HOME/.cargo" XDG_CONFIG_HOME="$HOME/.config"
+    mkdir -p "$HOME"
+    local option status
+    for option in '' --skip-bar --files-only; do
+        status=0
+        setpriv --no-new-privs bash "$REPO/scripts/install-jwm.sh" ${option:+"$option"} \
+            > "$CASE_DIR/output.log" 2> "$CASE_DIR/error.log" || status=$?
+        [[ $status == 1 ]] || fail "NoNewPrivs $option returned $status"
+        grep -Fq 'NoNewPrivs=1' "$CASE_DIR/error.log" || fail "missing NoNewPrivs diagnostic for $option"
+        [[ ! -e $CASE_DIR/cargo.log && ! -e $CASE_DIR/system.log && ! -e $XDG_CONFIG_HOME && ! -e $CARGO_HOME ]] ||
+            fail "restricted install $option started a build or changed user files"
+    done
+    mkdir -p "$XDG_CONFIG_HOME/jwm"
+    touch "$XDG_CONFIG_HOME/jwm/config_x11.toml" "$XDG_CONFIG_HOME/jwm/config_wayland.toml"
+    setpriv --no-new-privs bash "$REPO/scripts/install-jwm.sh" --skip-jwm > "$CASE_DIR/bar.log" 2>&1 ||
+        fail 'NoNewPrivs blocked a bar-only install'
+    grep -q '^install ' "$CASE_DIR/cargo.log" || fail 'bar-only install skipped Cargo'
+    [[ ! -e $CASE_DIR/system.log ]] || fail 'bar-only install used sudo'
+}
+if (( EUID != 0 )) && command -v setpriv >/dev/null; then
+    check_no_new_privs
+fi
+
+# The remaining cases use a stub sudo. Hide the runner's inherited flag
+# only in the private installer copy, after testing the real kernel flag.
+if grep -Eqs '^NoNewPrivs:[[:space:]]+1$' /proc/self/status; then
+    sed -i 's|/proc/self/status|/dev/null|g' "$REPO/scripts/install-jwm.sh"
+fi
+
 run_case() {
     local scenario=$1 mode=$2 target=$3 expected=$4 status=0
     shift 4
@@ -268,7 +301,13 @@ run_case() {
     fi
     local resolved=$target
     [[ $target == /* ]] || resolved="$REPO/$target"
-    grep -Fq "install <--locked> <--target-dir> <$resolved/bar-install/tao_glow_bar>" "$CASE_DIR/cargo.log" || fail 'bar cache or lock missing'
+    if [[ $scenario == skip-bar ]]; then
+        ! grep -q '^install ' "$CASE_DIR/cargo.log" || fail '--skip-bar installed a bar'
+        grep -Fq '跳过 bar 安装' "$CASE_DIR/output.log" || fail '--skip-bar not reported'
+        ! grep -Fq 'bar 已安装' "$CASE_DIR/output.log" || fail '--skip-bar claimed a bar was installed'
+    else
+        grep -Fq "install <--locked> <--target-dir> <$resolved/bar-install/tao_glow_bar>" "$CASE_DIR/cargo.log" || fail 'bar cache or lock missing'
+    fi
     grep -Fq "build <--locked> <--target-dir> <$resolved>" "$CASE_DIR/cargo.log" || fail 'workspace target missing'
     [[ $(grep -c '<-j> <2>' "$CASE_DIR/cargo.log") -ge 2 ]] || fail 'jobs not passed as two arguments to build/install'
     if [[ $expected == 0 ]]; then
@@ -400,6 +439,7 @@ run_case() {
 run_case missing release 'custom target' 0
 run_case missing debug "$TEST_ROOT/absolute target" 0
 run_case success debug 'normal target' 0
+run_case skip-bar release 'skip bar target' 0 --skip-bar
 run_case sudo-target debug 'sudo target' 0
 run_case xdg-target release 'xdg target' 0
 run_case reload-failure release 'reload degraded target' 0

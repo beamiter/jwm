@@ -303,6 +303,8 @@ jwm-remote terminal forget --relay mobile@relay.example.org:48221
 
 ## 连接排查
 
+**运行 `sudo` 时提示 “no new privileges”**　通过手机自动连接服务新建的终端窗口启用了 `NoNewPrivileges`。同一窗口的新标签也会继承这个限制。请在电脑桌面单独打开终端（JWM 默认 **Alt+Shift+Enter**），运行 `grep '^NoNewPrivs:' /proc/self/status`，确认值为 `0` 后再执行需要管理员权限的操作。安装 JWM 时，`--skip-bar` 只跳过状态栏，安装到 `/usr/local` 仍需 `sudo`。
+
 **全屏 Codex 只显示输入框和状态栏**　电脑端的窗口可能太小。先确认程序，在手机上启用输入，向下拖动或点 **PgUp** 看前面的正文。第一次翻页可能只出现回到底部的提示。出门前尽量在电脑上放大要使用的窗口。仅在手机端缩小字号不能增加程序实际获得的行数。
 
 **Aether 的长回复只能看到后半段**　点 **Settings**，把 **Scrollback rows** 从默认的 1024 调到 4096，点 **Save settings**，再打开新的本地终端。这是保留行数的上限。窄窗口会让一行文字折成多行，带有大量颜色和样式的输出也可能更早用完缓存。调大缓存无法补回已经淘汰的行。全屏程序请使用自己的翻页键。

@@ -138,7 +138,7 @@ usage() {
   -l, --list-bars             列出所有可用的 bar
   -j, --jobs <N>              并行编译任务数（传给 cargo）
   --gen-config                比较新旧默认模板字段，仅字段变化时备份并更新配置
-  --skip-bar                  跳过 bar 安装
+  --skip-bar                  跳过 bar 安装，安装 JWM 仍需 sudo
   --skip-jwm                  跳过 jwm 和 Eva 编译安装（仅处理 bar）
   --skip-eva                  跳过 Eva 语音助手编译安装（共享协调器仍安装）
   --files-only                仅更新 /usr/local 下的 Files、索引服务、默认关联工具和桌面入口
@@ -315,6 +315,16 @@ fi
 if [[ "$SKIP_BAR" == false ]] && ! is_valid_bar "$JWM_BAR_NAME"; then
     err "未知的 bar: $JWM_BAR_NAME"
     exit 2
+fi
+
+# Check before installing the per-user bar. Both a full install and
+# --files-only need sudo, but --skip-jwm can run in a restricted terminal.
+if [[ "$SKIP_JWM" == false && $EUID -ne 0 ]] &&
+    grep -Eqs '^NoNewPrivs:[[:space:]]+1$' /proc/self/status; then
+    err "当前终端启用了 NoNewPrivs=1，sudo 无法提权写入 /usr/local。" >&2
+    info "请从电脑桌面单独打开终端（JWM 默认 Alt+Shift+Enter），回到项目目录重试原命令。" >&2
+    info "手机远控新建的窗口中，所有标签都会继承限制。用 grep '^NoNewPrivs:' /proc/self/status 确认新终端的值为 0。" >&2
+    exit 1
 fi
 
 # Check the selected Relm frontend before any build, install, or config write.
@@ -1095,7 +1105,7 @@ build_and_install_bridge() {
 build_and_install_jwm() {
     info "安装 jwm（$BUILD_MODE 模式）..."
 
-    if [[ -n "$JWM_BAR_NAME" ]]; then
+    if [[ "$SKIP_BAR" == false && -n "$JWM_BAR_NAME" ]]; then
         info "当前 bar: $JWM_BAR_NAME（bar 已安装到 cargo bin；jwm 通过用户配置的 status_bar.name 选择 bar）"
     fi
 
@@ -1276,7 +1286,11 @@ echo ""
 info "========================================="
 info " JWM 安装脚本"
 info " 构建模式: $BUILD_MODE"
-info " JWM Bar (installed only): $JWM_BAR_NAME"
+if [[ "$SKIP_BAR" == true ]]; then
+    info " 跳过 bar 安装（--skip-bar）"
+else
+    info " JWM Bar (installed only): $JWM_BAR_NAME"
+fi
 info " 重新生成配置: $REGEN_CONFIG"
 info "========================================="
 echo ""
@@ -1317,5 +1331,7 @@ ok "全部完成！"
 echo ""
 info "日用推荐: 在显示管理器里选「JWM」Wayland 会话（jwm-wayland.desktop）。"
 info "启动前跑: jwm --backend wayland-udev --doctor"
-info "官方 bar: ${JWM_BAR_NAME:-winit_softbuffer_bar}（见 bars/README.md）"
+if [[ "$SKIP_BAR" == false ]]; then
+    info "官方 bar: ${JWM_BAR_NAME:-winit_softbuffer_bar}（见 bars/README.md）"
+fi
 info "真机验收清单: docs/hardware-validation.md"
